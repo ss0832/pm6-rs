@@ -55,6 +55,23 @@ pub fn build_core(
     basis: &Basis,
     params: &Pm6Parameters,
 ) -> Result<CoreHamiltonian> {
+    build_core_with_field(molecule, basis, params, None)
+}
+
+/// [`build_core`] plus a uniform external electric field (V/Bohr).
+///
+/// `None` is bit-identical to [`build_core`] — nothing is added, not even a zero — which is what
+/// lets the field be an opt-in without disturbing the 0.1.2 reference results.
+///
+/// The field terms come from [`crate::dipole::add_field_to_core`] rather than being written out
+/// here, so the perturbation and the dipole observable cannot drift apart; that identity is what
+/// makes `dE/dF = −µ` exact.
+pub fn build_core_with_field(
+    molecule: &Molecule,
+    basis: &Basis,
+    params: &Pm6Parameters,
+    field: Option<crate::math::Vec3>,
+) -> Result<CoreHamiltonian> {
     let nao = basis.nao;
     let mut h = Matrix::zeros(nao, nao);
 
@@ -135,12 +152,12 @@ pub fn build_core(
             // Electron–core attraction: e1b onto atom a's block, e2a onto atom b's block.
             for i in 0..na {
                 for j in 0..na {
-                    h[(off_a + i, off_a + j)] += te.e1b[i][j];
+                    h[(off_a + i, off_a + j)] += te.e1b(i, j);
                 }
             }
             for i in 0..nb {
                 for j in 0..nb {
-                    h[(off_b + i, off_b + j)] += te.e2a[i][j];
+                    h[(off_b + i, off_b + j)] += te.e2a(i, j);
                 }
             }
 
@@ -157,6 +174,12 @@ pub fn build_core(
 
             pairs.push(PairIntegral { a, b, te });
         }
+    }
+
+    // Last, so it lands on the finished one-electron matrix and nothing above has to know about
+    // it. `None` leaves `h` untouched rather than adding zeros.
+    if let Some(f) = field {
+        crate::dipole::add_field_to_core(&mut h, molecule, params, basis, f)?;
     }
 
     Ok(CoreHamiltonian { h_core: h, pairs })

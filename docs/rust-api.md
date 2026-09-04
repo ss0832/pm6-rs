@@ -5,7 +5,7 @@ The crate exposes the full PM6 model as a library (`pm6_rs`). Add it to a projec
 
 ```toml
 [dependencies]
-pm6-rs = "0.1"
+pm6-rs = "0.2"
 ```
 
 ## Units
@@ -131,13 +131,17 @@ overall translations and rotations come back as exactly `0.0` rather than as sma
 to the residual gradient and the imaginary-mode count cannot be trusted (this was the
 v0.1.2 transition-state fix).
 
-`VibrationalModes { hessian, frequencies_cm, eigenvalues, n_imaginary, n_zero_modes }`,
-where `n_zero_modes` is 6 (5 for a linear molecule) and `n_imaginary` counts only genuine
-vibrations.
+`VibrationalModes { hessian, frequencies_cm, eigenvalues, mode_vectors, n_imaginary,
+n_zero_modes }`, where `n_zero_modes` is 6 (5 for a linear molecule), `n_imaginary` counts
+only genuine vibrations, and `mode_vectors` holds the mass-weighted normal-mode
+displacements.
 
 **CPHF solver.** The response equations are solved by a preconditioned conjugate gradient
 (orbital-gap preconditioner), with a DIIS fixed-point fallback if the orbital Hessian is not
-positive definite; set `PM6_CPHF_SOLVER=diis` to force the fallback. A solve that fails to
+positive definite; set `PM6_CPHF_SOLVER=diis` to force the fallback. Since 0.2.4 the
+**k-point** CPHF (`pbc::hessian::solve_cphf_k`) uses the same method and honours the same
+variable — it was a damped Pulay fixed point, and switching it to CG cut the periodic Hessian
+suite from 284 iterations to 224 over 36 solves, on a stricter residual. A solve that fails to
 converge raises `Pm6Error::CphfNotConverged` rather than returning a wrong Hessian.
 
 ## Transition-state search (P-RFO)
@@ -181,9 +185,74 @@ All fallible entry points return `pm6_rs::error::Result<T>` (alias for
 `Result<T, pm6_rs::error::Pm6Error>`), covering XYZ parse errors, missing
 parameters, and non-convergence.
 
+## Periodic systems
+
+`Pm6Options` carries `cell: Option<Cell>`, default `None`. With `None` every code
+path is the one 0.1.2 took, bit for bit. Setting it makes the *corrections* into
+lattice sums; the periodic Hamiltonian has its own entry points below.
+
+```rust
+use pm6_rs::pbc::{Cell, KMesh, kscf::{KpointOptions, run_pm6_kpoints}};
+
+// A 1D chain along z: only the third axis is periodic.
+let cell = Cell::orthorhombic(20.0, 20.0, 2.55).with_pbc([false, false, true]);
+let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [1, 1, 8], true));
+opts.scf = Pm6Options::default();
+let scf = run_pm6_kpoints(&molecule, &params, &cell, &opts)?;
+```
+
+| entry point | gives |
+|---|---|
+| `pbc::scf::run_pm6_periodic` | Γ-only SCF (refuses a cell smaller than the integral cutoff) |
+| `pbc::kscf::run_pm6_kpoints` | zone-sampled SCF, RHF or UHF, with smearing |
+| `pbc::gradient::periodic_gradient` | Γ gradient, strain derivative and stress |
+| `pbc::kgradient::kpoint_gradient` | the same over a k-mesh |
+| `pbc::hessian::periodic_hessian` | Γ analytic Hessian via periodic CPHF |
+| `pbc::hessian::kpoint_hessian` | complex CPHF Hessian at `q = 0` |
+| `pbc::phonon::force_constants` | `Φ(T)` from a supercell at Γ |
+| `pbc::phonon::force_constants_sampled` | `Φ(T)` with the supercell's zone sampling chosen by the caller |
+| `pbc::dfpt::dynamical_matrix_dfpt` | `D(q)` at any `q` **of the k-mesh**, by perturbation theory from the primitive cell |
+| `pbc::born_charges` | `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}`, from the `q = 0` response |
+| `pbc::born_charge_sum_rule` | `max\|Σ_a Z*_a − δ_αβ Q\|`, reported not imposed |
+| `pbc::polarizability` | clamped-ion `α` in Bohr³, any dimensionality |
+| `pbc::polarizability_asymmetry` | `max\|α_αβ − α_βα\|` before symmetrisation |
+| `pbc::polarizability_origin_sensitivity` | how much `α` depends on the choice of home cell |
+| `pbc::dielectric_tensor` | `(α, ε∞)`; 3-D only, and says so |
+| `ForceConstants::frequencies_at_gamma_along` | the LO–TO-split Γ spectrum, from `Z*` and `ε∞` |
+| `pbc::kscf::bands_along_path` | eigenvalues along a k-path |
+| `pbc::ewald::madelung_constant` | the lattice's Madelung constant |
+| `pbc::ewald::wire_log_coefficient` | the coefficient of the charged-1D log divergence |
+
+Energies are per cell in eV; `heat_of_formation_kcal` is `None`, because ΔH_f is
+not defined per cell. See [`pbc.md`](pbc.md).
+
+## Divide-and-conquer
+
+```rust
+use pm6_rs::dc::{DcOptions, run_pm6_dc};
+
+let options = Pm6Options::default();
+let dc = DcOptions { buffer_radius: 12.0, ..DcOptions::default() };
+let result = run_pm6_dc(&molecule, &params, &options, &dc)?;
+```
+
+`dc::run_pm6_dc` (molecular), `dc::periodic::run_pm6_dc_periodic`, and the
+matching `dc::gradient::dc_gradient` / `dc::periodic::dc_periodic_gradient`.
+Below ~98 atoms for a chain and a few thousand for a bulk solid the dense path
+is both faster and exact — see [`dc.md`](dc.md) and
+[`performance.md`](performance.md).
+
 ## Command-line interface
 
-The crate also ships a CLI (`pm6_rs_cli`):
+The crate ships a CLI (`pm6_rs_cli`), and `pip install pm6-rs-python` installs a
+`pm6-rs` console script. They are independent implementations over the same
+library, so the command sets are close but not identical — `pm6_rs_cli` has the
+periodic Hessian, `pm6-rs` has `phonons-dfpt`, `orbitals`, `molden` and `ir`. The
+prefix in each example below says which one is meant.
+
+If `pip` put the console script somewhere off `PATH` — which a `--user` install
+routinely does — `python -m pm6_rs <command>` runs exactly the same entry point
+and needs no `PATH` at all.
 
 ```bash
 pm6_rs_cli energy      water.xyz --method pm6-d3h4 --charge 0 --multiplicity 1
@@ -192,7 +261,31 @@ pm6_rs_cli charges     water.xyz          # Mulliken charges + dipole
 pm6_rs_cli optimize    water.xyz          # writes water.pm6opt.xyz
 pm6_rs_cli hessian     water.xyz          # Cartesian Hessian
 pm6_rs_cli frequencies water.xyz --method pm6-d3h4
+pm6_rs_cli energy      water.xyz --field 0.01,0,0   # uniform field, V/Angstrom
+pm6-rs     orbitals    water.xyz          # MO energies, occupations, HOMO/LUMO
+pm6-rs     ir          water.xyz          # frequencies + intensities (km/mol)
+pm6-rs     molden      water.xyz          # writes water.molden
 ```
 
-Flags: `--charge <q>`, `--multiplicity <m>`, `--method <pm6|pm6-d3|pm6-d3h4|pm6-d3h4x>`,
-`--no-diis`. Coordinates in the XYZ input/output are Ångström.
+> **`--field` is the physical electric field.** MOPAC's `FIELD=` keyword is the
+> *negative* of it, so a triple copied from a MOPAC input must be negated.
+
+Periodic runs read the cell from an extended-XYZ `Lattice="..."` header, or take
+it on the command line:
+
+```bash
+pm6_rs_cli energy   chain.xyz --pbc FFT --kpts 1,1,8
+pm6_rs_cli stress   chain.xyz --pbc FFT --kpts 1,1,8
+pm6_rs_cli bands    chain.xyz --pbc FFT --kpts 1,1,8 --path "0,0,0;0,0,0.5"
+pm6_rs_cli phonons  chain.xyz --pbc FFT --kpts 1,1,8 --supercell 1,1,4
+pm6-rs     phonons-dfpt chain.xyz --pbc FFT --kpts 1,1,8 --qpoints "0,0,0;0.5,0,0"
+pm6_rs_cli energy   big.xyz   --dc --dc-buffer 12.0
+```
+
+Flags: `--charge <q>`, `--multiplicity <m>`,
+`--method <pm6|pm6-d3|pm6-d3h4|pm6-d3h4x>`, `--no-diis`, `--cell <9 numbers>`,
+`--pbc <TFF>`, `--kpts <n1,n2,n3>`, `--smearing <none|fermi-dirac|gaussian>`,
+`--smearing-width <eV>`, `--charged-cell <background|makov-payne|none>`,
+`--supercell <n1,n2,n3>`, `--qpoints <"a,b,c;...">`, `--path <"a,b,c;...">`,
+`--dc`, `--dc-core-size <n>`, `--dc-buffer <Bohr>`. Coordinates in the XYZ
+input/output are Ångström.

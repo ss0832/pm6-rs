@@ -7,7 +7,7 @@
 //! pairs where at least one atom carries d orbitals (MNDO-d / PM6).
 //!
 //! Each local-frame integral `(ij|kl)` is evaluated directly with the
-//! Dewar–Sabelli–Ohno point-charge multipole kernel [`charg`] via [`rijkl`]
+//! Dewar–Sabelli–Ohno point-charge multipole kernel `charg` via `rijkl`
 //! (MOPAC `mndod.F90`), then all AO indices are rotated from the diatomic
 //! local frame to the molecular frame with the p/d rotation
 //! ([`crate::rotations`]). This bypasses MOPAC's `ind2`/`isym`/`rep(491)`
@@ -335,7 +335,10 @@ pub fn pair_two_electron_spd<S: Scalar>(
     // W[μν|λσ] = Σ Rot[μ,a] Rot[ν,b] Rot[λ,c] Rot[σ,d] rep_local[a][b][c][d].
     let npair_i = na * (na + 1) / 2;
     let npair_j = nb * (nb + 1) / 2;
-    let mut w = vec![vec![S::cst(0.0); npair_j]; npair_i];
+    // Flat, `npair_i × npair_j` with `npair_j` as the stride — the same layout
+    // `PairTwoElecG` keeps it in, so the block below writes it in place rather than
+    // building a nested copy and flattening afterwards.
+    let mut w = vec![S::cst(0.0); npair_i * npair_j];
     // Precompute rotation coefficient tables.
     let ra: Vec<Vec<S>> = (0..na)
         .map(|g| (0..na).map(|l| rot.coeff(g, l)).collect())
@@ -380,7 +383,7 @@ pub fn pair_two_electron_spd<S: Scalar>(
                             acc = acc + cc * rb[sig][d] * ti[mu][nu][c][d];
                         }
                     }
-                    w[pij][pkl] = acc;
+                    w[pij * npair_j + pkl] = acc;
                 }
             }
         }
@@ -408,8 +411,13 @@ pub fn pair_two_electron_spd<S: Scalar>(
             e2a_local[d][c] = v;
         }
     }
-    let mut e1b = rotate2(&e1b_local, &ra, na);
-    let mut e2a = rotate2(&e2a_local, &rb, nb);
+    let e1b_full = rotate2(&e1b_local, &ra, na);
+    let e2a_full = rotate2(&e2a_local, &rb, nb);
+    // Trimmed from the `9 × 9` working arrays to the blocks the atoms actually have. These
+    // are **not** derivable from `w` the way the s/p path's are — they come from the
+    // d-multipole kernel — which is why this path stores them and the other does not.
+    let mut e1b: Vec<S> = (0..na * na).map(|k| e1b_full[k / na][k % na]).collect();
+    let mut e2a: Vec<S> = (0..nb * nb).map(|k| e2a_full[k / nb][k % nb]).collect();
 
     // The pure s/p-block integrals use the classic MNDO (`reppd`) quadrupole
     // model, which differs from the MNDO-d point-charge model; MOPAC computes
@@ -417,13 +425,7 @@ pub fn pair_two_electron_spd<S: Scalar>(
     // d-involving integrals. Seed the s/p block from the validated s/p path.
     // (Skip for a zero-orbital partner, e.g. a lanthanide sparkle.)
     if na == 0 || nb == 0 {
-        return PairTwoElecG {
-            norb_i: na,
-            norb_j: nb,
-            w,
-            e1b,
-            e2a,
-        };
+        return PairTwoElecG::with_attraction(na, nb, w, npair_j, e1b, e2a);
     }
     let sp = crate::integrals::pair_two_electron_g::<S>(ei, ej, dvec);
     let spi = na.min(4);
@@ -434,29 +436,23 @@ pub fn pair_two_electron_spd<S: Scalar>(
             for c in 0..spj {
                 for d in 0..=c {
                     let pkl = pack(c, d);
-                    w[pij][pkl] = sp.two_e(a, b, c, d);
+                    w[pij * npair_j + pkl] = sp.two_e(a, b, c, d);
                 }
             }
         }
     }
     for a in 0..spi {
         for b in 0..spi {
-            e1b[a][b] = sp.e1b[a][b];
+            e1b[a * na + b] = sp.e1b(a, b);
         }
     }
     for a in 0..spj {
         for b in 0..spj {
-            e2a[a][b] = sp.e2a[a][b];
+            e2a[a * nb + b] = sp.e2a(a, b);
         }
     }
 
-    PairTwoElecG {
-        norb_i: na,
-        norb_j: nb,
-        w,
-        e1b,
-        e2a,
-    }
+    PairTwoElecG::with_attraction(na, nb, w, npair_j, e1b, e2a)
 }
 
 #[inline]
@@ -526,11 +522,11 @@ mod tests {
         let mut maxe = 0.0f64;
         for a in 0..4 {
             for b in 0..4 {
-                maxe = maxe.max((sp.e1b[a][b] - spd.e1b[a][b]).abs());
+                maxe = maxe.max((sp.e1b(a, b) - spd.e1b(a, b)).abs());
             }
         }
         println!("O-H two-electron: max w diff={maxw:.3e}, max e1b diff={maxe:.3e}");
-        println!("e2a: sp={:+.6} spd={:+.6}", sp.e2a[0][0], spd.e2a[0][0]);
+        println!("e2a: sp={:+.6} spd={:+.6}", sp.e2a(0, 0), spd.e2a(0, 0));
         assert!(maxw < 1e-4, "two-electron w mismatch {maxw:.3e}");
         assert!(maxe < 1e-4, "e1b mismatch {maxe:.3e}");
     }
@@ -543,12 +539,10 @@ mod tests {
         let te = pair_two_electron_spd::<f64>(s, h, [0.0, 0.0, 2.5]);
         assert_eq!(te.norb_i, 9);
         assert_eq!(te.norb_j, 1);
-        for row in &te.w {
-            for &v in row {
-                assert!(v.is_finite());
-            }
+        for v in te.w_all() {
+            assert!(v.is_finite());
         }
         // (ss|ss) must be positive and O(gamma).
-        assert!(te.w[pack(0, 0)][pack(0, 0)] > 0.0);
+        assert!(te.w_packed(pack(0, 0), pack(0, 0)) > 0.0);
     }
 }

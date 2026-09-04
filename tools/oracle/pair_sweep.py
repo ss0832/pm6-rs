@@ -86,7 +86,7 @@ def one_pair(zi, zj, tore, sym, tmpdir):
     mult = 1 if int(round(nelec)) % 2 == 0 else 2
     name = f"{sym[zi]}{sym[zj]}_{zi}_{zj}"
     xyz = os.path.join(tmpdir, name + ".xyz")
-    with open(xyz, "w") as fh:
+    with open(xyz, "w", encoding="utf-8", newline="") as fh:
         fh.write(f"2\n{name}\n{sym[zi]} 0 0 0\n{sym[zj]} 0 0 {r:.5f}\n")
     # MOPAC
     try:

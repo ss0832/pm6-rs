@@ -8,7 +8,9 @@
 //! count and can send a mode-following optimizer along a rotation instead of the reaction
 //! coordinate.
 
-use pm6_rs::hessian::{analytic_hessian, numerical_hessian, projected_hessian, vibrational_analysis};
+use pm6_rs::hessian::{
+    analytic_hessian, numerical_hessian, projected_hessian, vibrational_analysis,
+};
 use pm6_rs::linalg::Matrix;
 use pm6_rs::optimizer::{optimize, OptOptions};
 use pm6_rs::params::Pm6Parameters;
@@ -38,9 +40,15 @@ fn analytic_hessian_correct_at_ts_like_geometries() {
     let opts = Pm6Options::default();
     let cases: &[(&str, &str)] = &[
         // H bridging C and N: the HCN -> HNC isomerisation saddle motif.
-        ("HCN-HNC TS-like", "3\nhcn ts\nC 0.0 0.0 0.0\nN 1.18 0.0 0.0\nH 0.60 1.05 0.0\n"),
+        (
+            "HCN-HNC TS-like",
+            "3\nhcn ts\nC 0.0 0.0 0.0\nN 1.18 0.0 0.0\nH 0.60 1.05 0.0\n",
+        ),
         // Strongly stretched O-H (dissociating, still closed shell).
-        ("H2O stretched OH", "3\nwater stretched\nO 0.0 0.0 0.0\nH 1.60 0.0 0.0\nH -0.24 0.93 0.0\n"),
+        (
+            "H2O stretched OH",
+            "3\nwater stretched\nO 0.0 0.0 0.0\nH 1.60 0.0 0.0\nH -0.24 0.93 0.0\n",
+        ),
         // Proton in flight between two oxygens (H-transfer TS motif).
         (
             "O-H-O proton transfer",
@@ -54,7 +62,10 @@ fn analytic_hessian_correct_at_ts_like_geometries() {
         let hn = numerical_hessian(&mol, &params, &opts, 1.0e-3).unwrap();
         let d = max_delta(&ha, &hn);
         eprintln!("[{label}] analytic vs numerical maxΔ = {d:.3e} eV/Bohr^2");
-        assert!(d < 1.0e-4, "{label}: analytic Hessian wrong at a TS-like geometry ({d:.3e})");
+        assert!(
+            d < 1.0e-4,
+            "{label}: analytic Hessian wrong at a TS-like geometry ({d:.3e})"
+        );
     }
 }
 
@@ -85,7 +96,10 @@ fn hessian_satisfies_acoustic_sum_rule() {
             }
         }
         eprintln!("[{label}] acoustic sum-rule violation = {worst:.3e} eV/Bohr^2");
-        assert!(worst < 1.0e-6, "{label}: translational invariance broken ({worst:.3e})");
+        assert!(
+            worst < 1.0e-6,
+            "{label}: translational invariance broken ({worst:.3e})"
+        );
     }
 }
 
@@ -101,7 +115,11 @@ fn minimum_has_no_spurious_imaginary_modes() {
             &mol,
             &params,
             &opts,
-            &OptOptions { gtol, max_iter: 1000, ..Default::default() },
+            &OptOptions {
+                gtol,
+                max_iter: 1000,
+                ..Default::default()
+            },
         )
         .unwrap();
         let vib = vibrational_analysis(&optres.molecule, &params, &opts, 1.0e-3).unwrap();
@@ -111,8 +129,14 @@ fn minimum_has_no_spurious_imaginary_modes() {
             vib.n_imaginary,
             vib.vibrational_frequencies_cm()[0]
         );
-        assert_eq!(vib.n_imaginary, 0, "spurious imaginary mode(s) at a minimum (gtol={gtol:.0e})");
-        assert_eq!(vib.n_zero_modes, 6, "non-linear molecule must remove 6 modes");
+        assert_eq!(
+            vib.n_imaginary, 0,
+            "spurious imaginary mode(s) at a minimum (gtol={gtol:.0e})"
+        );
+        assert_eq!(
+            vib.n_zero_modes, 6,
+            "non-linear molecule must remove 6 modes"
+        );
         // Exactly 3N-6 genuine vibrations remain.
         assert_eq!(vib.vibrational_frequencies_cm().len(), 3);
     }
@@ -130,7 +154,10 @@ fn raw_and_projected_hessians_differ_as_documented() {
     let proj = projected_hessian(&mol, &params, &opts, 1.0e-3).unwrap();
     let d = max_delta(&raw, &proj);
     eprintln!("raw vs projected Hessian maxΔ = {d:.3e} eV/Bohr^2");
-    assert!(d > 1.0e-8, "projected Hessian is identical to the raw one — projection not applied");
+    assert!(
+        d > 1.0e-8,
+        "projected Hessian is identical to the raw one — projection not applied"
+    );
 
     // The projected Hessian's vibrational eigenvalues must match those from the full analysis.
     let vib = vibrational_analysis(&mol, &params, &opts, 1.0e-3).unwrap();

@@ -18,19 +18,27 @@ use crate::system::Molecule;
 
 /// PM6 core-core energy in eV.
 pub fn core_core_energy(molecule: &Molecule, params: &Pm6Parameters) -> Result<f64> {
-    let mut energy = 0.0;
-    for i in 0..molecule.atoms.len() {
-        for j in (i + 1)..molecule.atoms.len() {
-            energy += pair_core_energy(
+    use rayon::prelude::*;
+    let nat = molecule.atoms.len();
+    let pairs: Vec<(usize, usize)> = (0..nat)
+        .flat_map(|i| ((i + 1)..nat).map(move |j| (i, j)))
+        .collect();
+    // Collected in pair order and summed serially rather than reduced in parallel: a parallel
+    // sum associates according to how the work was scheduled, so the total would move in its
+    // last bits from run to run. This energy is compared against MOPAC to 1e-8 kcal/mol.
+    let terms = pairs
+        .into_par_iter()
+        .map(|(i, j)| {
+            pair_core_energy(
                 molecule.atoms[i].z,
                 molecule.atoms[j].z,
                 molecule.atoms[i].position,
                 molecule.atoms[j].position,
                 params,
-            )?;
-        }
-    }
-    Ok(energy)
+            )
+        })
+        .collect::<Result<Vec<f64>>>()?;
+    Ok(terms.into_iter().sum())
 }
 
 /// Analytic Cartesian gradient of the PM6 core-core energy (eV/Bohr).
@@ -39,9 +47,14 @@ pub fn core_core_energy(molecule: &Molecule, params: &Pm6Parameters) -> Result<f
 /// distance, ensuring that energy, gradient, and second derivatives cannot
 /// drift apart when PM6's pair formula changes.
 pub fn core_core_gradient(molecule: &Molecule, params: &Pm6Parameters) -> Result<Vec<Vec3>> {
-    let mut grad = vec![Vec3::zero(); molecule.atoms.len()];
-    for i in 0..molecule.atoms.len() {
-        for j in (i + 1)..molecule.atoms.len() {
+    use rayon::prelude::*;
+    let nat = molecule.atoms.len();
+    let pairs: Vec<(usize, usize)> = (0..nat)
+        .flat_map(|i| ((i + 1)..nat).map(move |j| (i, j)))
+        .collect();
+    let contributions = pairs
+        .into_par_iter()
+        .map(|(i, j)| -> Result<(usize, usize, Vec3)> {
             let zi = molecule.atoms[i].z;
             let zj = molecule.atoms[j].z;
             let ei = params.element(zi)?;
@@ -50,10 +63,14 @@ pub fn core_core_gradient(molecule: &Molecule, params: &Pm6Parameters) -> Result
             let r = d.norm();
             let e = pair_core_energy_scalar::<Dual>(params, ei, ej, zi, zj, Dual::var(r, 0));
             let unit = d / r;
-            let gi = unit * (-e.d[0]);
-            grad[i] += gi;
-            grad[j] -= gi;
-        }
+            Ok((i, j, unit * (-e.d[0])))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut grad = vec![Vec3::zero(); nat];
+    for (i, j, gi) in contributions {
+        grad[i] += gi;
+        grad[j] -= gi;
     }
     Ok(grad)
 }
@@ -153,6 +170,139 @@ pub fn pair_core_energy_scalar<S: Scalar>(
     enuc
 }
 
+/// Settings for the periodic monopole electrostatics.
+#[derive(Clone, Copy, Debug)]
+pub struct PeriodicElectrostatics {
+    pub ewald: crate::pbc::EwaldParams,
+    pub charged: crate::pbc::ChargedCellCorrection,
+    /// Radius (Bohr) at which the Klopman–Ohno screening correction is fully
+    /// switched off and the interaction is exactly the bare `1/r`.
+    ///
+    /// This is a **modelling choice, and it has to be made** — see
+    /// [`core_core_energy_periodic`] for why the undamped sum does not converge.
+    pub screening_cutoff: f64,
+    /// Width (Bohr) of the C² taper below `screening_cutoff`, so the correction
+    /// reaches zero smoothly and the forces stay continuous.
+    pub screening_taper: f64,
+}
+
+impl Default for PeriodicElectrostatics {
+    fn default() -> Self {
+        Self {
+            ewald: crate::pbc::EwaldParams::default(),
+            charged: crate::pbc::ChargedCellCorrection::default(),
+            // 30 Bohr is ~16 Å: far beyond any overlap of the valence densities
+            // the screening represents, so the correction being switched off
+            // there is physically what should happen.
+            screening_cutoff: 30.0,
+            screening_taper: 10.0,
+        }
+    }
+}
+
+/// C² taper: 1 below `cut − width`, 0 at `cut`, with zero first and second
+/// derivatives at both ends.
+///
+/// Available for smoothly switching off a short-range correction at a cutoff.
+/// The periodic monopole treatment currently uses a hard integral cutoff, whose
+/// validity is enforced by the Γ-sampling check in
+/// [`crate::pbc::scf::run_pm6_periodic`] rather than by tapering; this is kept
+/// for the smooth-force work that will replace that hard cut.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn screening_switch(r: f64, cut: f64, width: f64) -> f64 {
+    if width <= 0.0 {
+        return if r < cut { 1.0 } else { 0.0 };
+    }
+    let lo = cut - width;
+    if r <= lo {
+        1.0
+    } else if r >= cut {
+        0.0
+    } else {
+        let x = (r - lo) / width;
+        1.0 - (35.0 * x.powi(4) - 84.0 * x.powi(5) + 70.0 * x.powi(6) - 20.0 * x.powi(7))
+    }
+}
+
+/// PM6 core-core repulsion **per cell**, summed over lattice images inside
+/// `cutoff` (eV).
+///
+/// # Why there is no Ewald here
+///
+/// It is tempting to Ewald-sum the `PM6_EV·Z_A Z_B / r` tail of the core-core
+/// term on its own. That is wrong twice over.
+///
+/// First, the cell is not neutral in *core* charge — water carries `ΣZ = 8` —
+/// so a core-charge Ewald invents a neutralising background that does not exist,
+/// contributing a spurious `q²α_M/2L`. Measured: the periodic total energy of an
+/// isolated water sat 41.2 / 20.6 / 10.3 eV above the molecular value for cells
+/// of 60 / 120 / 240 Bohr, an exact `1/L` signature of that background.
+///
+/// Second, the remainder `Z_A Z_B[1/√(r²+ρ²) − 1/r] ≈ −Z_A Z_B ρ²/2r³` summed
+/// over a 3D lattice diverges logarithmically (shell count grows as `r²`);
+/// measured at a constant ≈13.5 eV per cutoff doubling.
+///
+/// # What is correct
+///
+/// PM6 uses the **same** `ρ₀` for the core–core, electron–core and
+/// electron–electron monopole channels, so inside the integral cutoff they
+/// combine to `q_A q_B · g(r, ρ_AB)` with `q = Z − n` the *net* atomic charge.
+/// The long-range monopole tail is therefore `q_A q_B / r` with **net** charges,
+/// and belongs to a single Ewald sum over the whole electrostatics — see
+/// [`crate::pbc::fock::long_range_potential`]. Both problems disappear: a
+/// neutral cell has no background, and the residual `1/r³` coefficient is built
+/// from `q ≈ 0.3` rather than `Z ≈ 6`.
+///
+/// So this function does exactly one thing: sum the full PM6 core-core pair
+/// energy over the images within `cutoff`. Everything beyond is the net-charge
+/// Ewald's business.
+pub fn core_core_energy_periodic(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &crate::pbc::Cell,
+    cutoff: f64,
+) -> Result<f64> {
+    use crate::neighbors::NeighborList;
+    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let list = NeighborList::build(&positions, Some(cell), cutoff);
+    let mut energy = 0.0;
+    for p in list.pairs() {
+        let (zi, zj) = (molecule.atoms[p.i].z, molecule.atoms[p.j].z);
+        let (ei, ej) = (params.element(zi)?, params.element(zj)?);
+        energy += pair_core_energy_scalar::<f64>(params, ei, ej, zi, zj, p.r);
+    }
+    Ok(energy)
+}
+
+/// PM6 core-core repulsion of a **molecule**, restricted to pairs within
+/// `cutoff` (eV).
+///
+/// The same split as the periodic case, for the same reason: past the cutoff the
+/// core–core, electron–core and electron–electron monopole channels share one
+/// `ρ_AB` and combine into `q_A q_B / r` with *net* charges, which belongs to a
+/// single long-range sum rather than to this function. Truncating here without
+/// that sum would be simply wrong — the neglected term is `1/r`.
+///
+/// This exists so a linear-scaling path has a linear-scaling core–core term;
+/// [`core_core_energy`] remains the exact all-pairs form.
+pub fn core_core_energy_cutoff(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cutoff: f64,
+) -> Result<f64> {
+    use crate::neighbors::NeighborList;
+    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let list = NeighborList::build(&positions, None, cutoff);
+    let mut energy = 0.0;
+    for p in list.pairs() {
+        let (zi, zj) = (molecule.atoms[p.i].z, molecule.atoms[p.j].z);
+        let (ei, ej) = (params.element(zi)?, params.element(zj)?);
+        energy += pair_core_energy_scalar::<f64>(params, ei, ej, zi, zj, p.r);
+    }
+    Ok(energy)
+}
+
 /// PM6 core-core energy for one pair (eV).
 pub fn pair_core_energy(
     zi: u8,
@@ -217,6 +367,138 @@ mod tests {
         assert!(
             max_delta < 1e-6,
             "core-core gradient mismatch {max_delta:.3e}"
+        );
+    }
+
+    /// The taper itself must be a genuine C2 switch. It is used by the
+    /// long-range monopole treatment rather than here, but lives in this module.
+    #[test]
+    fn screening_switch_is_c2() {
+        let (cut, width) = (30.0_f64, 10.0_f64);
+        assert_eq!(screening_switch(10.0, cut, width), 1.0);
+        assert_eq!(screening_switch(20.0, cut, width), 1.0);
+        assert_eq!(screening_switch(30.0, cut, width), 0.0);
+        assert_eq!(screening_switch(40.0, cut, width), 0.0);
+        let mut previous = 1.0;
+        for i in 0..=100 {
+            let r = 20.0 + 10.0 * i as f64 / 100.0;
+            let s = screening_switch(r, cut, width);
+            assert!(s <= previous + 1.0e-12 && (0.0..=1.0).contains(&s));
+            previous = s;
+        }
+        let h = 1.0e-5;
+        for edge in [20.0_f64, 30.0] {
+            let d = (screening_switch(edge + h, cut, width)
+                - screening_switch(edge - h, cut, width))
+                / (2.0 * h);
+            assert!(d.abs() < 1.0e-6, "slope at {edge} is {d}");
+        }
+    }
+
+    /// An n-fold supercell must have exactly n times the core-core energy.
+    #[test]
+    fn periodic_core_core_supercell_scaling() {
+        use crate::pbc::Cell;
+        use crate::system::Atom;
+        let params = Pm6Parameters::standard().unwrap();
+        let a = 6.0_f64;
+        let primitive = Molecule::new(vec![
+            Atom {
+                z: 1,
+                position: Vec3::zero(),
+            },
+            Atom {
+                z: 9,
+                position: Vec3::new(a / 2.0, 0.0, 0.0),
+            },
+        ]);
+        let cell1 = Cell::orthorhombic(a, 400.0, 400.0).with_pbc([true, false, false]);
+        let e1 = core_core_energy_periodic(&primitive, &params, &cell1, 40.0).unwrap();
+
+        let mut atoms = primitive.atoms.clone();
+        atoms.extend(primitive.atoms.iter().map(|at| Atom {
+            z: at.z,
+            position: at.position + Vec3::new(a, 0.0, 0.0),
+        }));
+        let doubled = Molecule::new(atoms);
+        let cell2 = Cell::orthorhombic(2.0 * a, 400.0, 400.0).with_pbc([true, false, false]);
+        let e2 = core_core_energy_periodic(&doubled, &params, &cell2, 40.0).unwrap();
+        let rel = (e2 - 2.0 * e1).abs() / (2.0 * e1).abs().max(1.0e-12);
+        assert!(
+            rel < 1.0e-10,
+            "periodic core-core: 2 x {e1:.10} vs {e2:.10} (relative {rel:.3e})"
+        );
+    }
+
+    /// In a cell larger than the cutoff the periodic core-core reduces exactly
+    /// to the molecular sum: no image is in range.
+    #[test]
+    fn periodic_core_core_reduces_to_the_molecular_sum() {
+        use crate::pbc::Cell;
+        let params = Pm6Parameters::standard().unwrap();
+        let mol = Molecule::from_xyz_str(
+            "3\nwater\nO 0.0 0.0 0.0\nH 0.96 0.0 0.0\nH -0.24 0.93 0.0\n",
+            0.0,
+        )
+        .unwrap();
+        let molecular = core_core_energy(&mol, &params).unwrap();
+        let cell = Cell::cubic(200.0);
+        let periodic = core_core_energy_periodic(&mol, &params, &cell, 30.0).unwrap();
+        assert!(
+            (periodic - molecular).abs() < 1.0e-12,
+            "large-cell core-core {periodic} vs molecular {molecular}"
+        );
+    }
+
+    /// Images genuinely contribute in a tight cell.
+    #[test]
+    fn periodic_core_core_sees_images() {
+        use crate::pbc::Cell;
+        let params = Pm6Parameters::standard().unwrap();
+        let mol = Molecule::from_xyz_str(
+            "3\nwater\nO 0.0 0.0 0.0\nH 0.96 0.0 0.0\nH -0.24 0.93 0.0\n",
+            0.0,
+        )
+        .unwrap();
+        let molecular = core_core_energy(&mol, &params).unwrap();
+        let cell = Cell::cubic(8.0);
+        let periodic = core_core_energy_periodic(&mol, &params, &cell, 30.0).unwrap();
+        assert!(
+            (periodic - molecular).abs() > 1.0,
+            "a tight cell must add image core-core repulsion"
+        );
+    }
+    /// The screened core-core pair really does approach the bare point-core
+    /// Coulomb, which is what licenses the Ewald split above. If it did not, the
+    /// "short-range remainder" would not be short ranged and the lattice sum
+    /// would be wrong in a way no supercell test would reveal.
+    #[test]
+    fn core_core_approaches_the_bare_coulomb_tail() {
+        use crate::constants::PM6_EV;
+        let params = Pm6Parameters::standard().unwrap();
+        let (zi, zj) = (8u8, 1u8);
+        let (ei, ej) = (params.element(zi).unwrap(), params.element(zj).unwrap());
+        let zz = ei.core_charge * ej.core_charge;
+        let mut previous = f64::INFINITY;
+        for r in [20.0_f64, 40.0, 80.0, 160.0] {
+            let full = pair_core_energy_scalar::<f64>(&params, ei, ej, zi, zj, r);
+            let bare = PM6_EV * zz / r;
+            let remainder = (full - bare).abs();
+            // The remainder is -PM6_EV·zz·rho²/(2r³), so doubling r should cut it
+            // by about 8. Allow 5 to stay robust.
+            assert!(
+                remainder < previous / 5.0,
+                "remainder at r = {r} is {remainder:.3e}, not falling fast enough from {previous:.3e}"
+            );
+            previous = remainder;
+        }
+        // The remainder is -PM6_EV*zz*rho^2/(2 r^3): about 8e-5 eV per pair at
+        // 160 Bohr for O-H. Small per pair -- but a 3D lattice has O(r^2) pairs
+        // per shell, which is exactly why it needs the taper rather than a
+        // larger cutoff. See `undamped_screening_remainder_is_logarithmically_divergent`.
+        assert!(
+            previous < 1.0e-3,
+            "core-core remainder at 160 Bohr was {previous:.3e}"
         );
     }
 

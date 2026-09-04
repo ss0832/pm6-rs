@@ -42,6 +42,23 @@ pub const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = HARTREE_TO_EV / BOHR_TO_ANG
 /// the atomic-unit equivalent used here is `e·a0 → Debye`.
 pub const AU_DIPOLE_TO_DEBYE: f64 = 2.541746473;
 
+// --- SI constants, for the quantities that are not MOPAC model parameters ---
+//
+// The values above are MOPAC's 2018-CODATA *model* constants and must not be updated: changing
+// them changes the model. The four below are exact SI definitions used only for unit conversions
+// of derived spectroscopic quantities (infrared intensities), where no model is involved.
+
+/// Avogadro constant, mol⁻¹ (exact, SI 2019).
+pub const AVOGADRO: f64 = 6.022_140_76e23;
+/// Speed of light in vacuum, m/s (exact).
+pub const C_M_PER_S: f64 = 2.997_924_58e8;
+/// Elementary charge, C (exact, SI 2019).
+pub const E_COULOMB: f64 = 1.602_176_634e-19;
+/// Unified atomic mass unit, kg.
+pub const AMU_KG: f64 = 1.660_539_066_60e-27;
+/// Vacuum electric permittivity, F/m.
+pub const EPSILON_0: f64 = 8.854_187_812_8e-12;
+
 #[cfg(test)]
 mod tests {
     use super::*;

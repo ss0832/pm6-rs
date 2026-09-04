@@ -131,8 +131,32 @@ pub struct Pm6Parameters {
 }
 
 impl Pm6Parameters {
-    /// Load the standard embedded PM6 parameter set.
+    /// The standard embedded PM6 parameter set.
+    ///
+    /// Parsed **once per process** and cloned thereafter. The tables are `include_str!`-embedded
+    /// and their parse is deterministic, so the cached value is bit-identical to a fresh parse —
+    /// this is a pure cost removal, not a change of behaviour. It matters because every Python
+    /// entry point calls this: an optimization or MD loop was re-tokenizing eight CSV files,
+    /// including the 855 kB D3 `C6` reference table, on every single energy evaluation.
+    ///
+    /// A clone is returned rather than a `&'static` because callers own their parameters and a
+    /// few mutate them; the clone is a handful of `HashMap`s and costs far less than the parse.
     pub fn standard() -> Result<Self> {
+        static CACHE: std::sync::OnceLock<Option<Pm6Parameters>> = std::sync::OnceLock::new();
+        match CACHE.get_or_init(|| Self::from_embedded().ok()) {
+            Some(p) => Ok(p.clone()),
+            // `Pm6Error` carries an `io::Error` and so is not `Clone`, so the failure is not
+            // cached. It does not need to be: the tables are compile-time constants, so a parse
+            // that failed once fails identically every time, and re-running it to produce the
+            // real error costs nothing on a path that never executes in a working build.
+            None => Self::from_embedded(),
+        }
+    }
+
+    /// Parse the embedded tables afresh, bypassing the [`Self::standard`] cache.
+    ///
+    /// Only useful for proving the cache returns what a fresh parse would.
+    pub fn standard_uncached() -> Result<Self> {
         Self::from_embedded()
     }
 

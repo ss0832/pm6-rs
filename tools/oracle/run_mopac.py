@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run MOPAC v23.2.5 on a geometry and parse the .aux/.out results.
 
-Oracle harness for pm6-rs validation. MOPAC binary location (downloaded by the
-setup step, gitignored): tools/oracle/mopac/mopac-23.2.5-win/bin/mopac.exe
+Oracle harness for pm6-rs validation. The MOPAC binary is not committed; fetch
+it with ``tools/oracle/fetch_mopac.py`` or unpack the official release
+yourself. :func:`find_mopac` searches, in order:
+
+1. ``$PM6_RS_MOPAC`` (full path to the executable),
+2. ``tools/oracle/mopac/bin/`` (flattened layout written by fetch_mopac.py),
+3. ``tools/oracle/mopac/mopac-23.2.5-win/bin/`` (raw-unzip layout),
+4. ``mopac`` on ``PATH`` (a system-wide install).
 
 Usage:
     python run_mopac.py <xyz-file> [--method PM6|PM6-D3|PM6-D3H4|PM6-D3H4X]
@@ -22,11 +28,50 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MOPAC_EXE = os.path.join(HERE, "mopac", "mopac-23.2.5-win", "bin", "mopac.exe")
+_EXE = ".exe" if os.name == "nt" else ""
+
+
+def find_mopac(name="mopac"):
+    """Locate a MOPAC executable, or raise with the ways to provide one.
+
+    ``name`` selects which binary of the distribution to find: ``mopac`` for the
+    main program, ``mopac-bz`` for the band-structure tool, or ``mopac-makpol``
+    for the supercell builder (both used by the periodic oracle).
+    """
+    env = os.environ.get("PM6_RS_MOPAC")
+    if env and name == "mopac":
+        if os.path.isfile(env):
+            return env
+        raise FileNotFoundError(f"PM6_RS_MOPAC is set but not a file: {env}")
+    roots = [
+        os.path.join(HERE, "mopac", "bin"),
+        os.path.join(HERE, "mopac", "mopac-23.2.5-win", "bin"),
+    ]
+    if env:
+        # Sibling binaries live next to the main executable.
+        roots.insert(0, os.path.dirname(env))
+    for root in roots:
+        cand = os.path.join(root, name + _EXE)
+        if os.path.isfile(cand):
+            return cand
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    raise FileNotFoundError(
+        f"MOPAC executable {name!r} not found. Run tools/oracle/fetch_mopac.py, "
+        f"or set PM6_RS_MOPAC to the mopac executable. Searched: {roots}"
+    )
+
+
+def _mopac_exe():
+    return find_mopac("mopac")
 
 
 def read_xyz(path):
-    with open(path) as fh:
+    # Explicit encoding: text-mode open() defaults to the *locale* codepage on Windows,
+    # so a cp932 or cp1252 machine would decode a UTF-8 file wrongly. `utf-8-sig` also
+    # eats the BOM that Windows editors add.
+    with open(path, encoding="utf-8-sig") as fh:
         lines = fh.read().splitlines()
     nat = int(lines[0].split()[0])
     atoms = []
@@ -50,7 +95,7 @@ def write_mop(path, atoms, method="PM6", charge=0, mult=1, mode="1scf", extra_ke
         keywords.append({2: "DOUBLET", 3: "TRIPLET", 4: "QUARTET", 5: "QUINTET"}.get(mult, f"MS={(mult-1)/2}"))
         keywords.append("UHF")
     keywords.extend(extra_keywords)
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(" ".join(keywords) + "\n")
         fh.write("pm6-rs oracle reference\n\n")
         for sym, x, y, z in atoms:
@@ -62,7 +107,9 @@ AUX_VEC = re.compile(r"([A-Z_.0-9]+):([A-Z0-9/().-]*)\[(\d+)\]=\s*(.*)", re.S)
 
 def parse_aux(path):
     """Parse MOPAC .aux into {key: float|list-of-floats}."""
-    with open(path) as fh:
+    # MOPAC writes ASCII here, but decoding it with whatever codepage the machine
+    # happens to have rather than a stated one is how that stops being true silently.
+    with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     out = {}
     # Scalar entries: KEY:UNITS=value  or KEY=value
@@ -118,7 +165,7 @@ def run(
     name = os.path.splitext(os.path.basename(xyz))[0]
     mop = os.path.join(tmp, name + ".mop")
     write_mop(mop, atoms, method, charge, mult, mode, extra_keywords)
-    subprocess.run([MOPAC_EXE, mop], check=True, capture_output=True, cwd=tmp)
+    subprocess.run([_mopac_exe(), mop], check=True, capture_output=True, cwd=tmp)
     aux = parse_aux(os.path.join(tmp, name + ".aux"))
     result = {
         "method": method,

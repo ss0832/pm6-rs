@@ -86,7 +86,7 @@ def main():
     os.makedirs(DATA, exist_ok=True)
 
     rows = extract_c6(copyc6)
-    with open(os.path.join(DATA, "d3_c6_reference.csv"), "w", newline="\n") as fh:
+    with open(os.path.join(DATA, "d3_c6_reference.csv"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(PROV.format(src="src/corrections/copyc6.F90"))
         fh.write("iat,jat,c6,cn_a,cn_b\n")
         for r in rows:
@@ -102,7 +102,7 @@ def main():
             if tok:
                 r0.append(conv(tok))
     if r0:
-        with open(os.path.join(DATA, "d3_r0ab.csv"), "w", newline="\n") as fh:
+        with open(os.path.join(DATA, "d3_r0ab.csv"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(PROV.format(src="src/corrections/dftd3_bits.F90 (setr0ab)"))
             fh.write("# packed lower triangle r0ab(k), k=1..4465 (Angstrom); "
                      "index into 94x94 symmetric via k=i(i-1)/2+j, i>=j\n")
@@ -115,7 +115,7 @@ def main():
     text = open(sys.argv[3], encoding="utf-8", errors="replace").read()
     r2r4 = extract_list(text, "r2r4", 94)
     rcov = extract_list(text, "rcov", 94)
-    with open(os.path.join(DATA, "d3_radii.csv"), "w", newline="\n") as fh:
+    with open(os.path.join(DATA, "d3_radii.csv"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(PROV.format(src="src/corrections/dftd3_bits.F90"))
         fh.write("z,r2r4,rcov\n")
         n = max(len(r2r4 or []), len(rcov or []))

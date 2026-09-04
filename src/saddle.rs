@@ -195,7 +195,9 @@ pub fn optimize_saddle(
         ));
     }
     let mut mol = molecule.clone();
-    let mut trust = opt.trust_radius.clamp(opt.min_trust_radius, opt.max_trust_radius);
+    let mut trust = opt
+        .trust_radius
+        .clamp(opt.min_trust_radius, opt.max_trust_radius);
     let mut trajectory: Vec<SaddleStep> = Vec::new();
     let mut hessian: Option<Matrix> = None;
     let mut prev_energy: Option<f64> = None;

@@ -1,6 +1,1704 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## 0.2.5
+
+### Fixed — the D3 `C6` interpolation returned a finite energy with NaN forces
+
+Found by running the 0.2.0–0.2.4 feature set over three real crystals. Periodic **titanium**
+and rocksalt **NaCl** came back with a perfectly ordinary dispersion energy and forces of
+`NaN`. Diamond was clean, which is why nothing caught it earlier.
+
+`getc6_g` interpolates `C6` over reference coordination numbers with Gaussian weights
+`exp(−4[(ΔCN_i)² + (ΔCN_j)²])`. An atom whose coordination sits far from every reference point
+drives all of those to **subnormals** — fcc titanium has twelve neighbours, putting `CN ≈ 12`
+where the reference set stops far short, so `ΔCN > 10`.
+
+The value survived that: a ratio of two subnormals is an ordinary number, and the guard
+`den > 0` passed. The **derivative** did not. `Dual`'s division forms
+
+```rust
+let inv = 1.0 / o.v;
+let inv2 = inv * inv;   // +inf once o.v < √f64::MIN_POSITIVE ≈ 1.5e-154
+```
+
+so `inv2` overflowed to infinity and `0 · ∞` gave `NaN`. A finite energy with NaN forces is
+precisely the failure an energy-only check cannot see, and it reached production because the
+existing gradient comparison ran on a **molecule** — a periodic cell brings the high
+coordination numbers that trigger it.
+
+Fixed by shifting every exponent by the largest before exponentiating, so the biggest weight is
+exactly `1` and the denominator can never fall below it. The shift cancels between numerator and
+denominator, so this is the same quantity — arithmetic hygiene rather than an approximation, and
+the subtracted constant carries no derivative. Tightening the old `den > 0` guard instead would
+have returned `C6 = 0` — no dispersion at all — where the physics is that the interpolation
+saturates at the highest-coordination reference, which is what this gives.
+
+**Not a 0.2.4 regression.** The per-atom automatic-differentiation path that 0.2.4 replaced
+produces the same `NaN`, and the two agree to 1e-16 on every cell now. Every D3 and MOPAC parity
+test is unchanged.
+
+`the_scattered_correction_gradient_matches_the_per_atom_one_under_pbc` covers the gap that let
+it through: the same comparison as the molecular one, on a light covalent cell, a heavy metal
+and an ionic pair, asserting finiteness on **both** routes before comparing them.
+
+### Added — finite-difference tests on **dense crystals**, and what they settled
+
+The periodic gradient, stress and Hessian have had finite-difference tests since 0.2.0, and
+every fixture was a sparse one: hydrogen-fluoride chains, a molecular water crystal, cells whose
+atoms barely see their own images. That is why a `NaN` needing high coordination numbers, and a
+cutoff discontinuity needing a deep lattice sum, both walked past them.
+
+`tests/crystal_derivatives.rs` runs the same identities on diamond, rocksalt NaCl and cubic
+SrTiO₃ — covalent, ionic and polar — shaken off their symmetric sites so the derivatives are
+not zero, and with the classical corrections on.
+
+**The reference checks itself.** A finite difference is only valid where the energy is smooth,
+and on a dense crystal it often is not (see below). So the step is halved until two successive
+estimates agree; if no window can be cleared, the component is reported as having **no usable
+reference** rather than counted as an error in the analytic routine. That distinction mattered
+immediately: diamond's `(atom 1, z)` gradient looked 9.0e-3 eV/Bohr wrong at a fixed 2e-3 Bohr
+step and agrees to every digit printed once the reference settles.
+
+Result: the analytic k-point gradient matches finite differences of its own energy on **all
+twelve** components tested, and the Hessian on every component with a valid reference, with
+acoustic sum rules of 5.8e-10 and 4.1e-9 eV/Bohr².
+
+### Investigated — two findings from the crystal sweep, resolved and reclassified
+
+**Divide-and-conquer on diamond: the method's assumption, not a defect.** The first measurement
+said DC was 20 eV/atom out on diamond and 0.045–0.053 out on NaCl and SrTiO₃. With an adequate
+buffer the ionic pair agree to **0.0003 and 0.0004 eV/atom** — the earlier gap was a buffer of
+8 Å being too small — while diamond stays at 20.03 eV/atom however large the buffer grows
+(20.66 at 5 Å, 20.03 at 20 Å, largest region 26 → 990 atoms). An error that does not shrink
+with the buffer is a broken assumption, not a truncation: divide-and-conquer rests on
+nearsightedness, and every subsystem boundary in a **covalent network** severs sp³ bonds.
+
+It is deliberately **not** guarded. The obvious criterion, `image < integral_cutoff`, is the
+Γ-only one, and it refuses the NaCl and SrTiO₃ cases that are right to 0.0004 eV/atom — a guard
+written and reverted on the way to this release. There is no cheap a-priori test for
+nearsightedness. The bound is documented on the module instead, with the numbers.
+
+Also settled by this: divide-and-conquer is **not** Γ sampling under another name. A Γ-only
+calculation on diamond's primitive cell gives −4087 eV/atom against a converged −142.59.
+
+**The SrTiO₃ "two SCF solutions" was a hard-cutoff discontinuity.** A finer scan shows a single
+**0.517 eV** step between scale factors 1.0008 and 1.0010, with the slope identical either side
+(−0.0018 per step) and the iteration count unchanged at 18. A basin change would move both.
+`level_shift_ev` and `damping` alter nothing, to five decimals. It is a shell of periodic images
+crossing the fixed integral-sum radius.
+
+That makes the periodic energy **discontinuous in the lattice parameter**, which breaks cell
+optimisation, equations of state, and any numerical `dE/dV` that straddles a step — the analytic
+stress is the correct derivative of the smooth branch either side, and the 27× disagreement was
+the finite difference being wrong, not the stress.
+
+`report_the_lattice_cutoff_discontinuity` measures it (ignored by default: it reports a defect
+rather than confirming its absence). The fix is a tapered cutoff, and
+`repulsion::screening_switch` is already written and tested for exactly this — but applying it
+across the periodic Hamiltonian changes every periodic number in the library and needs the whole
+oracle set re-validated. That is a release of its own, not a line in this one.
+
+**One more, found while adding the tests**: the periodic CPHF **stalls** on a shaken rocksalt
+NaCl cell — a residual of 8.4e-2 after 200 iterations, not a slow approach to tolerance. It
+refuses rather than returning an unconverged Hessian, which is the designed behaviour and is now
+asserted rather than merely hoped for.
+
+## 0.2.4
+
+### Fixed — the classical corrections were added to `D(q)` without their phase
+
+**The most consequential defect in this round.** `DfptContext::at_q` added the D3/H4/X second
+derivatives to the dynamical matrix as a single real matrix, unchanged at every `q`. That
+matrix is `Σ_T Φ^corr(T)` — the **`q = 0`** lattice sum — and the contribution at a wavevector
+is `Σ_T e^{iq·T} Φ^corr(T)`. The two agree at the zone centre and nowhere else, so every
+`pm6-d3`, `pm6-d3h4` and `pm6-d3h4x` phonon dispersion was wrong away from `q = 0`.
+
+The comment that justified caching it said the matrix is "geometry-only, so it is the same at
+every `q`". That is true of `Φ^corr(T)` and false of its Fourier transform, and the distance
+between those two sentences is the whole bug.
+
+It survived because **every DFPT test used `Variant::Pm6`**, for which the correction is
+identically zero — the branch that added it was never executed at all.
+
+Two shapes of term, two treatments:
+
+* The **few-body** terms — H4, the H–H repulsion, the halogen term, hbsimple — are now expanded
+  into their own little molecule, one slot per distinct `(atom, image)`, differentiated there
+  once per geometry, and scattered back onto home atoms carrying `e^{iq·(T_n − T_m)}`. The
+  expansion is what makes each image an independent variable: differentiating a home
+  coordinate moves every image of that atom together, which *is* the `q = 0` derivative and is
+  precisely wrong anywhere else.
+* The **D3 dispersion** is not few-body — its coordination-number coupling reaches every atom —
+  so it keeps its closed form and gains a phased twin. The phase does not distribute over the
+  chain rule's products; it factorises, and the two non-local terms become `G(q)† K(q) G(q)`
+  and `S(q)† G(q) + G(q)† S(q)` over complex intermediates built with the same four-case rule
+  the electronic part uses.
+
+The expensive part — the differentiation — still happens once per dispersion curve, not once
+per `q`. What repeats is the phase.
+
+Measured: the phase moves the dispersion Hessian alone by `2.1e-2 eV/Bohr²` at `q = ½` on a
+water chain. Pinned by six identities rather than by one number:
+
+| identity | agreement |
+|---|---|
+| localised terms summed with no phase ⇔ the home-cell Hessian | ≤ 1e-9 relative |
+| phased dispersion at `q = 0` ⇔ the Γ dispersion Hessian | **exactly 0** |
+| the whole phased correction at `q = 0` ⇔ `correction_hessian_opts` | **exactly 0**, all variants |
+| `Φ^corr(q)` Hermitian, `Φ^corr(−q) = Φ^corr(q)*` | ≤ 1e-9 |
+| `q = 0` and `q = ½` correction ⇔ a 2× supercell's, folded | **1.4e-17** |
+| a corrected variant at `q ∈ {0, ½}` ⇔ the 2× supercell spectrum | 0.0016 cm⁻¹ |
+
+The last is the same check the module exists to pass, run with the corrections switched on; the
+supercell builds its correction over the doubled cell and so shares no phase convention with
+the primitive-cell route.
+
+### Fixed — the k-point Hessian counted the classical correction twice
+
+Found while building the test above, and older than it. `kpoint_hessian` builds its skeleton by
+central-differencing `kpoint_gradient_from_scf`, and that gradient **already** adds the D3/H4/X
+contribution (`pbc::kgradient`). The analytic `correction_hessian_opts` was then added on top,
+so every `pm6-d3*` periodic k-point Hessian — and every phonon computed through it — carried
+double the classical correction.
+
+Invisible for the same reason as the defect above: every test of the routine used plain PM6.
+
+The finite-differenced copy is dropped and the analytic one kept, that being the more accurate
+of the two. A corrected variant now reproduces the 2× supercell to **0.0016 cm⁻¹**, the same
+agreement plain PM6 reaches, where it was out by **47.9 cm⁻¹**.
+
+### Fixed — the ASE free energy was missing its entropy term
+
+`KpointResult` has carried `entropy_ev` (`−T·S`) and `energy_zero_broadening_ev` (`E₀`) since
+smearing was added, and **neither crossed the PyO3 boundary**. The ASE calculator then set both
+`energy` and `free_energy` to `E`, so `free_energy` was short by the whole `−T·S`.
+
+That is not a cosmetic mismatch. ASE optimizers and MD integrators read `free_energy` precisely
+because the forces are its gradient, and the smeared SCF minimises the Mermin functional
+`F_el = E_el − T·S_el`. Reporting `E` there hands them a potential inconsistent with its own
+forces. Three documents already described the intended behaviour.
+
+Now reported as `electronic_entropy_ev`, `electronic_free_energy_ev` and
+`energy_zero_broadening_ev`, and mapped to ASE's `free_energy` and `energy`. The names carry
+"electronic" because a second free energy already lives in this API: `phonons` reports
+`vibrational_free_energy_ev`, the harmonic free energy of the *nuclei*. They are independent
+contributions with the same two words in their names, and a test now pins that they stay
+distinct.
+
+Measured on a metallic hydrogen chain: `−T·S` = `−0.0173`, `−0.0693`, `−0.1733 eV` at
+`σ = 0.05`, `0.2`, `0.5 eV` — linear in the width, as a half-filled band requires. A gapped
+cell has zero electronic entropy at any width, so nothing moves for an insulator.
+
+### Fixed — three arguments that were accepted and ignored
+
+* **`allow_undersampled_cell` never reached `phonons_dfpt`.** `native.py` accepted it and did
+  not forward it; the extension had always taken it. The ASE calculator passed it in good
+  faith. A guard whose documented escape hatch does not open.
+* **`calc.set(...)` did nothing.** The ASE calculator kept its settings as attributes, and
+  ASE's `set` writes to `self.parameters`; `check_state` compares only the `Atoms`, so a
+  settings change between two calls on the same geometry returned the first answer.
+  `set(method="pm6-d3h4")` gave `−319.06844821 eV`, the stale `pm6` value, where the
+  constructor gave `−318.85839247`. Settings now live in both places, `set` normalises through
+  one table, and `check_state` compares the values — so assigning the attribute directly works
+  too, which a recorded-change check would not have caught.
+* **`PM6(dc={})` disabled divide-and-conquer.** An empty dict means "DC with its defaults"
+  everywhere else — `parse_dc` reads it that way and the CLI's bare `--dc` builds exactly it —
+  and a falsy test inverted the request. Unknown settings are now refused rather than absorbed,
+  which is what the Rust side already does in `apply_scf_options` and `parse_dc`.
+
+`tests/test_api_wiring.py` adds an AST guard that fails if any `native.py` wrapper accepts an
+argument it never uses — the hole the first of these fell through, and the second time this
+class of defect has been fixed here.
+
+### Changed — the periodic Hessian loses an order in the basis size
+
+Four routines in `pbc::hessian` were hand-rolled quadruple loops: `response_density`,
+`project_ov`, `project_ov_complex` and `response_density_k`. Each is `O(M⁴)` where the
+molecular routine it mirrors is `O(M³)`, and each runs once per application of the CPHF
+operator — so the order was the periodic Hessian's, not just theirs.
+
+They are matrix products now, using helpers already in `linalg` and with the correct molecular
+implementations sitting in the same crate as a reference. Measured against literal copies of
+the loops they replaced:
+
+| `nao` | matmul | quadruple loop | speed-up |
+|---:|---:|---:|---:|
+| 40 | 0.099 ms | 0.475 ms | 4.8× |
+| 80 | 0.039 ms | 6.03 ms | 153× |
+| 160 | 0.126 ms | 94.0 ms | **747×** |
+
+The old loop grows **15.6× per doubling** of the basis, which is `2⁴` — the order, measured
+rather than asserted. The replacements are pinned against those copies at machine precision,
+with the Hermiticity of the complex ones asserted rather than assumed.
+
+### Changed — two SCF loops stopped rebuilding every pair integral
+
+`long_range_potential` and `monopole_coupling` took a `&PeriodicCore` and read only its pair
+list. Two SCF loops paid for that: each iteration fabricated a core by cloning `h_core` and
+rebuilding **every image pair integral from scratch**, for functions that wanted `a`, `b` and
+`r`. `pbc::scf` did it correctly by reference, which is what makes these oversights rather than
+design.
+
+Both now take `&PeriodicPairs`, so the dependency is in the type rather than in a comment, and
+`DfptContext::prepare` no longer builds a second core Hamiltonian just to reach a pair list.
+
+### Changed — the DFPT bare perturbation is sparse, and the `3N` solves run in parallel
+
+`bare_perturbation` returned one **dense** `N_t × nao × nao` complex object per degree of
+freedom and held all `3N` of them at once — `O(n_ch · 3N · N_t · nao²)`, about 480 MB at twenty
+atoms and a wall not far beyond. Almost all of it was structurally zero: displacing an atom
+changes the Hamiltonian only where that atom appears, which is a handful of `norb × norb`
+blocks.
+
+Stored as its nonzeros now. Contracting `D^resp` costs `ndof² · nnz` instead of
+`ndof² · N_t · nao²`, and the resident set is `O(ndof · nnz)`. Measured on a chain at fixed
+density:
+
+| atoms | nnz | dense | ratio |
+|---:|---:|---:|---:|
+| 4 | 46 | 112 | 2.4× |
+| 8 | 56 | 320 | 5.7× |
+
+`nnz ~ N^0.28` against a dense `N^1.51`, so the saving doubles as the system doubles. The
+counters are on `DfptResult` (`bare_nonzeros`, `bare_dense_elements`) and in the Python result,
+for the same reason `DcResult` returns its operation counters: a claim about scaling should be
+checkable from a result rather than believed.
+
+The `3N` response solves now run in **parallel** — they do not couple, each contributing one
+column of `D^resp` against the same read-only ground state. Columns are collected in `jp` order
+and merged in that order, so the arithmetic is the serial arithmetic and repeated runs are
+bit-identical; `repeated_runs_are_bit_identical` pins that, because the sparse builder
+accumulates into a `HashMap` whose iteration order is seeded per run — which is exactly how a
+phonon spectrum comes to differ between identical calls in one process.
+
+Also: `Δh_bare(k)` was rebuilt on every CPSCF iteration although only the kernel changes; it is
+hoisted. And `pbc::kscf` resolved a translation slot by **linear scan over the translation
+list, per matrix element**, from inside the innermost orbital loops of the resonance and
+exchange builds — an `N_t` factor on work that is already `O(N_pairs · norb⁴)`. It is resolved
+once per pair. `pbc::dfpt` documents fixing the same mistake; this was the other half.
+
+### Added — `#![forbid(unsafe_code)]`
+
+The crate has never contained `unsafe`, and an audit confirms it: zero `unsafe` blocks or
+functions, zero `static mut`, `transmute`, `from_raw`/`into_raw`, `mem::forget` or `Box::leak`,
+and no `todo!`/`unimplemented!`. It has never needed any — the linear algebra is `faer` and
+plain slices, the parallelism is rayon's safe scoping, and the FFI surface is generated by PyO3
+rather than written here.
+
+That was an audit result; it is a compile-time guarantee now. `forbid` rather than `deny`
+because `forbid` cannot be lifted by an inner `#[allow]`, and unconditional rather than
+feature-gated because it holds with the `python` feature on too — PyO3's `#[pymodule]` and
+`#[pyfunction]` are the one place `unsafe` could arrive without anyone typing it, and they do
+not bring any.
+
+Also removed: a dead `usage()` in the CLI, superseded by the `cli_usage()` that actually
+handles `--help` and every error path but left behind with an `#[allow(dead_code)]` on it. Its
+text was stale as well as unreachable.
+
+Warnings across the whole build remain at zero: `cargo build --all-targets` and
+`cargo clippy --all-targets -- -D warnings` on **both** feature sets, `cargo doc`, and
+`cargo fmt --check`.
+
+### Validated — three real crystals end to end, and what it found
+
+Diamond, rocksalt NaCl and cubic SrTiO₃ were run through the whole periodic stack — ground
+state, forces, stress, band structure, phonons, Born charges and `ε∞`. Every code-level
+invariant held on all three:
+
+| invariant | diamond | NaCl | SrTiO₃ |
+|---|---|---|---|
+| charge sum on a neutral cell | 1.7e-14 e | 1.2e-14 e | 9.6e-15 e |
+| max force at the ideal symmetric geometry | 6.1e-13 | 6.9e-14 | 2.5e-12 eV/Å |
+| stress diagonal spread (cubic ⇒ 0) | 0 | 0 | 0 |
+| stress shear (cubic ⇒ 0) | 3e-13 | 1e-9 | 6e-11 eV/Å³ |
+| acoustic residual at Γ | 0.0000 | 0.0000 | 0.0001 cm⁻¹ |
+| Born charge sum rule | 2.0e-9 e | 1.2e-14 e | 4.2e-8 e |
+
+Diamond's zone-centre optical mode comes out **triply degenerate at 1325.3 cm⁻¹** against the
+experimental Raman line at 1332 — 0.5%. NaCl's Born charges are ±0.70 e (experiment ≈ 1.1) and
+its `ε∞` 2.33 (experiment 2.3). The **gaps** are badly overestimated everywhere (diamond 18 eV
+against 5.5, NaCl 12.7 against 8.5) — PM6 is a molecular parameterisation with a minimal basis
+and no conduction-band fitting, and that is a property of the method rather than of this code.
+
+Three things came out of it, all now fixed: the iteration cap below, `band_gap_ev` and
+`energy_per_atom_ev` not crossing into Python, and the `ε∞` guard below.
+
+**A false alarm worth recording.** The first pass reported NaCl's acoustic modes at −139.6 cm⁻¹
+with nine imaginary modes. That was an **under-sampled mesh**, not a defect: a `[3,3,3]` mesh on
+the conventional 8-atom cell gives a Born–von Kármán supercell of 32 Bohr against a 30 Bohr
+integral cutoff. On a properly sampled primitive cell the residual is 0.000 at every mesh from
+`[6,6,6]` up. `phonons_dfpt` now reports `acoustic_residual_cm` at Γ so this is visible rather
+than having to be suspected — see below.
+
+### Added — `phonons_dfpt` reports its own acoustic sum-rule residual
+
+Translational invariance puts the acoustic modes at exactly zero at Γ for **any** geometry, so
+the residual measures the approximations rather than the physics — and it is by far the most
+sensitive thing in the result to an under-sampled k-mesh.
+
+The SCF's under-sampling guard deliberately stops at a Γ-only mesh, and its reasoning is sound:
+demanding that the Born–von Kármán supercell clear the whole integral cutoff would refuse a
+great deal of legitimate energy work to catch what is a convergence question. But that is the
+right call for an **energy** and the wrong one for a **spectrum**, where the same mesh turns
+nine modes imaginary. So the spectrum reports its own residual instead of the SCF refusing on
+its behalf.
+
+### Fixed — `ε∞` could come back below vacuum
+
+`dielectric_tensor` returned `ε∞ = 0.5875` for cubic SrTiO₃ — a **negative** polarizability,
+`α ≈ −13 Bohr³`, on a perfectly converged gapped SCF. No material does that.
+
+It is the position-operator approximation breaking down rather than a solver defect. A uniform
+field has no periodic representation, so `F·R_A` is evaluated in the home cell and repeated,
+which describes only a cell whose contents behave as one polarizable unit. A perovskite is a
+covalent Ti–O–Ti network spanning every boundary and is not such a cell; water in a box,
+diamond and NaCl all come out above vacuum.
+
+Returning it silently was the defect. `dielectric_tensor` now refuses, naming the cause, the
+axis, the offending `α`, and `polarizability_origin_sensitivity` as the way to measure how far
+the approximation is off — with `polarizability` still available for the raw response.
+
+### Fixed — the DFPT iteration cap refused ordinary crystals
+
+`DfptOptions::max_iterations` defaulted to 80. The conventional 8-atom cell of **diamond**
+needs 95: at 80 it refused with a residual of `5.913e-10` against a `1.0e-10` target — a solve
+that had all but arrived. Cubic SrTiO₃ refused the same way at `3.122e-9`. Neither is an exotic
+system, and both are the first thing anyone tries. Given the iterations, diamond's zone-centre
+optical mode comes out at **1318.9 cm⁻¹** against the experimental Raman line at 1332 — 1% —
+so the physics was right and only the cap was wrong. The default is 250.
+
+Raising a cap is only safe because hitting it is an **error** rather than a quietly returned
+iterate: too high costs time on a genuinely divergent case, too low costs a correct answer on a
+routine one.
+
+The message was also misleading in exactly this situation. It said "try a tighter SCF or the
+numerical Hessian" — neither of which is the remedy when a solve ran out of iterations one
+decade from its target, and `phonons_dfpt` has no numerical fallback to offer. `CphfNotConverged`
+now carries the **tolerance** alongside the residual, and the advice branches on the distance
+between them: within two decades it names `max_iterations`, further out it says the solve
+stalled and points at the SCF.
+
+### Fixed — `ScfNotConverged` never said how far off it was
+
+`Pm6Error::ScfNotConverged` carries an `error` field whose entire purpose is to answer "by how
+much". It was constructed with a **hardcoded `f64::NAN` at all five places it is raised** —
+molecular, periodic Γ, k-point, and both divide-and-conquer paths — so the answer was always
+the same non-answer, whatever had gone wrong.
+
+The defect was known and worked around rather than fixed: two comments in the Python layer said
+in as many words that the SCF "fails with `error=NaN` — true, and useless", and added a separate
+geometry pre-check to compensate.
+
+Every loop already computed the quantity it tested; none of them kept it. They do now, as a
+**ratio to the tolerance** rather than a raw residual — the molecular loops test two things in
+different units (an energy change against `e_tol`, a density change against `p_tol`) and no
+single raw number covers both. Below 1 on every criterion is convergence; the reported value is
+how many times over the worst one still sits. The message reads
+`(worst criterion 4.152e10x its tolerance)` instead of `(error=NaN)`.
+
+`a_refused_scf_reports_how_far_it_got` caps the iteration count at 1 and asserts the result is
+finite and greater than 1, on both RHF and UHF.
+
+A crate-wide audit for the same defect class — a diagnostic field that is a literal constant at
+every construction site — found no others.
+
+### Fixed — `band_gap_ev` and `energy_per_atom_ev` never crossed into Python
+
+Both are computed by the periodic engines and neither reached `Computed`, so the result dict
+from `calculate` had `homo_ev`, `lumo_ev` and `fermi_ev` but no gap — the first number a
+solid-state caller reaches for. `band_gap_ev` is now carried from the engine rather than
+subtracted from the band edges here, because the engine knows whether a gap exists at all: a
+smeared metal has none, and `None` says that where a subtraction would invent a small positive
+number. Divide-and-conquer reports `None` for the same reason — a common chemical potential is
+not a pair of band edges.
+
+### Documented — divide-and-conquer reports no electronic entropy, and now says so
+
+`dc/periodic.rs` reported `entropy_ev: 0.0` unconditionally, with a comment explaining that its
+Fermi smoothing is a numerical device rather than a temperature. True of the *internal* width —
+but an **explicit** smearing request from the caller also governs the occupations there, and
+that one is a temperature. So on that path `free_energy` silently equals `energy`, which is the
+same defect 0.2.4 fixed for the k-point path.
+
+It is not fixed, because the divide-and-conquer entropy is not the same sum: `S = Σ_k w_k Σ_i
+s(f_i)` works on a k-mesh because the mesh partitions the states exactly once, and
+divide-and-conquer's subsystems **overlap**, so buffer-atom states appear in several of them.
+The density handles that with per-atom partition weights; a subsystem eigenvalue is delocalised
+across its subsystem and has no atom whose weight it could inherit. Choosing one would be
+inventing a definition, and a plausible wrong entropy is worse than an absent one. The
+limitation is now stated in the code and in `docs/pbc.md`, with the k-point path named as the
+route to a Mermin free energy.
+
+### Changed — the correction gradient drops an order
+
+`add_correction_gradient` seeded one atom at a time and differentiated the **entire** classical
+correction energy, once per atom: `N` evaluations of an `O(N_terms)` expression. With a
+dispersion list reaching ~94.9 Bohr, `N_terms` is `O(N²)` on a compact system, so the corrected
+gradient was **`O(N³)`** — and it runs on every optimisation step and every MD step.
+
+It is now assembled the way the correction *Hessian* has been since 0.2.3, in two halves:
+
+- **The few-body terms** — H4, H–H repulsion, halogen, the D3 hydrogen-bond term — are
+  differentiated over their **own participants** by `term_hessian::scattered_correction_gradient`.
+  `Dual` carries three derivative slots, exactly one atom's worth, so a four-atom term costs
+  four evaluations *of that term* rather than contributing to `N` evaluations of everything.
+- **The dispersion** is not few-body: every coordination number couples to every neighbour, so
+  no per-term decomposition reaches it. It gets a closed-form chain rule,
+  `d3_hessian::dispersion_gradient`, sharing `d3_hessian_pieces`, the sign convention and the
+  per-atom `λ_m = −Σ_{P∋m} g_P ∂C6_P/∂CN_m` folding with `dispersion_hessian`. Sharing them is
+  the point — a separately derived first derivative would be a second place for the sign of the
+  coordination term to be wrong, and that term is invisible in any internal identity.
+
+Both halves are linear in the list lengths, so the whole thing is `O(N_terms)`: one order below
+what it replaced.
+
+The old per-atom loop is **kept**, as `add_correction_gradient_per_atom` under `cfg(test)`, and
+`the_scattered_correction_gradient_matches_the_per_atom_one` checks the new assembly against it
+on all three corrected variants, on a cluster carrying hydrogen bonds, a halogen and a close
+H–H contact so every branch is exercised. Agreement is **2.3e-16 relative** — machine precision.
+A rewrite compared only against itself proves nothing, which is why the slow path survives.
+
+### Fixed — `keep_response` returned one spin channel and called it the density
+
+`DfptOptions::keep_response` retained `delta_real.into_iter().next()` — the **first** channel.
+A closed-shell solve has one channel and it carries the total density, so that was right; an
+unrestricted one has two, each a single spin, and the caller was handed `Δp^α` labelled as the
+density response. Roughly half the answer, for `Z*` and for anything else taking a dipole from
+the response.
+
+Nothing internal would have caught it. The Born-charge sum rule still closes on `Δp^α` alone,
+because α is itself translationally invariant; only the magnitude is wrong. The channels are
+summed on the way out now, and
+`open_shell_born_charges_reproduce_the_unrestricted_polar_tensor` pins it against
+`response::dipole_derivatives` on a hydroxyl radical — two spin treatments, two perturbations
+(displacement against field), one answer, agreeing to 4.6e-5 e at 60 Bohr with the residual
+falling as the box grows.
+
+DFPT itself has been unrestricted since 0.2.1 and is validated against an open-shell supercell
+(`tests/dfpt_open_shell.rs`); this was a defect in the 0.2.4 retention path, not in the response.
+
+### Changed — the Fock build and the Ewald sums are parallel, and still bit-identical
+
+**`fock.rs`'s two-centre loop** — the molecular SCF's hot loop, deliberately left serial earlier
+in this release — is parallel now. The obstacle was that a pair `(a, b)` adds into atom `a`'s
+diagonal block and atom `b`'s, and every other pair touching either atom adds into the same
+blocks; the usual answers are per-thread `O(nao²)` accumulators (gigabytes at 1500 atoms) or a
+row-atom decomposition that visits every pair twice. Neither is needed: the per-pair
+*contributions* are independent, so they are computed in parallel into fixed `9 × 9` blocks,
+collected **in pair order**, and scattered serially. The scatter performs exactly the additions
+the serial loop performed, in exactly its order, so the Fock matrix is bit-identical — which
+matters because the SCF energy is compared against MOPAC to 1e-8 kcal/mol. Chunked at 2048
+pairs so the scratch stays a few megabytes whatever the system size.
+
+**`pbc/ewald.rs`** is parallel in both sums. The real-space sum splits over atoms with the image
+and partner loops kept inside in their original order; the reciprocal sum runs in two passes,
+the structure factors `S(G)` over `G` and then the site potentials and forces over atoms. The
+second pass seeds its accumulators from the real-space totals rather than from zero — not
+decoration, since `(real + g₁) + g₂ + …` is not `real + (g₁ + g₂ + …)` in floating point.
+`the_parallel_real_space_sum_matches_the_serial_one` compares against a verbatim copy of all
+four serial loops and finds `|Δφ| = 0`, `|Δ∇| = 0`, `|ΔE| = 0`.
+
+**`pbc/hessian.rs`** projects the `3N` skeleton Fock derivatives in parallel, consuming them so
+each `N_t · nao²` set is dropped as soon as it is projected instead of being held alongside the
+whole of `gov`.
+
+**`pbc/dfpt.rs`** no longer keeps a `2 · n_k · nao²` scratch buffer that only `PM6_DFPT_TRACE`
+ever read: it was written by cloning `ΔP(k)` for every `k`, every channel and every iteration,
+of which exactly one entry was ever looked at. The clone is now conditional on the flag.
+
+### Changed — the pair integral stops storing what it can derive
+
+`PairTwoElecG` is the crate's hottest and most numerous object: one per atom pair, retained
+for the gradient and Hessian to reuse. It carried
+
+```rust
+pub e1b: [[S; 9]; 9],
+pub e2a: [[S; 9]; 9],
+pub w:   Vec<Vec<S>>,
+```
+
+`e1b` and `e2a` were a fixed `9 × 9` regardless of how many orbitals the two atoms have, so an
+H–H pair stored 162 zeros — and in the `Dual2` Hessian path, 162 of a type many times the size
+of an `f64`. They were also **redundant**: every branch of `pair_two_electron_g` fills them
+with `w[pack(a,b)][0] · (−Z_j)` and `w[0][pack(c,d)] · (−Z_i)`. They are now computed on read
+by that same expression, through `e1b(a, b)` / `e2a(c, d)` accessors.
+
+The MNDO-d path is the exception, and getting that right is the whole subtlety: there `e1b`
+comes from the d-multipole kernel and is genuinely independent of `w`, with only the s/p
+sub-block seeded from the s/p path. Deriving it there would have returned wrong integrals for
+every d element — quietly, since it would still be a plausible number. So the field survives as
+an `Option`, set only on that path and right-sized to `n_i × n_i`.
+
+`w` is one flat `Vec` with a stride instead of `Vec<Vec<S>>`, which removes eleven heap
+allocations per s/p pair and a pointer chase from `two_e` — the innermost expression of the
+Fock build.
+
+| pair | stored scalars, before → after |
+|---|---|
+| H–H | 163 → 1 |
+| heavy–H | 172 → 10 |
+| heavy–heavy (s/p) | 262 → 100 |
+| d-element | unchanged in `w`; attractions right-sized from `9 × 9` |
+
+**No number in the library moves.** The arithmetic is the same multiply, done at read time
+instead of build time, and the full suite — including the MOPAC oracle table and the 0.1.2
+molecular fixtures — passes unchanged. This reduces the pair list's *constant*; it is still
+`O(N²)`, and saying otherwise would be a claim the code does not support. What it does buy is
+the accessor boundary: a screened far-pair representation would now be invisible to all 34 call
+sites, which is the groundwork for the truncation described in
+[`docs/performance.md`](docs/performance.md).
+
+### Added — the periodic response-property family
+
+`pm6-rs` could compute periodic phonons but not the things that live beside them. Four new
+public routines, plus `response_properties` in Python and `pm6_rs.response_properties` in the
+package namespace:
+
+- **`pbc::born_charges`** — `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}`, one `3 × 3` per atom.
+- **`pbc::polarizability`** — the clamped-ion `α_{αβ} = ∂µ_α/∂F_β`, in Bohr³, any
+  dimensionality.
+- **`pbc::dielectric_tensor`** — `ε∞ = 1 + 4πα/Ω`. 3-D only; a slab or a chain is refused
+  with a message naming `polarizability`, because the depolarizing field of a lower-dimensional
+  array depends on direction and no single tensor describes it.
+- **`ForceConstants::frequencies_at_gamma_along`** — the LO–TO splitting on the supercell
+  route, from `Z*` and `ε∞` rather than from unscreened point charges.
+
+**None of them is a second solver.** `Z*` is DFPT at `q = 0` with `keep_response`, fed through
+`dipole::dipole_au` on the response density — so the s–p *and* p–d hybridization channels come
+along for free, and `Z*` is consistent with this crate's own dipole by construction rather than
+by a second implementation that could drift. `α` reuses the phonon CPHF unchanged: the field
+operator is on-site, so it lives entirely in the `T = 0` block and carries no Bloch phase.
+`kpoint_hessian`'s reference setup was factored into `prepare_kresponse` so the Hessian and the
+field response share one converged state — two copies would be two chances to sample a
+different reference, and a response taken at a state that is not the SCF state is wrong in a
+way that still converges.
+
+**Validated against routes that share no code past the SCF**, and by *rate* rather than by a
+tolerance chosen after the fact:
+
+| identity | result |
+|---|---|
+| `Z*` vs the molecular atomic polar tensor (a **field** derivative), vs box size | `1/L^3.01` |
+| `α` vs a molecular **finite-field** `∂µ/∂F`, vs box size | `1/L^3.00`, `1/L^3.01` |
+| `Σ_a Z*_a` on a neutral cell | 2.3e-13 e |
+| `α_αβ − α_βα` before symmetrisation (two separate CPHF solves) | 3.5e-14 Bohr³ |
+| `α` under a rigid translation | 9.3e-15 Bohr³ |
+| LO–TO splitting vs the closed form | 1e-6 cm⁻¹ |
+
+The `1/L³` rate is the point of those first two rows. A molecule repeated on a lattice is not
+an isolated one — each cell sits in the field of every image — so the two routes cannot agree
+to machine precision at any finite box, and a fixed tolerance at one box size could not tell a
+converging image effect from a genuine disagreement. A dipole array falls off as `1/L³`; a
+fitted exponent of 3.0 says the residual is the images.
+
+**The position-operator approximation is stated and measured, not hidden.** A uniform field is
+not a periodic perturbation, so the field operator evaluates `F·R_A` in the home cell and
+repeats it. A *rigid translation* is then exactly invariant — it adds a multiple of the
+identity, whose occupied–virtual projection vanishes because the bands are orthonormal, which
+is why `the_polarizability_is_exactly_invariant_under_a_rigid_translation` holds to 9e-15 and
+not merely to a tolerance. What is genuinely ambiguous is the **branch**: which image of each
+atom is called the home cell. `polarizability_origin_sensitivity` probes exactly that, by
+re-wrapping with the origin at the middle of each periodic axis — a translation probe would
+have returned zero on every system ever given to it and measured nothing.
+
+**LO–TO is not applied on top of DFPT, and that is a test rather than a comment.** DFPT's
+`D(q)` already carries the long-range term through the Ewald kernel at finite `q`, so stacking
+the non-analytic correction on it would count the same physics twice. The separation is
+structural — the method lives on `ForceConstants`, and `DfptResult` has no equivalent — and
+`the_dfpt_route_already_carries_the_long_range_term` measures the DFPT spectrum with
+`LongRange::Off` against `Auto` and finds **265 cm⁻¹**, so if the term ever went missing from
+that path the guard would notice.
+
+`ε(q)` at general `q` is deliberately **not** shipped. Its `q → 0` limit is `ε∞`, which is
+here; beyond that limit the `q`-dependence of the screening in a minimal-basis NDDO model with
+a truncated position operator would be decoration, and there is nothing to validate it against.
+
+### Changed — four more hot loops are parallel, and still bit-identical
+
+`gradient::electronic_gradient_fixed_density` and its unrestricted twin,
+`repulsion::core_core_energy` and `core_core_gradient`, and
+`pbc::gradient::electronic_gradient_and_virial` were serial loops over `O(N²)` atom pairs, each
+pair carrying `O(norb⁴)` of dual-number arithmetic. The *finite-difference reference* path in
+`gradient` has been parallel since 0.2.0; the closed-form one that actually runs was not.
+
+Each now collects its per-pair contributions **in pair order** and accumulates them serially,
+rather than using a rayon `reduce`. That is the whole design: a parallel reduction associates
+according to how the work happened to be scheduled, so the sum would move in its last bits from
+run to run — and the core–core energy is compared against MOPAC to 1e-8 kcal/mol. Collecting in
+order keeps the arithmetic the serial arithmetic, so these are bit-identical to before.
+
+`fock.rs`'s two-centre loop is **not** among them, deliberately. Its pairs write into
+overlapping atom blocks, so it needs either per-thread `O(nao²)` accumulators — gigabytes at
+1500 atoms — or a row-atom decomposition that visits every pair twice. It is worth doing and it
+is not the cheap win the other four were.
+
+### Added — the DFPT surface: `LongRange`, eigenvectors, and validation
+
+* **`LongRange::{Auto, Require, Off}`.** `Off` is not a shortcut but an instrument: the
+  difference between `Auto` and `Off` *is* the long-range contribution, so its size becomes
+  something to measure rather than argue about. On a polar HF crystal at `q = ¼` it moves the
+  spectrum by **269 cm⁻¹**.
+* **Phonon eigenvectors.** `hermitian_eigen` computed them and every frequency routine threw
+  them away, so a caller could not ask what actually moves in a mode. `DfptResult::modes`
+  returns them, complex — `D(q)` is Hermitian away from Γ, and the real part alone is a
+  standing wave where the physics is a travelling one.
+* **`keep_response`**, and `k_points`, `eigenvalues`, `occupations` on the result.
+* **Entry points** `frequencies_dfpt`, `modes_dfpt`, `force_constants_at_q`,
+  `dynamical_matrix_dfpt_default`, and a re-export block in `pbc::mod` — `pub mod dfpt` alone
+  left every caller writing `pm6_rs::pbc::dfpt::…` while every neighbouring module was
+  re-exported.
+* **A `q` on a non-periodic axis is refused.** An *integer* component there used to pass the
+  commensurability guard — `q·n` is trivially integral when `n = 1` — and then vanish from the
+  phase, so the request was silently answered as if it were Γ.
+
+The k-set is deliberately **not** an option here. The coupled-perturbed equations assume the
+zeroth-order state satisfies the SCF condition, so a response sampled on a finer mesh than the
+density it is built on would be the response of a different functional. The mesh lives in
+`KpointOptions`, which is what the SCF runs on and what the response reads back, so there is one
+mesh and nothing to keep in step; a second place to name it would create exactly that hazard.
+
+### Added — Born effective charges
+
+`pbc::response::born_charges` returns `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}`, one `3 × 3` per atom. New
+module, the periodic twin of `crate::response`, which carries the molecular atomic polar tensor
+and infrared intensities.
+
+Two things it deliberately does **not** do. It does not add a solver: a Born charge is a
+displacement derivative, which is what the phonon response already computes, so this runs DFPT
+at `q = 0` with `keep_response` and reads the origin block. And it does not re-derive the
+dipole: `∂µ` is `dipole::dipole_au` evaluated on the *response* density, since the dipole is
+linear in the density apart from the charges it is handed. Feeding it `(Δp, ΔQ)` gives
+`Σ_b R_b ΔQ_b` and every hybridization moment — including the **p–d** channel, worth 1.39 D on
+H₂S alone, and exactly the term a hand-written `Z*` would forget. `Z*` is therefore consistent
+with this crate's own dipole by construction rather than by a second expression that could
+drift from it.
+
+Validated against a route that shares no code past the SCF: `response::dipole_derivatives`
+reaches the same tensor by differentiating with respect to an **electric field** instead of a
+displacement. For water they agree — but not to machine precision at any finite box, and they
+should not, because a molecule repeated on a lattice carries the dipole field of its images and
+an isolated one does not. So what is asserted is the **rate**:
+
+| box | `max |Z* − APT|` |
+|---|---|
+| 40 Bohr | 2.316e-4 e |
+| 60 Bohr | 6.828e-5 e |
+| 80 Bohr | 2.875e-5 e |
+
+`1/L^3.01` across both steps — a periodic array of dipoles interacts as `1/L³`, so the leftover
+is the images and not a disagreement about the response. A fixed tolerance at one box size
+could not tell those apart.
+
+The sum rule `Σ_a Z*_a = δ_αβ Q_total` closes to **2.3e-13 e**, and is reported by
+`born_charge_sum_rule` rather than imposed: the residual measures how well the
+coupled-perturbed equations were solved, and subtracting it away would destroy the only cheap
+check on the output. `Z*` differs from the Mulliken charge by up to 0.142 e on water, which is
+the charge transfer the quantity exists to capture — a rigid-ion model would return `δ_αβ Q_a`
+and there would be nothing to compute.
+
+### Added — the acoustic sum rule at the zone centre is pinned
+
+The Ewald kernel diverges at Γ in every dimensionality, so whether that divergence survives
+into `D(q)` is a real question. It does not — the row sum is a *difference* of kernels, and
+`Σ_b Q_b = 0` supplies one power of `q` — but "it does not" is worth a test rather than a
+paragraph. Swept over six decades, the sum rule closes as **q^1.000** in 3-D, on a slab and on
+a wire; `ASR · q²` falls by `10⁴` per step where a genuine `1/q²` would hold it constant.
+
+Swept rather than bounded at one `q` on purpose: a `1/q²` term with a small coefficient is
+invisible at `q = 0.1` and dominant at `q = 10⁻⁵`, and only an exponent tells them apart.
+
+### Fixed — `calculate` ran no physical-validity checks at all
+
+`single_point` has run the `sanity` layer since 0.2.1. `calculate` — the entry point the ASE
+calculator uses, and so the one most results come through — ran none, and took no `strict`.
+That inverts the design note the layer was written under: a guardrail is only worth having on
+the path people take.
+
+Every engine now produces its report on `Computed`, so the binding layer has nothing to
+decide: `check_molecular` for the dense molecular paths, `check_periodic` for the periodic
+ones (it existed and was referenced only by its own unit test), and the geometry checks for
+divide-and-conquer, whose density matrix the rest of the checks are statements about and which
+it never forms.
+
+### Added — `scf` and `strict` on the ASE calculator
+
+`h4_smoothing="c2"` is the setting `Pm6Options` documents as what you need for "optimization,
+MD, Hessians or phonons" with `pm6-d3h4`, and the calculator that exists to do MD had no way to
+ask for it — the whole `scf` dict was unreachable from ASE. Both are settings now, so
+`check_state` invalidates on them like any other.
+
+### Fixed — the release archive dropped a third-party licence
+
+`make_release_zip.py` excludes the vendored MOPAC oracle by matching the path component
+`mopac`, and that rule matches **any** component — so it also dropped
+`third_party/mopac/LICENSE`, a file `THIRD_PARTY_NOTICES.md` points at and the Apache-2.0 terms
+require shipping. A rule aimed at a build artefact reached a licence.
+
+`third_party/` is now exempt outright, and the archive fails if any notice is missing, the way
+it already did for the parameter tables. Anchoring the `mopac` rule to the top level instead
+does *not* work — the oracle lives at `tools/oracle/mopac/`, and trying that shipped 3.5 MB of
+`.exe`.
+
+### Changed — the k-point CPHF is a conjugate gradient
+
+`solve_cphf_k` was a damped Pulay fixed point while its Γ twin `solve_cphf` has always solved
+the same operator by preconditioned conjugate gradient with the orbital-gap preconditioner. It
+is CG now, on the same operator with the same preconditioner.
+
+Pulay on the residual is *also* a Krylov method, which is why it was a large improvement over
+plain damping when it was added. What CG adds is a short recurrence — no history to store, no
+Gram matrix to go singular near convergence — and an optimality property per step. The damped
+iteration is kept behind it for a reference that is not positive definite, which is a statement
+about the reference rather than about the solver.
+
+## 0.2.3
+
+The correction Hessian stops being the slowest path in the library, by differentiating each
+classical term over its own atoms instead of the whole energy over every atom pair.
+
+### Changed — the correction Hessian is `O(N_terms)`
+
+It used to loop over `O(N²)` atom pairs, differentiating the **entire** correction energy five
+times for each, so the total was `O(N²)` blocks × `O(N²)` terms. But every classical term is
+few-body: the H–H repulsion and the halogen term are pair terms, hbsimple is a three-atom term,
+and an H4 hydrogen bond depends on its donor, acceptor and bridging hydrogen plus their
+covalently bonded neighbours.
+
+Each term is now enumerated once, differentiated over **its own atoms**, and scattered as `3 × 3`
+blocks — the same shape `skeleton_hessian` uses. On the 102-atom benchmark, which is a 34-water
+cluster and so the worst case for these terms:
+
+| | 0.2.2 | 0.2.3 |
+|---|---:|---:|
+| PM6 Hessian | 2.6 s | 2.6 s |
+| PM6-D3H4 Hessian | 30.2 s | **2.6 s** |
+| ratio | 11.7× | **1.0×** |
+
+The correction is no longer distinguishable from the plain Hessian it sits on.
+
+Automatic differentiation rather than a hand-derived closed form, and deliberately: the D3
+dispersion is closed form because a coefficient times a damped power law is tractable to derive
+and check, whereas an H4 term is a product of seven factors, three of them sums of
+covalent-valence contributions behind piecewise branches. Per-term differentiation costs the
+same `O(N_terms)` and is exact by construction.
+
+**The distance screen is gone.** The old loop skipped atom pairs beyond 40 Bohr, worth about
+`6e-10 eV/Bohr²`; with every term scattered there is nothing to screen, so the correction
+Hessian is now exact everywhere. That was the last approximation in it.
+
+### Fixed — the covalent-valence sums walked the wrong neighbourhood
+
+`cvalence_contribution_g` is **identically zero** beyond `1.6 × (covalent radii sum)` — about
+1.55 Å for O–H. But `cvalence_total_g` and the three H4 scaling factors iterated the **20 Bohr**
+short-range list, so on a water cluster they walked ~100 neighbours where 2 can contribute, on
+every evaluation.
+
+The term enumerator now resolves the covalent neighbourhood once and the evaluators read that.
+Exact for the value *and* every derivative, since what is dropped is identically zero. Measured
+back-to-back on the benchmark, one H4 energy evaluation went from **11.77 ms to 3.55 ms**, with
+the untouched terms unmoved either side (dispersion 7.25 → 6.89, hbsimple 14.0 → 12.3 — run-to-run
+noise) confirming the comparison was measuring what it claimed.
+
+### Corrected — the 0.2.2 timing table was partly measuring dead-code elimination
+
+The per-term measurement published in 0.2.2 discarded each result with `let _ = …`, which lets
+the optimizer delete the work. Re-measured with `std::hint::black_box`:
+
+| term | 0.2.2 published | actually |
+|---|---:|---:|
+| D3 dispersion | 2.6 ms | 7.3 ms |
+| hbsimple | 11.4 ms | 14.0 ms |
+| H4 | 9.5 ms | 11.8 ms |
+
+The conclusion those numbers were used for — that the hydrogen-bond terms dominate and
+dispersion is a minority share — survives, and the work it directed was the right work. The
+figures themselves were wrong and are corrected here and in `docs/performance.md`.
+
+### Fixed — latent issues found while reading
+
+* **A dead branch in the dispersion Hessian.** `d3_hessian.rs` selected the owners of a
+  coordination entry with `if k != i || cw.self_image`, but `self_image` is *defined* as
+  `i == j`, so the condition is a tautology and the `else` never ran. Both partners always take
+  the contribution, which is what `coordination_numbers_g` does. Simplified, and the
+  `self_image` field dropped.
+* **hbsimple's term set depends on the stored pair order.** Bridging hydrogens are enumerated
+  from the neighbours of `pair.i` only, so which hydrogens are found depends on which way round
+  the neighbour list happened to store the pair. `eabh_g` is symmetric under swapping the two
+  heavy atoms, and a hydrogen near one end but not the other sits far from the pair's midpoint
+  where the `dampm` sigmoid drives the term to zero — so it does not reach the answer. That was
+  an argument; it is now a test that reverses the atom order and compares.
+* The `N × 3N` intermediate in the dispersion Hessian is documented as `O(N²)` — smaller than
+  the `3N × 3N` Hessian it feeds, so never the binding constraint.
+
+### Added — the branch coverage the old tests did not have
+
+An H4 term is a product of seven factors, and three of them return `1.0` immediately unless the
+geometry is right: the water scaling needs two oxygens, the charged-donor scaling a nitrogen of
+valence > 3, and the carboxylate scaling an acceptor oxygen bonded to a carbon that carries a
+second oxygen. A suite that ran only on water would pass with the carboxylate chain entirely
+unimplemented.
+
+`tests/correction_term_hessian.rs` gives each branch its own geometry — water trimer, acetate,
+ammonium, a chloromethane/ammonia halogen bond, and a chain spanning past the old 40 Bohr
+screen — and holds every element to `1e-12 eV/Bohr²` against automatic differentiation of the
+same energy, plus translational invariance and symmetry. Worst observed: `4.4e-14`.
+
+Two claims the integration gate cannot see directly are pinned as unit tests: that an H4 term's
+declared atom set really is everything it depends on (every atom outside it is displaced and the
+term must not move — this is the assumption the whole scattering rests on), and the hbsimple
+order-invariance above.
+
+## 0.2.2
+
+The D3 coordination-number chain rule in closed form, and a measurement that moves the
+blame for the correction Hessian's cost off it.
+
+### Added — the D3 dispersion Hessian in closed form
+
+The coordination-number chain rule is now expanded analytically rather than left to
+automatic differentiation. The dispersion energy is
+
+```text
+E = −Σ_P C6_P(CN_i, CN_j) · g_P(r_P)
+```
+
+and the difficulty is that `C6` reaches the geometry through both coordination numbers,
+each itself a sum over that atom's neighbours — so displacing an atom changes a pair it
+does not belong to. Writing that out gives four terms: the direct radial one, two
+non-local chain-rule couplings, and the coordination Hessian. Every piece is derived —
+the logistic coordination weight through `r_cov/r`, the zero-damping functions, and the
+Gaussian-weighted `C6` ratio with the quotient rule at both orders.
+
+The two non-local terms are assembled as **matrix triple products**, `−Gᵀ K G` and
+`−(Sᵀ G + Gᵀ S)` with `G[m, aα] = ∂CN_m/∂R_aα`. Written as the nested loops they appear
+to be, they cost `O(n_disp · n_cn²)` per atom, which on a compact molecule is `~10⁸`
+scattered block updates and no faster than the AD it replaces.
+
+Gated against automatic differentiation of the *same* energy — not a finite difference,
+which would confound the derivation with truncation. It agrees to **1.8e-16 eV/Bohr²**,
+with the acoustic sum rule at `4e-19` and symmetry at `2e-19`.
+
+**It also removes an approximation.** The old path screened dispersion blocks at 40 Bohr
+and left the rest at zero, a documented error of about `6e-10 eV/Bohr²`. The closed form
+is assembled over the whole system, so those blocks are now exact — measured at
+`3e-24` against the unfiltered reference. The screen that remains covers only H4, the
+H–H repulsion and the halogen term, all of which read the 20 Bohr short-range list, so
+two atoms sharing one are at most 40 Bohr apart: the screen now covers its entire
+coupling range **exactly**, rather than by an argument about decay.
+
+### Changed — where the correction Hessian's time actually goes
+
+`docs/performance.md` and this project's own notes attributed the cost to the D3 term.
+Measured per automatic-differentiation evaluation on the 102-atom benchmark, that is
+wrong:
+
+| term | ms per AD evaluation | in f64 |
+|---|---:|---:|
+| hbsimple (PM6-D3) | 11.4 | 0.41 |
+| H4 (PM6-D3H4) | 9.5 | 2.0 |
+| **D3 dispersion** | **2.6** | — |
+| H–H repulsion | 0.42 | — |
+| halogen | 0.04 | — |
+
+So the dispersion was **about a fifth** of the work, and removing it is worth that much
+and no more. The rest is the hydrogen-bond term, and the `Dual2`-to-`f64` ratio of 29×
+for hbsimple says it is arithmetic rather than allocation.
+
+The shape of the remaining cost is now clear and is recorded rather than guessed at: the
+loop evaluates the **whole** correction energy five times for each of its `O(N²)` atom
+pairs, so it is `O(N²)` blocks times `O(N²)` terms. Changing that order needs the same
+treatment applied to the hydrogen-bond term — or, more cheaply, differentiating each
+few-body term over its own atoms and scattering, which is `O(N_terms)` instead of
+`O(N_blocks · N_terms)`. Neither is in this release, and `docs/performance.md` says so
+with the numbers above rather than repeating the claim this measurement disproved.
+
+### Changed — documentation
+
+`docs/scope.md` no longer names other semiempirical methods when saying what is out of
+scope; it states the scope positively instead.
+
+### Compared against `pm6-rs_proto-0.2.1`
+
+Every file differing between that archive and this tree was compared. It contains
+**nothing this tree lacks**: no file exists only there, and every line present there and
+absent here is code deliberately replaced — the closed-shell `−0.5` exchange factor that
+made open-shell periodic gradients wrong, the CPHF loop that ran a fixed 60 iterations
+and returned regardless, `.expect()` on user-reachable paths, the `O(N²)`
+`vec![false; nao*nao]` bitmap in divide-and-conquer, and the "arbitrary `q`" /
+"closed shell only" documentation claims since corrected. Nothing was adopted.
+
+## 0.2.1
+
+Perturbation theory on the k-mesh, a native complex eigensolver, an external
+electric field with the response properties that follow from it, and a round of
+scaling-order reductions found by reading rather than profiling.
+
+### Added — a uniform external electric field
+
+`Pm6Options::electric_field` (V/Å, `None` by default) enters the SCF, so the energy,
+the analytic gradient and the analytic Hessian all carry it. RHF and UHF, dense and
+divide-and-conquer. A periodic cell is **refused**, not ignored: a uniform potential
+`−F·r` is not lattice-periodic, so it has no meaning there.
+
+The dipole operator and the field perturbation now live in one module,
+`src/dipole.rs`, because they are one thing seen twice — the field's one-electron
+operator is the transpose of the dipole expression. Getting that identity right is
+what makes `dE/dF = −µ` hold to round-off rather than to a finite-difference step,
+and it is checked directly (`Tr[P·∂h/∂F] = −µ_elec` to `1e-12`) as well as through a
+finite field (`1e-6`).
+
+Two details that are easy to get wrong and are therefore pinned by tests:
+
+* **Electrons and nuclei couple with opposite signs**, and the s–p hybridization
+  matrix element is `+dd·F_α` on *each* of the symmetric pair, not `−2·dd·F_α` on one
+  — the factor of two in the dipole comes from the trace, not from the operator.
+* The field reaches the Hessian **only** through the CPHF right-hand side. Its
+  fixed-density second derivative is identically zero, so an implementation that put
+  the field in `h_core` and forgot `∂h/∂R` produces a symmetric, plausible, and
+  entirely wrong Hessian. Deleting that term moves the answer by 0.116 eV/Bohr²,
+  230× the test tolerance.
+
+**MOPAC's `FIELD=` keyword is the negative of the physical field.** Measured on water,
+`dE/dF_mopac = +µ` to six significant figures. Passing the same triple to both codes
+reverses the linear term while the quadratic (polarizability) term still agrees, so a
+one-sided comparison would not notice; the oracle test scans both signs.
+
+### Added — response properties
+
+* **Atomic polar tensor** `∂µ/∂R`, the dense uncontracted `3N × 3` tensor, by the
+  interchange theorem: **three** coupled-perturbed solves in the field rather than
+  `3N` over the nuclei, so the cost does not grow the way a Hessian does. Validated
+  three independent ways — against a finite difference of the dipole, against
+  `∂(analytic gradient)/∂F` (agreeing to `4.4e-8 e`, with the error scaling as `h²`
+  across a decade of step), and against the charge sum rule `Σ_A APT_A = q·1`.
+* **Infrared spectrum**, in both requested forms: intensities in km/mol on the normal
+  modes, and the raw tensor above. The km/mol constant is derived from SI rather than
+  pasted in, and asserted against both published forms (`974.88` per `e²/amu` and
+  `42.2561` per `D²Å⁻²amu⁻¹`, the same number under different units).
+* **First-order orbital response** `U^b` — the coupled-perturbed amplitudes the
+  Hessian contracts and discards. Opt-in and lazy, and refused up front when the
+  `O(3N·n_occ·n_vir)` set would exceed the Hessian memory budget, since the Hessian
+  streams them in chunks precisely to avoid holding them all.
+* **Normal-mode vectors** on `VibrationalModes`, Cartesian `L = M^{−1/2}v` normalized
+  so `Σ_i m_i|L_i|² = 1` — the convention in which `∂µ/∂Q = APTᵀ·L` needs no further
+  mass factor. Eigenvalues and eigenvectors are now sorted *together*; sorting the
+  values alone was harmless while the vectors were discarded and would have silently
+  mismatched every mode the moment they were returned.
+* **Molden export** (`src/molden.rs`): `[Atoms]`, `[STO]`, `[MO]` for both spins, and
+  optionally `[FREQ]`/`[FR-NORM-COORD]`. Stated plainly in the docs: NDDO treats its
+  basis as orthonormal, so the coefficients are not a variationally exact expansion in
+  the Slater functions the file declares, and `[STO]` is ignored by most viewers other
+  than Molden itself.
+* **Molecular orbitals** out of the API at last — energies, coefficients and
+  occupations, both spin channels.
+
+All of it reaches Rust, `pm6_rs.native`, the ASE calculator and the `pm6-rs` CLI;
+the expensive products are lazy everywhere.
+
+### Fixed — UHF discarded its beta orbitals
+
+`uhf_loop` diagonalized the beta Fock and threw the result away, so an open-shell
+molden file had no beta orbitals to write and `homo_ev`/`lumo_ev` reported the alpha
+frontier even when the beta one was higher. `Pm6Result` gains `beta:
+Option<SpinOrbitals>` — **a breaking change to a public struct** — and the reported
+frontier orbitals are now `max(HOMO_α, HOMO_β)` and `min(LUMO_α, LUMO_β)`.
+
+### Fixed — every d-element dipole was wrong
+
+Validating the dipole *vector* against MOPAC for the first time — the suite had only
+ever checked `|µ|` for water, which has no d shell — found that every d-element dipole
+was missing MOPAC's **p–d hybridization channel**. The error was not small: H₂S came
+out at −2.783 D against MOPAC's −1.395 D.
+
+What localized it was comparing the **pieces** rather than the total. The Mulliken
+charges agreed to `4e-5 e` and the point-charge term to `2e-4 D`, so the whole error
+sat in one absent term rather than in the SCF. A test on the summed dipole would only
+have said "the d dipole is wrong".
+
+The term is now implemented from the standard Cartesian `⟨p|r_α|d⟩` angular
+coefficients — `±1/√3` and `+2/√3` for the `d_{z²}` couplings, unity for the rest —
+with `ddp[5]`, the MNDO-d p–d charge separation, as the radial part. That is a
+derivation with nothing free to adjust, and it reproduced MOPAC on the first
+evaluation:
+
+| molecule | before | after | MOPAC |
+|---|---:|---:|---:|
+| H₂S | −2.783 D | −1.394 D | −1.395 D |
+| PH₃ | −2.482 D | −1.954 D | −1.954 D |
+| HCl | 1.718 D | 1.459 D | 1.459 D |
+
+PH₃ agrees to `9e-8 D`; H₂S and HCl to `~1e-4 D`, which is the level at which the
+charges themselves agree. Symmetric d systems (SiH₄, TiCl₄) were and remain exactly
+zero.
+
+The same term is added to the **field operator**, or `Tr[P·h] = −µ_elec·F` would break
+for every d element — silently, since that identity's own test used water. It is now
+checked on H₂S as well.
+
+Everything built on the dipole is corrected with it: the atomic polar tensor, infrared
+intensities, and the external-field energy of a d-block molecule.
+
+### Fixed — the DFPT response diverged for any `q` off the k-mesh
+
+**The most serious defect in this release, and it predates it.** The self-consistent
+response carries wavevector `q` and is represented by a Bloch sum over the k-mesh:
+the kernel reads `Δp(T) = Σ_k w_k e^{−ik·T} ΔP(k)` and re-applies `e^{iq·T}`. That
+round trip closes only when `k → k + q` maps the mesh onto itself — when `q` is a
+vector *of* the mesh.
+
+Off it the fixed-point map is not the physical one and the iteration diverges. On a
+`[2,1,1]` mesh at `q = ¼`:
+
+| mixing | after 400 iterations |
+|---|---|
+| 0.5 | `2.8e40 cm⁻¹` |
+| 0.2 | `1.1e14` |
+| 0.05 | `6.4e5` |
+| 0.01 | `4.9e3`, still not converged |
+
+Damping slows the blow-up and never stops it, which is what distinguishes a wrong
+fixed point from a stiff one. The same `q` on a `[4,1,1]` mesh converges in 48
+iterations.
+
+The module **documented** the requirement — "the response needs `k` and `k+q` from the
+same unfolded set" — and never enforced it. Every existing test used `q ∈ {0, ½}` on a
+`[2,1,1]` mesh, which are exactly the two commensurate values, so nothing exercised the
+failing regime. And the divergence *was* detected: it was reported as
+`converged: false` while the frequencies were returned beside it, so no caller stopped.
+
+Both halves are closed. `q` off the mesh is refused with a message naming the mesh that
+would accept it, and a response that fails to converge is now an error rather than a
+flag. `tests/dfpt_commensurability.rs` covers the refusal, the acceptance, the
+non-periodic axis, and the unconverged case.
+
+**The "arbitrary `q`" claim in 0.2.1's own release notes was therefore wrong** and is
+corrected throughout: perturbation theory computes `D(q)` at any `q` *of the k-mesh*,
+at a cost independent of `q`. That is still a real advantage over the supercell route —
+which needs a supercell large enough for `Φ` to decay, growing cubically — but it is not
+an arbitrary wavevector.
+
+The same "iterate a fixed number of times and return whatever we have" pattern was in
+the **periodic CPHF** (`pbc::hessian`), which ran 60 iterations and returned regardless.
+It now errors, as the molecular CPHF already did.
+
+### Fixed — latent bugs
+
+* `vibrational_analysis` sorted eigenvalues with `partial_cmp(..).unwrap()`, which
+  panics on a NaN. A non-finite eigenvalue is now a diagnosed error.
+* `pbc::dfpt::full_mesh` ignored `KMesh::gamma_centred` and hard-coded the Γ-centred
+  convention, so a shifted Monkhorst–Pack mesh gave a response built on one sampling
+  of the zone and a density built on another — converging perfectly well and wrong.
+* The long-range term of `D(q)` was dropped **silently** when the Ewald splitting
+  could not be formed (`if let Some(..)` with no `else`). It is an error now: without
+  it the dispersion is missing the whole LO–TO physics while looking ordinary.
+* The DFPT response used a chemical potential refitted to the union of the `k` and
+  `k+q` band sets. In a gapped system `µ` is arbitrary within the gap so this was
+  harmless — which is why every existing test passed either way — but in a metal it
+  produces occupations inconsistent with the ground-state density. The SCF's own `µ`
+  is used now.
+* The occupation difference quotient skipped `df == 0.0` (an exact float compare on
+  *smeared* occupations) and `|Δε| < 1e-8`, discarding real Fermi-surface
+  contributions without a diagnostic. The degenerate limit `∂f/∂ε` is taken instead;
+  `Smearing::occupation_derivative` supplies it analytically for Fermi–Dirac and
+  Gaussian.
+* Six `.expect()` calls on user-reachable paths in `python_pbc.rs` are gone —
+  `compute` now takes `Option<(Cell, KpointOptions)>`, so "a cell without k-point
+  options" is unrepresentable rather than a panic.
+* `pm6-rs optimize --cell` silently ignored the cell and returned a molecular result.
+  It errors, as the Rust CLI already did.
+* `run_pm6_kpoints` lost its documentation to a mis-attached doc comment.
+
+### Added — packaging and portability
+
+`python -m pm6_rs` runs the CLI without needing the console script on `PATH`, which a
+`--user` install routinely fails to arrange.
+
+An encoding audit, prompted by the observation that a Unicode problem breaks
+`pip install` on some platforms and not others:
+
+* Eight `open()` calls in `tools/` had no explicit encoding, so they decoded with the
+  **locale codepage** — cp1252 on a Western Windows box, cp932 on a Japanese one,
+  UTF-8 on Linux. `tools/oracle/run_mopac.py`, the harness this release's validation
+  depends on, was among them.
+* A UTF-8 BOM in `.gitignore`.
+* `tests/test_packaging.py` now enforces all of it: no locale-dependent text `open()`,
+  nothing non-ASCII reaching `print()` in the shipped package, every tracked file valid
+  UTF-8 without a BOM, and the console script exercised end-to-end under an ASCII-only
+  stdout. Verified separately by building the sdist, installing it into a clean venv,
+  and running it under cp932, cp1252 and ascii.
+* `tests/test_stubs.py` compares `_native.pyi` against the extension's own
+  `__text_signature__`. It found a real mismatch on its first run.
+
+### Changed — scaling orders
+
+Measured wall-clock on a shared machine is too noisy to attribute, so this round
+targeted complexity found by reading. `docs/performance.md` has the full table; the
+headline entries:
+
+* Divide-and-conquer lost two surviving quadratic terms — a dense `n_ao × n_ao`
+  bitmap in `density_support` and a full-matrix `P_tot` sum per iteration — and its
+  geometry-only per-subsystem setup is now built once instead of per iteration. With
+  the subsystem solve parallelized (deterministically, so results stay
+  bit-reproducible) it is **4.5× faster at 98 atoms and 3.5× at 1538**, and it
+  overtakes the dense path at ~98 atoms instead of ~390.
+* The DFPT second-order contraction is done in real space using an identity the code
+  already had the pieces for, removing an `N_k` factor and every Bloch transform from
+  that stage, and dropping peak response memory from `O(N³·N_k)` to `O(N_t·n_ao²)`.
+* Two linear scans of the translation list, both called from inside `n_ao²` or
+  `norb⁴` loops, became `O(1)` lookups.
+* `phonons_dfpt` prepares once per dispersion rather than once per `q`; the SCF, pair
+  list, Fock rebuild and correction Hessian do not depend on `q`.
+* `Pm6Parameters::standard()` is parsed once per process instead of on every call —
+  eight embedded CSVs including the 855 kB D3 table, previously re-tokenized on every
+  energy evaluation.
+* The ASE calculator ran **two** SCF solves per energy+forces step, the second only to
+  fetch the dipole. Measured 1.81× on a 102-atom step.
+* The correction Hessian's off-diagonal blocks need five `Dual2` evaluations per atom
+  pair instead of nine, at identical per-evaluation cost. Its *order* is still `O(N⁴)`.
+
+### Fixed — every periodic gradient used the closed-shell exchange expression
+
+**The most consequential defect found in this round, and it predates the release.**
+The NDDO exchange energy is `−Σ_σ P^σ·P^σ`. For a closed shell that collapses to
+`−½ P·P` with the *total* density, and every periodic derivative path was written only
+in that form: `pbc::gradient`, `pbc::kgradient`, and through the latter the
+divide-and-conquer gradient. Nothing gated it on the reference, so an unrestricted cell
+contracted the total density where it needed the two spin channels. (`pbc::hessian` has
+the same expression but explicitly refuses UHF, so it was never wrong.)
+
+It fails **quietly**. The energy is right, the SCF converges, the gradient is smooth,
+the forces point in sensible directions, and a geometry optimiser walks downhill.
+
+| doublet H₃ chain | analytic vs finite difference of its own energy |
+|---|---|
+| before | `2.9e-5 eV/Bohr` |
+| after | `6.9e-8 eV/Bohr` |
+| the same test, closed shell | `6.9e-8 eV/Bohr` |
+
+Differencing that gradient again to build phonons moved a soft mode by **7 cm⁻¹**
+(`−105.7` against a true `−112.4`).
+
+It survived because comparing one analytic derivative against another shares whatever
+assumption both were written under. `tests/open_shell_gradients.rs` differences the
+**energy** instead, across all three paths and both references at the same tolerance —
+the energy path and the gradient path have no code in common past the density.
+
+### Added — open-shell (UHF) DFPT
+
+`dynamical_matrix_dfpt` refused `scf.unrestricted` outright. The response is now
+spin-resolved throughout: `skeleton_q`, `bare_perturbation` and `fock_response_q` take
+the exchange density and its weight as arguments rather than assuming the closed-shell
+pair, and `solve_one` iterates the channels **together** — they are coupled, since
+Coulomb sees `Δp^α + Δp^β` while exchange sees only its own spin. Each channel fills
+from its own `µ`; `KpointResult` gains `fermi_beta_ev` for it, since the β chemical
+potential was previously computed and discarded.
+
+Two checks, because they fail differently:
+
+* A closed-shell cell forced through the unrestricted path reproduces the restricted
+  answer to `1.8e-15 eV/Bohr²`. That is the factor-of-two conventions, and it needs no
+  oracle — the open-shell weights *must* collapse onto the closed-shell ones.
+* A genuinely spin-polarised cell against a UHF supercell: `0.106 cm⁻¹`, the residue
+  being the supercell's own finite-difference truncation on the stiffest mode.
+
+The second of those is what found the gradient bug above. It first read 6.7 cm⁻¹, and a
+third opinion — the *molecular* UHF Hessian, agreeing with DFPT to `0.007 cm⁻¹` —
+identified the supercell rather than the response as the wrong side.
+
+### Added — the long-range term in 2-D and 1-D
+
+`phased_kernel_hessian` was 3-D only, and a lower-dimensional cell carrying real charges
+was refused at `q ≠ 0` rather than answered without it. Both dimensions are now
+implemented, each on its own terms:
+
+* **2-D**, from the Parry bracket `pbc::ewald` already uses for the energy, with `G`
+  replaced by `K = G + q` throughout and the `G = 0` term kept only at Γ. The
+  `z`-derivatives are written out rather than differentiated naively: the Gaussian
+  pieces cancel in `f′` and reinforce in `f″`.
+* **1-D**, summed directly with no Ewald splitting — for the same reason the wire
+  *energy* is summed directly, and one better: `∇∇(1/r)` falls as `1/r³` and `Σ 1/n³`
+  converges absolutely, unlike the energy's `Σ 1/n`. A screened split here would be
+  machinery bolted onto a series that does not need it.
+
+**The zone-centre behaviour is dimension-dependent, and the tests say so.** In 3-D the
+`G = 0` member tends to a finite direction-dependent `−(4π/V) q̂_a q̂_b e²` and the
+kernel genuinely opens — that is LO–TO splitting. In 2-D and 1-D there is no such
+opening, and mirroring the 3-D assertion downward would assert false physics and
+certify a wrong implementation as correct. So what is asserted is the *rate*:
+
+| cell | predicted small-`q` behaviour | measured, halving `\|q\|` |
+|---|---|---|
+| 3-D | finite, direction-dependent | opening matches `−(4π/V) q̂q̂` to `5.2e-11` |
+| 2-D slab | linear in `\|q\|` | ratio `1.997 → 1.998 → 1.999` (linear = 2) |
+| 1-D wire | `q² ln(1/q)` | ratio `3.51 → 3.72 → 3.91` (pure `q²` = 4) |
+
+The wire ratios approaching 4 *from below* are the logarithm.
+
+### Fixed — a Γ-only k-mesh on an undersampled cell is refused
+
+A `[1,1,1]` k-mesh **is** Γ-only sampling and inherits the Γ pathology exactly:
+`P^T = P^Γ` for every translation, so the density matrix cannot decay and an atom
+exchanges with its own image through the full on-site density. `run_pm6_periodic`
+refuses that; reaching the same sampling through `run_pm6_kpoints` did not.
+
+This was a safety net removed by a **performance** change. The k-point SCF used plain
+damped mixing and simply never converged on such a cell, so the caller got an error for
+free. Giving it a Pulay mixer (below) made it converge — on a 3 Å FH cell to
+**−3777.7 eV against a converged −485.2 eV**. Accelerating an SCF is allowed to change
+how fast it converges; it is not allowed to turn a loud failure into a quiet wrong
+answer. `KpointOptions::allow_undersampled_cell` overrides, matching the Γ path.
+
+The bound stops at `n = 1`, deliberately. Beyond one point the phases do cancel and how
+fast is a convergence question the caller owns — demanding the Born–von Kármán supercell
+clear the whole 30 Bohr integral cutoff would mean a 6×6×6 mesh on a 5 Å crystal.
+
+### Changed — Pulay mixing in the three solvers that lacked it
+
+The repo already contained a shape-independent Pulay mixer, written for
+divide-and-conquer and documented as serving "the periodic path". Three iterations were
+not using it:
+
+| solver | was | now |
+|---|---|---|
+| `pbc::kscf` k-point SCF | damped mixing only | Pulay over both spin channels as one vector |
+| `pbc::hessian` periodic CPHF | damping 0.4, stalled at 200 iterations (residual `1.8e-10` against a `1e-10` tolerance) | converges |
+| `pbc::dfpt` response | 135 iterations at mixing 0.5, and a default cap of 80 | **9** |
+
+Worth doing in the last two specifically because those equations are **linear** —
+`(1 − K)Δp = Δp_bare`. Pulay on a linear fixed-point map is a Krylov method, so it
+converges in a number of steps set by the spectrum of `K` rather than by `‖K‖ⁿ`. The
+fixed point is unchanged either way: it is defined by the residual falling below the
+tolerance, not by the path taken to reach it.
+
+This is *not* ADIIS, and ADIIS would not help here: it models a nonlinear SCF energy
+over the convex hull of previous densities, and a linear response equation has no such
+functional and no wrong stationary point to be steered away from.
+
+The DFPT response also now measures the **true** residual `‖G(x) − x‖` rather than the
+change between successive iterates. The two differ by a factor of the mixing weight
+times the kernel norm, so the old measure reported convergence the equation had not
+reached — and extrapolated iterates need not be close to each other at all.
+
+### Fixed — the `q = 0` chemical-potential shift
+
+At `q = 0` the perturbation has a uniform component, so the diagonal occupation response
+enters as `Δf_n = f′(ε_n)(⟨n|ΔV|n⟩ − Δµ)`. The `Δµ` is what enforces charge
+conservation, `Σ_n Δf_n = 0`, and it was absent. Invisible in a gapped system, where
+`f′ ≈ 0` makes both numerator and denominator vanish; it matters for anything with
+weight at the Fermi level.
+
+### Changed — the correction Hessian's coordination list is cut
+
+Its off-diagonal blocks were already screened to `O(N·n_screen)` pairs, but each block's
+evaluations still walked the **whole** coordination list, leaving the loop `O(N²)`.
+
+The apparent obstacle was that `C6` is a nonlinear function of `CN`, so every `CN` that
+is used has to keep its exact *value* and not merely its derivative. What makes the cut
+safe is narrower than that: only D3 reads this list, and `d3_energy_g` reads the `CN`
+vector at exactly two places — `cn[pair.i]` and `cn[pair.j]`, for the pairs left in the
+*already filtered* dispersion list. Keeping the complete neighbourhoods of just those
+atoms is therefore exact.
+
+`tests/correction_hessian_filtering.rs` gates it against the unfiltered AD path on a
+chain long enough to turn the filtering on — and separately pins that the chain *is*
+long enough, so the test cannot quietly stop testing anything. Every computed element
+agrees **bit-identically** (`worst |Δ| = 0.0`), which it should: the retained entries
+keep both their terms and their order.
+
+The same test states the screen's own approximation as a number rather than asserting it
+away: blocks beyond the 40 Bohr coordination screen are left at zero, and the largest
+term that drops is `5.9e-10 eV/Bohr²` against a `1e-8` Hessian tolerance.
+
+### Added — DFPT coverage for the regimes that were never entered
+
+The original six identities all ran on 1-D H/F chains with a `[2,1,1]` mesh at
+`q ∈ {0, ½}` — which is exactly the gap the off-mesh divergence and the refitted
+chemical potential hid in. `tests/dfpt_coverage.rs` adds a d-orbital cell (the `spd`
+arm of the response kernel had never executed), a 3-D cell end to end against the direct
+analytic Hessian, meshes finer than two points, smeared occupations joining the
+unsmeared limit, and the acoustic sum rule on `D(0)`.
+
+The sum rule is asserted on the **matrix**, not on the three lowest frequencies: at an
+unrelaxed geometry the spectrum contains genuine imaginary modes and the three smallest
+eigenvalues are those, not the acoustic ones.
+
+### Added — a physical validity layer, outside the solvers
+
+A solver knows whether its own iteration converged. It does not know whether the fixed
+point it reached describes a real system, and those are different questions.
+
+This release supplied the demonstration. Giving the k-point SCF a Pulay mixer made an
+undersampled cell *converge* — to −3777.7 eV against a true −485.2 eV — where it had
+previously failed to settle and so returned an error. **An improvement to the numerics
+removed the only thing standing between a caller and a meaningless number**, because the
+check was a side effect of a failure rather than a check.
+
+Anything living inside a solver is exposed to that, so `pm6_rs::sanity` takes a finished
+result as data and is run by the API boundary. It has two tiers, and keeping them apart is
+most of the design:
+
+| tier | what it means | default |
+|---|---|---|
+| **violation** | an exact identity is broken — `tr(P)` ≠ the electron count, charges not summing to the system charge, an atomic population outside what its minimal basis can hold | raises: no physically odd system produces one |
+| **suspicion** | a bounded quantity is far outside its plausible range | reported in `result["sanity"]`; `strict=True` raises |
+
+The measured pathology says which tier matters. In that FH cell `tr(P)` was `8.000000`,
+the charges summed to `1e-15`, every occupation was in range — **every exact identity
+held**. What screamed was the band structure, its deepest level at `−864.9 eV`.
+
+So the orbital-energy window is the load-bearing check, and it is **derived from the
+parameter set in use** rather than written down. PM6 is a valence-only minimal-basis
+method, so the one-centre energies `U_ss`/`U_pp`/`U_dd` set the scale of every diagonal
+Fock element; the floor is the deepest of them for the elements present, less a stated
+margin. That puts H₂ at `−161 eV` and HF at `−290 eV` — below any real PM6 orbital, far
+above the `−865 eV` the pathology produced.
+
+Geometry is checked *before* the SCF, because a coincident pair makes the two-centre
+integrals diverge and the SCF then fails with `error=NaN` — true, and useless. The failure
+now names the atoms.
+
+**What the layer cannot do** is certify a result, and the docs say so. A quantity inside
+its bounds has failed to be caught, which is not the same as being right: the
+closed-shell exchange bug above produced energies, charges and orbital energies that were
+all perfectly ordinary. For that class the tool is `sanity::verify_gradient_directional`,
+which differences the *energy* along one direction — two extra evaluations, whatever the
+system size — because the energy path shares no code with the gradient past the density.
+
+### Fixed — the derived products were lazy but not cached
+
+Two different guarantees, and only the first held. Every expensive product was correctly
+never computed during an energy cycle; but only `hessian` reached ASE's `results`, so
+every other derived getter called straight through on each invocation. Asking twice cost
+twice, and `get_frequencies` and `get_ir_spectrum` each built a full analytic Hessian, so
+asking for both built two.
+
+The ASE calculator now memoizes them, keyed on the system's **contents** plus every
+setting that reaches the native layer — not on ASE's `system_changes`, because these
+getters accept an explicit `atoms` that need not be the one ASE last ran, so there is no
+invalidation signal to listen to. Only the most recent fingerprint is retained: a derived
+product is `O(N²)` or worse in memory, and keeping one per geometry an optimizer visits
+would turn a cache into a leak. Results are deep-copied on the way out, so a caller who
+edits the array they were handed cannot corrupt the next caller's.
+
+The double Hessian is gone too, and honestly rather than by aliasing: `ir_spectrum` now
+reports `eigenvalues`, `n_imaginary` and `is_transition_state`, which it computed and
+discarded, making it a strict superset of `frequencies`. The frequency list is served
+from a cached spectrum. The reverse does not hold — a spectrum additionally needs the
+atomic polar tensor — so asking for frequencies *first* still builds two Hessians, and
+that asymmetry is documented rather than hidden.
+
+`tests/test_lazy_and_parity.py` enforces both properties by counting calls into the
+native layer, not by reading comments: tripwires that raise if an energy cycle touches
+anything expensive, and call counters for the caching.
+
+### Fixed — the undersampling override was unreachable from Python
+
+`PeriodicOptions::allow_undersampled_cell` has existed since 0.2.0 and `KpointOptions`
+gained one this release, and **neither was reachable from Python**. So the surface most
+people use could be refused a calculation with no documented way to say "I know — do it
+anyway", while the Rust surface could. A guard with no escape hatch is one people work
+around by editing the library. It is now a parameter on every periodic entry point and a
+constructor argument on the ASE calculator.
+
+### Added — a complete derivative audit
+
+Every analytic gradient in the library is now checked against a finite difference of the
+**energy** it reports, for RHF and UHF at the same tolerance, across all four engines and
+all four method variants:
+
+| | PM6 | D3 | D3H4 | D3H4X |
+|---|---|---|---|---|
+| molecular | ✓ | ✓ | ✓ | ✓ |
+| divide-and-conquer | ✓ | | | |
+| periodic Γ | ✓ | | | |
+| periodic k-point | ✓ | | | |
+
+Fourteen checks, every one agreeing to `6.8e-8 eV/Bohr` — RHF and UHF indistinguishable.
+Comparing one analytic derivative against another shares whatever assumption both were
+written under, which is how the closed-shell exchange bug survived; differencing the
+energy does not.
+
+### Not done
+
+Stated so the gaps are not mistaken for oversights, and enumerated in
+`docs/scope.md`:
+
+* The **analytic `CN` chain-rule expansion** of the D3 dispersion Hessian. The
+  quadratic factor it was meant to remove is gone by other means (above), so what
+  remains is a constant-factor win over automatic differentiation rather than a
+  scaling one.
+* A **metallic** cell validated against a supercell using the same `E − σS` functional
+  and the same `σ`. The machinery is in place and the smeared response is checked
+  against its own `σ → 0` limit, but not against an independent route.
+
+
+### Added — phonons on the k-mesh without a supercell
+
+`pbc::dfpt::dynamical_matrix_dfpt` computes `D(q)` at any k-mesh wavevector directly
+from the primitive cell, at a cost that does not depend on `q`. The supercell
+route remains, and is exact only at the `q` commensurate with its supercell.
+
+Displace atom `A` along `α` with a phase, `u_{Aα}(T) = ε e^{iq·T}`; every
+real-space block is translation-covariant, so the Bloch transform couples exactly
+`(k+q, k)`. Two pieces of bookkeeping carry the whole implementation:
+
+* Every contribution lands in a block whose **row** atom sits in cell 0 and
+  carries `e^{iq·S}` for the cell `S` of the displaced atom, measured from that
+  row atom — four cases per pair, tabulated in the module docs.
+* **Coulomb takes a phase, exchange does not.** Coulomb couples the on-site block
+  of one atom to that of another in cell `T`, and it is that second block which
+  carries the perturbation phase; exchange couples the `(0, T)` block, whose
+  prefactor is `e^{iq·0} = 1`.
+
+Bands come from the **full** mesh rather than the time-reversal-reduced one the
+SCF uses: folding pairs `k` with `−k`, while a `q ≠ 0` response relates `k` to
+`k+q`.
+
+Validated by six identities, the decisive one being that `q = 0` and `q = ½`
+together reproduce a 2× supercell's entire spectrum to **0.0018 cm⁻¹**:
+
+| identity | agreement |
+|---|---|
+| `q = 0` perturbation ⇔ Γ derivative Fock | exact (0.0) |
+| `q = 0` skeleton ⇔ Γ skeleton | exact (0.0) |
+| `q = 0` `D(q)` ⇔ analytic k-point Hessian | 9.0e-9 relative |
+| `q = 0` and `q = ½` ⇔ 2× supercell spectrum | 0.0018 cm⁻¹ |
+| `D(q)` Hermitian, `D(−q) = D(q)*` | ≤ 1e-10 |
+| zone-centre opening ⇔ `−(4π/V) q̂q̂ e²` | 5.2e-11 |
+
+**`D(q)` is discontinuous at the zone centre in 3D, and that is the physics.**
+Away from `q = 0` the reciprocal sum has a `G = 0` member at `|G+q| = |q|` whose
+Hessian contribution tends to `−(4π/V) q̂_a q̂_b e²` — finite, but dependent on
+the *direction* of approach. That is LO–TO splitting. The test asserts the
+opening equals the predicted dipole term, and it converges as `O(q²)`.
+
+Exposed as `pm6_rs.phonons_dfpt` and `pm6-rs phonons-dfpt --qpoints ...`.
+
+### Changed — the Hermitian eigensolver is now native
+
+faer's `c64` `self_adjoint_eigen` turns out to be available in the pinned 0.24,
+so the real `2N × 2N` embedding is gone: **1.7× at N=32, rising to 4.8× at
+N=256**. The embedding survives as `hermitian_eigen_embedded`, used as the
+independent reference a test checks the fast path against.
+
+### Changed — the correction Hessian, and a baseline worth correcting
+
+The neighbour lists are now shared by `Arc` rather than copied into a per-pair
+struct — that copying was `O(N³)` of memcpy for no benefit. The dispersion filter
+added in 0.2.0 is applied only when a one-off probe says it pays: it helps an
+extended system (34.4 → 28.3 s on a 104-atom alkane) and does nothing on a compact
+one, where the influence set is the whole molecule and the rebuild is pure
+overhead.
+
+On the 102-atom benchmark, **0.1.2 and 0.2.1 built and run on the same machine**:
+bare PM6 Hessian 5.15 → **2.77 s** (1.86×), PM6-D3H4 100.6 → 95.8 s.
+
+CHANGELOG 0.1.2 records 51 s for that D3H4 case, and it is **not reproducible
+here** — 0.1.2's own source rebuilt on this machine takes 100.6 s. That figure was
+measured on faster hardware, and taken at face value it makes the current code
+look like a 2× regression when it is a small improvement.
+
+Dispersion is the whole of that cost; H4 and X add nothing measurable on top.
+`docs/performance.md` records what was tried, including two approaches that look
+right and are not — and a caution that the `CN` weight floors at `1.1e-7` rather
+than decaying to zero, so the 40 Bohr cutoff is justified by the decay of its
+*derivative*, not of the weight. A comment claiming the weight reached `1e-13` by
+10 Bohr was wrong by six orders of magnitude and is fixed.
+
+### Fixed — a UTF-8 BOM broke XYZ reading
+
+Both readers rejected a file carrying a UTF-8 BOM, which is what every Windows
+editor writes by default. The BOM lands on the atom count, so it surfaced as
+"invalid atom count" rather than as an encoding problem.
+
+### Fixed — `phonons()` ignored the `kpts` it accepted
+
+The supercell fixes the range of `Φ(T)`; the zone sampling fixes how well the
+electronic structure is converged at each displacement. They are independent, and
+`phonons()` was silently discarding `kpts` and then failing the Γ validity check
+with advice it did not support.
+
+### Investigated — the element-pair sweep discrepancy
+
+A 933-diatomic sweep against MOPAC reports `439 match / 113 "REAL BUG" / 152
+non-convergence`. The 113 are **not** integral or parameter errors: of 19 where
+both codes' orbital energies could be compared, **none** had matching HOMO/LUMO.
+The two codes converge to different SCF stationary points. The sweep's classifier
+calls a mismatch a bug when Mulliken charges agree, and charges are far too coarse
+— a symmetric diatomic has zero charges in every solution.
+
+Supporting evidence: isolated atoms match exactly; the water dimer matches to
+1e-6 at every separation from 3 to 20 Å; H₂, N₂, O₂, Be₂, Mg₂, Ne₂, Na₂, Al₂, P₂,
+Ar₂, K₂, Ca₂, Zn₂, Br₂, Kr₂ and Xe₂ all match at long range; and Si₂ differs by
+64 kcal/mol at **10 Å**, where the atoms cannot interact. The mismatches cluster
+as 51 noble-gas, 40 transition-metal and 13 lanthanide — onto the three deviations
+CHANGELOG 0.1.0 already lists.
+
+Reducing the count means improving SCF *solution selection*, not the integrals.
+That is deliberately not done here: molecular results being bit-identical to
+0.1.2 is an acceptance criterion, and a stability-and-restart search would change
+them.
+
+## 0.2.0
+
+Periodic release. PM6 gains periodic boundary conditions in one, two and three
+dimensions — energy, analytic gradient, analytic stress and analytic Hessian, at
+Γ and over a k-point mesh — plus a divide-and-conquer path for linear scaling.
+Every molecular result is **bit-identical to 0.1.2**; that is a test, not a
+claim.
+
+### Added — periodic boundary conditions
+
+`Molecule` gains `cell: Option<Cell>`, default `None`. With `None` the code
+takes exactly the 0.1.2 path.
+
+- **Γ-point and k-point SCF**, RHF and UHF, 1D/2D/3D. Monkhorst–Pack meshes,
+  Γ-centred or shifted, reduced by time-reversal symmetry. Fermi–Dirac and
+  Gaussian smearing with the entropy term, the free energy and `E₀`.
+- **Analytic gradient and analytic stress** at Γ and at k, all six Voigt
+  components, in every dimension. Strain acts on both the atomic positions and
+  the lattice vectors, and the Ewald and charged-cell terms carry their own
+  strain derivatives.
+- **Analytic Hessian**: periodic CPHF at Γ, and complex CPHF at `q = 0` over a
+  k mesh. Phonons at arbitrary `q` via supercell force constants, with band
+  paths, DOS, ZPE, free energy, and the acoustic sum rule imposed explicitly.
+  The supercell and the zone sampling are independent choices — `kpts` converges
+  the electronic structure of each displaced supercell, so a small primitive cell
+  does not need a supercell large enough to make Γ legitimate. Checked against
+  the identity it rests on: a two-cell supercell with two k-points and a
+  four-cell supercell at Γ agree to **1e-4 cm⁻¹** at the `q` both represent
+  exactly, while their `Φ(T)` blocks differ by 2e-4 eV/Bohr² — which is aliasing,
+  not error.
+- **Charged cells** in every dimension. `ChargedCellCorrection::{None,
+  Background, MakovPayne}`; `charge` means net charge *per cell* for a periodic
+  system. `None` returns an error rather than letting the `G = 0` term diverge.
+- **d-orbital elements** across the whole periodic path.
+- **D3 / H4 / X corrections** periodised: image sums, periodic coordination
+  numbers, image-aware H4 triples and valence counting, and analytic strain
+  derivatives so dispersion reaches the lattice constant.
+- **Band structure** along a k-path.
+
+Long-range Coulomb is handled by splitting the Klopman–Ohno kernel as
+`[f(R) − e²/R] + e²/R`: the bracket decays as `R⁻³` and is summed in real space,
+and only the monopole channel goes through Ewald — 3D with a neutralising
+background, 2D by Parry, 1D by direct lattice sum. The multipole channels
+converge absolutely and need no Ewald at all.
+
+### Added — divide-and-conquer
+
+Yang-type DC-SCF for molecular, periodic Γ and periodic k systems: energy,
+analytic gradient, analytic stress, RHF and UHF. Cores plus buffers, a common
+Fermi level from a bisection on the total electron count, Pulay mixing on the
+density support, and a Barnes–Hut cell-multipole tree for the far field.
+
+Measured scaling exponent **1.05** against the dense path's **1.99** on alkane
+chains, crossing over at ~390 atoms. In bulk water the crossover is a few
+thousand atoms, because the buffer sphere grows as its cube — `docs/dc.md`
+carries both tables rather than only the flattering one.
+
+### Added — interfaces
+
+- Python-native `calculate`, `stress`, `phonons`, `band_structure`; `cell`,
+  `pbc`, `kpts`, `smearing`, `charged_cell` and `dc` arguments throughout.
+- The ASE calculator reads `atoms.cell` / `atoms.pbc` automatically, implements
+  `stress` and `free_energy`, and adds `get_gradient`, `get_stress`,
+  `get_phonons`, `get_band_structure`. Verified under `ase.md.npt.NPT`
+  (Nosé–Hoover + Parrinello–Rahman) and `FrechetCellFilter`.
+- A `pm6-rs` console script is now installed by `pip`, alongside the Rust
+  binary. Both gained `--cell`, `--pbc`, `--kpts`, `--smearing`,
+  `--charged-cell`, `--supercell`, `--qpoints`, `--path`, `--dc` and the
+  `stress`, `phonons` and `bands` subcommands, and both read the extended-XYZ
+  `Lattice="..."` header.
+
+### Fixed — `B_k` auxiliary integrals were truncated
+
+`overlap::bintgs` used a fixed-length series for small arguments that disagreed
+with the closed form by 3.4e-7 at `|x| = 0.5` — which is a C–C bond at 1.535 Å,
+not an exotic corner. The result was a small step in the potential energy
+surface right where ordinary organic chemistry sits. The series is now summed to
+machine precision.
+
+### Fixed — `Dual2::powi` returned a zero second derivative at `v = 0`
+
+The `v == 0` guard zeroed both derivatives for every exponent. For `n = 2` the
+correct `φ''` is `2`; `d1 = 0` is right only for `n ≥ 2` and `d2 = 0` only for
+`n ≥ 3`. `Dual::powi`, `sqrt` and `powf` had the same over-broad guard.
+
+### Fixed — the H4 bond-switch term was dead code
+
+`h4_energy_g` skipped every triple with `rdh ≥ 1.15 Å` and then tested
+`rdh > 1.15 Å` to decide whether to apply `e_bond_switch`, so the proton-sharing
+switch never once fired. MOPAC's `H_bonds4.F90` keeps the covalent cutoff and
+the switch threshold as separate quantities; they are separate here now.
+
+### Fixed — H4's `acos` at a linear hydrogen bond
+
+`e_angular_g` built its angle with `acos`, whose derivatives carry
+`(1 − v²)^{−1/2}` and `(1 − v²)^{−3/2}`. At ∠D–H–A → 180° — the configuration
+where H4 contributes most — `cos → −1` and both blow up; the guard then set them
+to zero, so the first derivative lost digits and the second collapsed. The term
+is now a direct function of `cos θ`, with no `acos` in the path.
+
+### Fixed — the correction Hessian was quietly non-smooth
+
+`f_dev`, `e_scale_water_g` and `e_scale_charged_donor_g` had kinks — and in one
+case a jump — at exactly the physical points they exist to describe:
+carboxylate O, ammonium N, neutral NH₃. `H4Smoothing::{Mopac, C2}` now selects
+between bit-compatible energies and a C² path for gradients, Hessians and
+phonons, and a warning flag is raised when a kink lands inside the smoothing
+window instead of a silently wrong zero being returned.
+
+### Changed — performance
+
+- Divide-and-conquer went from an exponent of 1.75 to **1.05** by mixing only
+  the density support instead of the full dense `N_AO²` history, and by reusing
+  the per-iteration scratch buffers.
+- A Pulay mixer on the DC fixed-point residual cut 28–57 SCF iterations to
+  **18–20**. The commutator the molecular SCF accelerates on is unavailable
+  here: the DC density comes from separate local diagonalisations and does not
+  commute with the global Fock matrix even at convergence.
+- The k-point loop is parallel over k; the marginal cost per k-point roughly
+  halved.
+- The correction Hessian restricts the dispersion neighbour list to pairs that
+  can depend on both ends of each atom pair — exact, and 34.4 s → 28.3 s at 104
+  atoms. It remains the slowest path in the library; `docs/performance.md`
+  records what else was tried and why it was rejected.
+
+### Changed — packaging and distribution
+
+- PEP 639 licence expression and `license-files`, plus classifiers, keywords and
+  project URLs; metadata now comes out as Metadata-Version 2.4.
+- The version has **one** source of truth, `version` in `Cargo.toml`.
+  `pyproject.toml` declares it dynamic and `__init__` reads it back from the
+  installed metadata, so the three-way drift between `Cargo.toml`,
+  `pyproject.toml` and `__init__.py` cannot happen.
+- `py.typed` and `_native.pyi` stubs, so the compiled extension is typed rather
+  than opaque.
+- The sdist is verified to carry all eight `src/data/*.csv` tables —
+  `include_str!` compiles them into the extension, so an sdist without them
+  cannot build, and only for people installing from source.
+- CI on Linux/macOS/Windows: fmt, clippy under `-D warnings` on both feature
+  sets, the Rust suite, Python 3.9 and 3.13, and an sdist round-trip. A release
+  workflow builds abi3 wheels for manylinux x86_64/aarch64, musllinux, macOS
+  x86_64/arm64 and Windows, and publishes by PyPI Trusted Publishing.
+- `tools/make_release_zip.py` replaces the last PowerShell script, so a release
+  can be cut from any platform.
+
+### Fixed — a UTF-8 BOM broke XYZ reading
+
+Both the Rust and Python readers rejected a file carrying a UTF-8 BOM, which is
+what every Windows editor writes by default. The BOM lands on the atom count, so
+it surfaced as "invalid atom count" rather than as an encoding problem.
+
+### Known limitations
+
+Enumerated in `docs/scope.md`. The headline ones: no perturbation theory at
+finite `q` (supercell force constants instead — **lifted in 0.2.1**), Γ-only
+sampling is refused when an image lies inside the integral cutoff, the charged 1D
+wire is transverse-size dependent by physics, and ΔH_f is not defined for a
+periodic cell.
+
 ## 0.1.2
 
 Transition-state release: fixes a vibrational-analysis defect that made saddle-point searches

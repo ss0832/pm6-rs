@@ -19,3 +19,31 @@ target
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Source archive of the imported 0.1.2 release (kept for provenance, not tracked)
+pm6-rs-0.1.2.zip
+
+# Python build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# maturin / wheels
+wheels/
+*.whl
+
+# Oracle scratch output. `_pairsweep/` is written by pair_sweep.py — one XYZ and
+# one MOPAC run per element pair, thousands of files for a full sweep.
+tools/oracle/out/
+tools/oracle/scratch/
+tools/oracle/_pairsweep/
+tools/oracle/_scan/
+
+# Locally installed MOPAC v23.2.5 oracle (portable zip, ~24 MB of binaries).
+# Fetch with tools/oracle/fetch_mopac.py; never committed.
+tools/oracle/mopac/

@@ -53,6 +53,11 @@ pub fn energy_at_fixed_density(
 }
 
 /// Hellmann–Feynman nuclear gradient. `step` is the displacement in Bohr (default 5e-4).
+///
+/// This is the finite-difference reference path, kept as the independent check on
+/// [`closed_form_gradient`]. It differences [`electronic_energy_at_fixed_density`], which has no
+/// field argument, so an external field is **refused** here rather than silently dropped —
+/// [`closed_form_gradient`] is the field-capable path.
 pub fn analytic_gradient(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -61,6 +66,13 @@ pub fn analytic_gradient(
 ) -> Result<GradientResult> {
     use rayon::prelude::*;
 
+    if options.electric_field.is_some() {
+        return Err(crate::error::Pm6Error::InvalidInput(
+            "analytic_gradient is the fixed-density finite-difference reference and does not \
+             carry an external field; use closed_form_gradient"
+                .to_string(),
+        ));
+    }
     let scf = run_pm6(molecule, params, options)?;
     let energy_ev = scf.total_ev;
     let nat = molecule.atoms.len();
@@ -179,7 +191,7 @@ pub(crate) fn has_d_atom(molecule: &Molecule, params: &Pm6Parameters) -> Result<
 
 /// Fully closed-form Hellmann–Feynman gradient, robust to axis-aligned d/sparkle geometries.
 ///
-/// Thin wrapper over [`closed_form_gradient_core`]. The d/sparkle two-center rotation is singular
+/// Thin wrapper over `closed_form_gradient_core`. The d/sparkle two-center rotation is singular
 /// for a bond on the global z-axis, where the degenerate branch zeroes the rotation derivatives —
 /// so a d-pair sitting on `+z` in an **asymmetric** environment would get a wrong transverse
 /// force (≈0.2 eV/Bohr in testing). Because the energy is rotationally invariant, we detect such a
@@ -219,6 +231,23 @@ pub fn closed_form_gradient(
     }
 }
 
+/// Add the external field's nuclear gradient, `∂E_field/∂R_A = −q_A F` (eV/Bohr).
+///
+/// The field enters `h_core` as `F·R_A` on atom `A`'s AO diagonal and the cores contribute
+/// `−Z_A F·R_A`, so the two combine to the *net* charge. The s–p term is geometry-independent and
+/// contributes nothing. Nothing here is cacheable: `q_A` moves with the density.
+fn add_field_gradient(options: &Pm6Options, scf: &Pm6Result, gradient: &mut [Vec3]) {
+    let Some(f) = options.electric_field else {
+        return;
+    };
+    for (g, d) in gradient
+        .iter_mut()
+        .zip(crate::dipole::field_gradient(&scf.charges, f))
+    {
+        *g += d;
+    }
+}
+
 fn closed_form_gradient_core(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -229,7 +258,8 @@ fn closed_form_gradient_core(
         // Open-shell: spin-resolved closed-form fixed-density (Hellmann–Feynman) gradient.
         let energy_ev = scf.total_ev;
         let mut gradient = fixed_density_gradient_uhf(molecule, params, &scf)?;
-        add_correction_gradient(molecule, options.variant, &mut gradient);
+        add_correction_gradient(molecule, options.correction_options(), &mut gradient);
+        add_field_gradient(options, &scf, &mut gradient);
         let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
         let max_gradient = gradient
             .iter()
@@ -245,7 +275,8 @@ fn closed_form_gradient_core(
     }
     let energy_ev = scf.total_ev;
     let mut gradient = fixed_density_gradient(molecule, params, &scf.density)?;
-    add_correction_gradient(molecule, options.variant, &mut gradient);
+    add_correction_gradient(molecule, options.correction_options(), &mut gradient);
+    add_field_gradient(options, &scf, &mut gradient);
     let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
     let max_gradient = gradient
         .iter()
@@ -278,18 +309,80 @@ pub fn fixed_density_gradient(
 }
 
 /// Electronic part of the closed-form gradient at fixed density `p` (dual-number contraction).
-/// Add the **analytic** D3/H4/X correction gradient into `gradient` (eV/Bohr): forward-mode AD
-/// ([`crate::dual::Dual`]) of the scalar-generic correction energy — no finite differences, no
-/// SCF. One evaluation per atom (seed that atom's `x,y,z`).
-fn add_correction_gradient(
+/// Add the **analytic** D3/H4/X correction gradient into `gradient` (eV/Bohr).
+///
+/// # Scattered by term, not by atom (0.2.4)
+///
+/// This used to seed one atom at a time and differentiate the **entire** correction energy,
+/// once per atom: `N` evaluations of an `O(N_terms)` expression. With a dispersion list that
+/// reaches ~94.9 Bohr, `N_terms` is `O(N²)` on a compact system, so the correction gradient
+/// was `O(N³)` — and it runs on every optimisation step and every MD step.
+///
+/// It is now assembled the way the correction *Hessian* has been since 0.2.3:
+///
+/// * The few-body terms (H4, H–H repulsion, halogen, the D3 hydrogen-bond term) are
+///   differentiated **over their own participants** by
+///   [`crate::corrections::term_hessian::scattered_correction_gradient`]. A four-atom term
+///   costs four evaluations of that term, not four evaluations of everything.
+/// * The dispersion is not few-body — every coordination number couples to every neighbour —
+///   so it is closed-form through
+///   [`crate::corrections::d3_hessian::dispersion_gradient`], which walks the pair list and
+///   the coordination list once each.
+///
+/// The result is `O(N_terms)`, one order below what it replaced, and it is the same
+/// arithmetic to within summation order: `the_scattered_correction_gradient_matches_the_per_atom_one`
+/// checks it against a literal copy of the loop above on every variant.
+pub fn add_correction_gradient(
     molecule: &Molecule,
-    variant: crate::corrections::Variant,
+    opts: crate::corrections::CorrectionOptions,
     gradient: &mut [Vec3],
 ) {
-    if variant == crate::corrections::Variant::Pm6 {
+    if opts.variant == crate::corrections::Variant::Pm6 {
         return;
     }
     let (numbers, p0) = crate::corrections::geometry_f64(molecule);
+    // One topology for every term below (see `correction_hessian`).
+    let nb = crate::corrections::CorrectionNeighbors::from_triples(
+        &p0,
+        opts.cell.as_ref(),
+        opts.cutoffs,
+    );
+    crate::corrections::term_hessian::scattered_correction_gradient(
+        &numbers, &p0, opts, &nb, gradient,
+    );
+    if let Some(params) = crate::corrections::dispersion_params(opts.variant) {
+        crate::corrections::d3_hessian::dispersion_gradient(
+            &numbers,
+            &p0,
+            &params,
+            &nb.dispersion,
+            &nb.coordination,
+            gradient,
+        );
+    }
+}
+
+/// The pre-0.2.4 correction gradient: seed one atom, differentiate the whole energy, repeat.
+///
+/// Kept as the reference [`add_correction_gradient`] is checked against. It is `O(N)`
+/// evaluations of an `O(N_terms)` expression where the scattered form is `O(N_terms)` total,
+/// so it is far too slow to ship — but it is also the only *independent* statement of what the
+/// answer should be, and a rewrite compared only against itself proves nothing.
+#[cfg(test)]
+pub(crate) fn add_correction_gradient_per_atom(
+    molecule: &Molecule,
+    opts: crate::corrections::CorrectionOptions,
+    gradient: &mut [Vec3],
+) {
+    if opts.variant == crate::corrections::Variant::Pm6 {
+        return;
+    }
+    let (numbers, p0) = crate::corrections::geometry_f64(molecule);
+    let nb = crate::corrections::CorrectionNeighbors::from_triples(
+        &p0,
+        opts.cell.as_ref(),
+        opts.cutoffs,
+    );
     for a in 0..molecule.atoms.len() {
         let mut pos: Vec<[Dual; 3]> = p0
             .iter()
@@ -307,7 +400,7 @@ fn add_correction_gradient(
             Dual::var(p0[a][2], 2),
         ];
         // ∂E_corr/∂R_a (eV/Bohr), since positions are in Bohr.
-        let e = crate::corrections::correction_energy_g::<Dual>(&numbers, &pos, variant);
+        let e = crate::corrections::correction_energy_nb_g::<Dual>(&numbers, &pos, opts, &nb);
         gradient[a] += Vec3::new(e.d[0], e.d[1], e.d[2]);
     }
 }
@@ -368,10 +461,24 @@ pub fn electronic_gradient_fixed_density(
     basis: &Basis,
     p: &Matrix,
 ) -> Result<Vec<Vec3>> {
+    use rayon::prelude::*;
     let nat = molecule.atoms.len();
-    let mut gradient = vec![Vec3::zero(); nat];
-    for u in 0..nat {
-        for v in (u + 1)..nat {
+
+    // Each pair contributes one force vector, to `b` and to `a` with the opposite sign, so the
+    // pairs are independent and each carries `O(norb⁴)` of dual-number arithmetic — the shape
+    // rayon is for. The *finite-difference reference* path in this module has been parallel
+    // since 0.2.0; this, the one that actually runs, was not.
+    //
+    // Collected in pair order and scattered serially rather than reduced in parallel: a
+    // `fold`/`reduce` combines in a tree whose shape depends on how the work was scheduled, so
+    // the sum would move in its last bits between runs on the same input. The buffer is
+    // `O(N_pairs)` small tuples, the same order as the pair data already resident.
+    let pairs: Vec<(usize, usize)> = (0..nat)
+        .flat_map(|u| ((u + 1)..nat).map(move |v| (u, v)))
+        .collect();
+    let contributions = pairs
+        .into_par_iter()
+        .map(|(u, v)| -> Result<(usize, usize, [f64; 3])> {
             let (a, b, te, s) = pair_dual(molecule, params, u, v)?;
             let ea = params.element(molecule.atoms[a].z)?;
             let eb = params.element(molecule.atoms[b].z)?;
@@ -393,7 +500,7 @@ pub fn electronic_gradient_fixed_density(
                 for j in 0..na {
                     let coef = p[(oa + i, oa + j)];
                     for (ax, fx) in f.iter_mut().enumerate() {
-                        *fx += coef * te.e1b[i][j].d[ax];
+                        *fx += coef * te.e1b(i, j).d[ax];
                     }
                 }
             }
@@ -401,7 +508,7 @@ pub fn electronic_gradient_fixed_density(
                 for l in 0..nb {
                     let coef = p[(ob + k, ob + l)];
                     for (ax, fx) in f.iter_mut().enumerate() {
-                        *fx += coef * te.e2a[k][l].d[ax];
+                        *fx += coef * te.e2a(k, l).d[ax];
                     }
                 }
             }
@@ -420,9 +527,15 @@ pub fn electronic_gradient_fixed_density(
                     }
                 }
             }
-            gradient[b] += Vec3::new(f[0], f[1], f[2]);
-            gradient[a] -= Vec3::new(f[0], f[1], f[2]);
-        }
+            Ok((a, b, f))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut gradient = vec![Vec3::zero(); nat];
+    for (a, b, f) in contributions {
+        let v = Vec3::new(f[0], f[1], f[2]);
+        gradient[b] += v;
+        gradient[a] -= v;
     }
     Ok(gradient)
 }
@@ -471,10 +584,16 @@ pub fn electronic_gradient_fixed_density_spin(
     pa: &Matrix,
     pb: &Matrix,
 ) -> Result<Vec<Vec3>> {
+    use rayon::prelude::*;
     let nat = molecule.atoms.len();
-    let mut gradient = vec![Vec3::zero(); nat];
-    for u in 0..nat {
-        for v in (u + 1)..nat {
+    // Parallel over pairs, scattered in pair order — see the restricted twin above for why
+    // the reduction is serial rather than a rayon `reduce`.
+    let pairs: Vec<(usize, usize)> = (0..nat)
+        .flat_map(|u| ((u + 1)..nat).map(move |v| (u, v)))
+        .collect();
+    let contributions = pairs
+        .into_par_iter()
+        .map(|(u, v)| -> Result<(usize, usize, [f64; 3])> {
             let (a, b, te, s) = pair_dual(molecule, params, u, v)?;
             let ea = params.element(molecule.atoms[a].z)?;
             let eb = params.element(molecule.atoms[b].z)?;
@@ -498,7 +617,7 @@ pub fn electronic_gradient_fixed_density_spin(
                 for j in 0..na {
                     let coef = pt[(oa + i, oa + j)];
                     for (ax, fx) in f.iter_mut().enumerate() {
-                        *fx += coef * te.e1b[i][j].d[ax];
+                        *fx += coef * te.e1b(i, j).d[ax];
                     }
                 }
             }
@@ -506,7 +625,7 @@ pub fn electronic_gradient_fixed_density_spin(
                 for l in 0..nb {
                     let coef = pt[(ob + k, ob + l)];
                     for (ax, fx) in f.iter_mut().enumerate() {
-                        *fx += coef * te.e2a[k][l].d[ax];
+                        *fx += coef * te.e2a(k, l).d[ax];
                     }
                 }
             }
@@ -527,9 +646,15 @@ pub fn electronic_gradient_fixed_density_spin(
                     }
                 }
             }
-            gradient[b] += Vec3::new(f[0], f[1], f[2]);
-            gradient[a] -= Vec3::new(f[0], f[1], f[2]);
-        }
+            Ok((a, b, f))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut gradient = vec![Vec3::zero(); nat];
+    for (a, b, f) in contributions {
+        let v = Vec3::new(f[0], f[1], f[2]);
+        gradient[b] += v;
+        gradient[a] -= v;
     }
     Ok(gradient)
 }
@@ -555,6 +680,152 @@ fn set_component(v: &mut Vec3, k: usize, val: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scattered correction gradient reproduces the per-atom one, on every variant.
+    ///
+    /// The reference is [`add_correction_gradient_per_atom`] — the pre-0.2.4 body, kept
+    /// unchanged. It differentiates the *whole* correction energy once per atom, so it shares
+    /// no assembly at all with the scattered form: the few-body terms now come from
+    /// `scattered_correction_gradient` and the dispersion from a hand-derived chain rule
+    /// through the coordination numbers. Agreement is therefore a statement about both, and
+    /// in particular about the sign of the coordination term, which is the piece a closed-form
+    /// dispersion derivative is most likely to get wrong while still looking plausible.
+    ///
+    /// The geometry is deliberately a compact cluster with hydrogen bonds, halogens and a
+    /// close H–H contact, so that every branch — H4, H–H repulsion, halogen, hbsimple and
+    /// dispersion — is actually exercised rather than skipped.
+    #[test]
+    fn the_scattered_correction_gradient_matches_the_per_atom_one() {
+        use crate::corrections::Variant;
+        let mol = Molecule::from_xyz_str(
+            "9\ncluster\n\
+             O  0.000  0.000  0.000\nH  0.958  0.000  0.000\nH -0.240  0.928  0.000\n\
+             O  2.750  0.300 -0.200\nH  3.200 -0.400  0.300\nH  2.100  0.700  0.500\n\
+             C -1.900 -1.400  0.400\nH -1.500 -2.300  0.900\nCl -3.400 -0.900 -0.500\n",
+            0.0,
+        )
+        .unwrap();
+
+        for variant in [Variant::Pm6D3, Variant::Pm6D3H4, Variant::Pm6D3H4X] {
+            let opts = crate::corrections::CorrectionOptions::from(variant);
+            let n = mol.atoms.len();
+            let mut fast = vec![Vec3::zero(); n];
+            let mut slow = vec![Vec3::zero(); n];
+            add_correction_gradient(&mol, opts, &mut fast);
+            add_correction_gradient_per_atom(&mol, opts, &mut slow);
+
+            let scale = slow
+                .iter()
+                .fold(0.0_f64, |m, g| m.max(g.norm()))
+                .max(1.0e-12);
+            let worst = fast
+                .iter()
+                .zip(&slow)
+                .fold(0.0_f64, |m, (a, b)| m.max((*a - *b).norm()));
+            eprintln!(
+                "  {variant:?}: |Δ∇| = {worst:.3e} eV/Bohr, |∇| = {scale:.3e}, \
+                 relative {:.2e}",
+                worst / scale
+            );
+            assert!(
+                worst / scale < 1.0e-10,
+                "{variant:?}: the scattered gradient differs from the per-atom one by \
+                 {worst:.3e} eV/Bohr ({:.2e} relative)",
+                worst / scale
+            );
+            // A gradient of zero would make the comparison vacuous.
+            assert!(
+                scale > 1.0e-5,
+                "{variant:?}: the correction gradient is ~zero"
+            );
+        }
+    }
+
+    /// The same comparison **under periodic boundary conditions**.
+    ///
+    /// The test above runs on a molecule, and that turned out to be a hole: a periodic cell
+    /// brings self-image pairs and lattice shifts that a molecule has none of, and the
+    /// scattered gradient reached production without either being exercised.
+    #[test]
+    fn the_scattered_correction_gradient_matches_the_per_atom_one_under_pbc() {
+        use crate::corrections::Variant;
+        use crate::pbc::Cell;
+
+        let ang = 1.0 / crate::constants::PM6_A0;
+        // Cells that actually differ in kind: a light covalent one, a heavy metal (which is
+        // where the NaN turned up), and an ionic pair.
+        let cases: Vec<(&str, Vec<u8>, f64)> = vec![
+            ("C", vec![6, 6], 3.567),
+            ("Ti", vec![22, 22], 4.6),
+            ("NaCl", vec![11, 17], 5.64),
+        ];
+        for (label, numbers, a) in cases {
+            let h = 0.5 * a * ang;
+            let cell = Cell::new(
+                Vec3::new(0.0, h, h),
+                Vec3::new(h, 0.0, h),
+                Vec3::new(h, h, 0.0),
+            );
+            let mut atoms = Vec::new();
+            for (k, z) in numbers.iter().enumerate() {
+                let f = if k == 0 { 0.0 } else { 0.25 };
+                atoms.push(crate::system::Atom {
+                    z: *z,
+                    position: Vec3::new(f * a * ang, f * a * ang, f * a * ang),
+                });
+            }
+            let mol = Molecule {
+                atoms,
+                charge: 0.0,
+                multiplicity: 1,
+            };
+
+            for variant in [Variant::Pm6D3, Variant::Pm6D3H4, Variant::Pm6D3H4X] {
+                let mut opts = crate::corrections::CorrectionOptions::from(variant);
+                opts.cell = Some(cell);
+                let n = mol.atoms.len();
+                let mut fast = vec![Vec3::zero(); n];
+                let mut slow = vec![Vec3::zero(); n];
+                add_correction_gradient(&mol, opts, &mut fast);
+                add_correction_gradient_per_atom(&mol, opts, &mut slow);
+
+                let finite =
+                    |g: &[Vec3]| g.iter().all(|v| v.to_array().iter().all(|c| c.is_finite()));
+                assert!(
+                    finite(&slow),
+                    "{label} {variant:?}: the per-atom reference is not finite, so the \
+                     comparison below would prove nothing"
+                );
+                assert!(
+                    finite(&fast),
+                    "{label} {variant:?}: the scattered periodic correction gradient is not \
+                     finite: {fast:?}"
+                );
+                // An absolute floor on the scale: a cell whose correction gradient vanishes by
+                // symmetry — diamond's does — has no magnitude to be relative to, and a purely
+                // relative bound there compares one rounding error against another.
+                let scale = slow
+                    .iter()
+                    .fold(0.0_f64, |m, g| m.max(g.norm()))
+                    .max(1.0e-6);
+                let worst = fast
+                    .iter()
+                    .zip(&slow)
+                    .fold(0.0_f64, |m, (x, y)| m.max((*x - *y).norm()));
+                eprintln!(
+                    "  {label} {variant:?}: |Δ∇| = {worst:.3e}, |∇| = {scale:.3e}, \
+                     rel {:.2e}",
+                    worst / scale
+                );
+                assert!(
+                    worst / scale < 1.0e-9,
+                    "{label} {variant:?}: the scattered periodic gradient differs from the \
+                     per-atom one by {worst:.3e} eV/Bohr ({:.2e} relative)",
+                    worst / scale
+                );
+            }
+        }
+    }
 
     #[test]
     fn analytic_matches_full_scf_gradient() {

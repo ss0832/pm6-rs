@@ -17,13 +17,17 @@ use crate::scf::{run_pm6, Pm6Options, Reference};
 use crate::system::{Atom, Molecule};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 fn to_py_err(e: crate::error::Pm6Error) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
 /// Parse the `reference` string ("auto" | "rhf" | "uhf", case-insensitive).
+pub(crate) fn parse_reference_pub(reference: &str) -> PyResult<Reference> {
+    parse_reference(reference)
+}
+
 fn parse_reference(reference: &str) -> PyResult<Reference> {
     match reference.to_ascii_lowercase().as_str() {
         "auto" | "" => Ok(Reference::Auto),
@@ -37,6 +41,10 @@ fn parse_reference(reference: &str) -> PyResult<Reference> {
 
 /// Parse the `method` string into a correction [`Variant`]
 /// ("pm6" | "pm6-d3" | "pm6-d3h4" | "pm6-d3h4x", case-insensitive).
+pub(crate) fn parse_variant_pub(method: &str) -> PyResult<Variant> {
+    parse_variant(method)
+}
+
 fn parse_variant(method: &str) -> PyResult<Variant> {
     if method.is_empty() {
         return Ok(Variant::Pm6);
@@ -46,6 +54,15 @@ fn parse_variant(method: &str) -> PyResult<Variant> {
             "method must be 'pm6', 'pm6-d3', 'pm6-d3h4' or 'pm6-d3h4x' (got {method:?})"
         ))
     })
+}
+
+pub(crate) fn build_molecule_pub(
+    numbers: &[u8],
+    positions: &[Vec<f64>],
+    charge: f64,
+    mult: usize,
+) -> PyResult<Molecule> {
+    build_molecule(numbers, positions, charge, mult)
 }
 
 fn build_molecule(
@@ -78,20 +95,146 @@ fn build_molecule(
     })
 }
 
-fn options(charge: f64, multiplicity: usize, reference: Reference, variant: Variant) -> Pm6Options {
+pub(crate) fn options_pub(
+    charge: f64,
+    multiplicity: usize,
+    reference: Reference,
+    variant: Variant,
+) -> Pm6Options {
+    options(charge, multiplicity, reference, variant, None)
+}
+
+fn options(
+    charge: f64,
+    multiplicity: usize,
+    reference: Reference,
+    variant: Variant,
+    electric_field: Option<crate::math::Vec3>,
+) -> Pm6Options {
     Pm6Options {
         charge,
         multiplicity,
         reference,
         variant,
+        electric_field,
         ..Pm6Options::default()
     }
+}
+
+/// Apply the optional SCF/Hessian settings from an `scf={...}` dict.
+///
+/// These exist on [`Pm6Options`] and were unreachable from Python entirely, which mattered as
+/// soon as `orbital_response` started refusing on `hessian_memory_mb`: a caller could hit the
+/// budget and had no way to raise it. Unknown keys are an error rather than being ignored, so a
+/// typo does not silently leave the default in place.
+pub(crate) fn apply_scf_options(
+    mut o: Pm6Options,
+    scf: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Pm6Options> {
+    let Some(d) = scf else {
+        return Ok(o);
+    };
+    for (k, v) in d.iter() {
+        let key: String = k.extract()?;
+        match key.as_str() {
+            "max_scf" => o.max_scf = v.extract()?,
+            "e_tol" => o.e_tol = v.extract()?,
+            "p_tol" => o.p_tol = v.extract()?,
+            "use_diis" => o.use_diis = v.extract()?,
+            "level_shift_ev" => o.level_shift_ev = v.extract()?,
+            "damping" => o.damping = v.extract()?,
+            "hessian_memory_mb" => o.hessian_memory_mb = v.extract()?,
+            "hessian_cutoff" => o.hessian_cutoff = v.extract()?,
+            "h4_smoothing" => {
+                let s: String = v.extract()?;
+                o.h4_smoothing = match s.to_ascii_lowercase().as_str() {
+                    "mopac" => crate::corrections::h4::H4Smoothing::Mopac,
+                    "c2" => crate::corrections::h4::H4Smoothing::C2 {
+                        width: crate::DEFAULT_H4_TAPER,
+                    },
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "h4_smoothing must be 'mopac' or 'c2' (got {other:?})"
+                        )))
+                    }
+                };
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown scf option {other:?}; expected one of max_scf, e_tol, p_tol, \
+                     use_diis, level_shift_ev, damping, hessian_memory_mb, hessian_cutoff, \
+                     h4_smoothing"
+                )))
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// Parse the `electric_field` keyword: three components in **V/Å**, or `None`.
+///
+/// Converted here to the internal V/Bohr, so V/Å is the only unit any caller sees. `None` and a
+/// literal zero field are *not* the same thing internally — `None` takes the untouched code path —
+/// but they give identical numbers, which `no_field_is_bit_identical_to_a_zero_field` pins down.
+pub(crate) fn parse_field(field: Option<Vec<f64>>) -> PyResult<Option<crate::math::Vec3>> {
+    let Some(v) = field else {
+        return Ok(None);
+    };
+    if v.len() != 3 {
+        return Err(PyValueError::new_err(
+            "electric_field must be three components [Fx, Fy, Fz] in V/Angstrom",
+        ));
+    }
+    Ok(Some(
+        crate::math::Vec3::new(v[0], v[1], v[2]) * crate::constants::BOHR_TO_ANGSTROM,
+    ))
+}
+
+/// Turn a [`SanityReport`](crate::sanity::SanityReport) into a Python list, and refuse the
+/// result outright when an exact identity is broken.
+///
+/// The asymmetry is the point. A broken identity — `tr(P)` not equal to the electron count, an
+/// atomic population outside what its minimal basis can hold — cannot happen on a merely unusual
+/// system, so it is a bug and the caller is stopped. A quantity outside its plausible *range* is
+/// a judgement about physics on a system we may not have anticipated, so it is reported and the
+/// caller decides. `strict` collapses the two for anyone who would rather not look.
+pub(crate) fn attach_sanity(
+    py: Python<'_>,
+    d: &Bound<'_, PyDict>,
+    report: crate::sanity::SanityReport,
+    strict: bool,
+) -> PyResult<()> {
+    use crate::sanity::Severity;
+    let checked = if strict {
+        report.into_strict_result()
+    } else {
+        report.into_result()
+    }
+    .map_err(to_py_err)?;
+
+    let items = PyList::empty(py);
+    for f in &checked.findings {
+        let entry = PyDict::new(py);
+        entry.set_item("check", f.check)?;
+        entry.set_item(
+            "severity",
+            match f.severity {
+                Severity::Violation => "violation",
+                Severity::Suspicion => "suspicion",
+            },
+        )?;
+        entry.set_item("detail", f.detail.clone())?;
+        items.append(entry)?;
+    }
+    d.set_item("sanity", items)?;
+    Ok(())
 }
 
 /// Single-point PM6. Returns a dict in atomic units (Hartree), plus eV and
 /// ΔHf in kcal/mol.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, strict=false))]
+#[allow(clippy::too_many_arguments)]
 fn single_point(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -100,21 +243,53 @@ fn single_point(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+    strict: bool,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let r = run_pm6(
-        &mol,
-        &params,
-        &options(
+    let opts = apply_scf_options(
+        options(
             charge,
             multiplicity,
             parse_reference(reference)?,
             parse_variant(method)?,
+            parse_field(electric_field)?,
         ),
-    )
-    .map_err(to_py_err)?;
+        scf,
+    )?;
+    let limits = crate::sanity::SanityLimits::default();
+
+    // Before the SCF, not after. A coincident pair makes the two-centre integrals diverge, so
+    // the SCF fails without ever having had a chance — and `ScfNotConverged` can say only how
+    // far from tolerance it stopped, never that the geometry was the reason. The geometry check
+    // costs nothing and already knows why.
+    //
+    // (That error used to report a hardcoded `NaN`, which made this workaround look like the
+    // only option. It reports a real ratio now; the pre-check still earns its place, because a
+    // large ratio and "two atoms are on top of each other" are different messages.)
+    let geometry = crate::sanity::check_geometry(&mol, &limits);
+    let r = run_pm6(&mol, &params, &opts).map_err(|e| {
+        if geometry.is_clean() {
+            to_py_err(e)
+        } else {
+            PyValueError::new_err(format!(
+                "{e}\n\nthe geometry was already suspect before the SCF started, which is \
+                 the more likely cause:\n{}",
+                geometry.describe()
+            ))
+        }
+    })?;
+    let mut report =
+        crate::sanity::check_molecular(&mol, &params, &opts, &r, &limits).map_err(to_py_err)?;
+    // `check_molecular` runs the geometry checks itself, so the pre-SCF report is already
+    // contained in this one; it exists only to explain an SCF that never returns.
+    report
+        .findings
+        .dedup_by(|a, b| a.check == b.check && a.detail == b.detail);
     let d = PyDict::new(py);
+    attach_sanity(py, &d, report, strict)?;
     d.set_item("energy_hartree", r.total_ev * EV_TO_HARTREE)?;
     d.set_item("energy_ev", r.total_ev)?;
     d.set_item("heat_of_formation_kcal", r.heat_of_formation_kcal)?;
@@ -134,7 +309,8 @@ fn single_point(
 
 /// Energy + gradient. Gradient in Hartree/Bohr (atomic units) and eV/Å.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
 fn gradient(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -143,18 +319,24 @@ fn gradient(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let g = closed_form_gradient(
         &mol,
         &params,
-        &options(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            parse_variant(method)?,
-        ),
+        &apply_scf_options(
+            options(
+                charge,
+                multiplicity,
+                parse_reference(reference)?,
+                parse_variant(method)?,
+                parse_field(electric_field)?,
+            ),
+            scf,
+        )?,
     )
     .map_err(to_py_err)?;
     let grad_au: Vec<[f64; 3]> = g
@@ -191,7 +373,8 @@ fn gradient(
 
 /// Energy + forces (= −gradient). Returned in Hartree/Bohr and eV/Å.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
 fn forces(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -200,18 +383,24 @@ fn forces(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let g = closed_form_gradient(
         &mol,
         &params,
-        &options(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            parse_variant(method)?,
-        ),
+        &apply_scf_options(
+            options(
+                charge,
+                multiplicity,
+                parse_reference(reference)?,
+                parse_variant(method)?,
+                parse_field(electric_field)?,
+            ),
+            scf,
+        )?,
     )
     .map_err(to_py_err)?;
     // forces = −gradient.
@@ -248,7 +437,8 @@ fn forces(
 
 /// L-BFGS geometry optimization. Returns optimized positions in Ångström.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
 fn optimize(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -257,18 +447,24 @@ fn optimize(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let res = opt_geom(
         &mol,
         &params,
-        &options(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            parse_variant(method)?,
-        ),
+        &apply_scf_options(
+            options(
+                charge,
+                multiplicity,
+                parse_reference(reference)?,
+                parse_variant(method)?,
+                parse_field(electric_field)?,
+            ),
+            scf,
+        )?,
         &OptOptions::default(),
     )
     .map_err(to_py_err)?;
@@ -292,7 +488,8 @@ fn optimize(
 
 /// Harmonic vibrational frequencies (cm⁻¹) at the given geometry.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6"))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
 fn frequencies(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -301,23 +498,32 @@ fn frequencies(
     multiplicity: usize,
     reference: &str,
     method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let vib = crate::hessian::vibrational_analysis(
         &mol,
         &params,
-        &options(
-            charge,
-            multiplicity,
-            parse_reference(reference)?,
-            parse_variant(method)?,
-        ),
+        &apply_scf_options(
+            options(
+                charge,
+                multiplicity,
+                parse_reference(reference)?,
+                parse_variant(method)?,
+                parse_field(electric_field)?,
+            ),
+            scf,
+        )?,
         1.0e-3,
     )
     .map_err(to_py_err)?;
     let d = PyDict::new(py);
-    d.set_item("vibrational_frequencies_cm", vib.vibrational_frequencies_cm())?;
+    d.set_item(
+        "vibrational_frequencies_cm",
+        vib.vibrational_frequencies_cm(),
+    )?;
     d.set_item("n_imaginary", vib.n_imaginary)?;
     d.set_item("n_zero_modes", vib.n_zero_modes)?;
     d.set_item("is_transition_state", vib.is_transition_state())?;
@@ -332,7 +538,8 @@ fn frequencies(
 /// rotations are *not* removed, which is what external optimizers expect. `projected = True`
 /// applies the Eckart projection so those six (five, if linear) modes are exactly zero.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", projected=false))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", projected=false, electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
 fn hessian(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -342,15 +549,21 @@ fn hessian(
     reference: &str,
     method: &str,
     projected: bool,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let opts = options(
-        charge,
-        multiplicity,
-        parse_reference(reference)?,
-        parse_variant(method)?,
-    );
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
     let h = if projected {
         crate::hessian::projected_hessian(&mol, &params, &opts, 1.0e-3)
     } else {
@@ -379,7 +592,7 @@ fn hessian(
 /// The input geometry must already be a reasonable transition-state guess. Returns the located
 /// structure plus `n_negative` (should be `1` for a genuine transition state).
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", max_iter=100, gtol=1.0e-3, follow_mode=0))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", max_iter=100, gtol=1.0e-3, follow_mode=0, electric_field=None, scf=None))]
 #[allow(clippy::too_many_arguments)]
 fn optimize_transition_state(
     py: Python<'_>,
@@ -392,15 +605,21 @@ fn optimize_transition_state(
     max_iter: usize,
     gtol: f64,
     follow_mode: usize,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let opts = options(
-        charge,
-        multiplicity,
-        parse_reference(reference)?,
-        parse_variant(method)?,
-    );
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
     let sopt = crate::saddle::SaddleOptions {
         max_iter,
         gtol,
@@ -428,14 +647,387 @@ fn optimize_transition_state(
     Ok(d.into())
 }
 
+/// Energy, forces and (for periodic cells) stress, through whichever engine the
+/// arguments select.
+///
+/// This is the one entry point that covers every combination — molecule or cell,
+/// zone-sampled or divide-and-conquer — and it is what the ASE calculator calls.
+/// The older `single_point` / `gradient` / `forces` remain the molecular-only
+/// shorthand they always were, so existing code keeps working unchanged.
+///
+/// `cell` is a 3×3 array of lattice vectors in Ångström; `pbc` says which
+/// directions are periodic; `kpts` is a Monkhorst–Pack grid (`[1, 1, 1]` is Γ);
+/// `dc` is a dict of divide-and-conquer settings, or `None` for the dense path.
+#[pyfunction]
+#[pyo3(signature = (
+    numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6",
+    cell=None, pbc=(true, true, true), kpts=None, smearing=None,
+    smearing_width_ev=0.01, charged_cell="background", allow_undersampled_cell=false, dc=None, forces=true,
+    electric_field=None, scf=None, strict=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn calculate(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    cell: Option<Vec<Vec<f64>>>,
+    pbc: (bool, bool, bool),
+    kpts: Option<Vec<usize>>,
+    smearing: Option<&str>,
+    smearing_width_ev: f64,
+    charged_cell: &str,
+    allow_undersampled_cell: bool,
+    dc: Option<&Bound<'_, PyDict>>,
+    forces: bool,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+    strict: bool,
+) -> PyResult<PyObject> {
+    use crate::python_pbc as pbc_py;
+
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let scf = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    // A cell and its zone sampling travel together; see `pbc_py::Periodic`.
+    let periodic = match pbc_py::parse_cell(cell, pbc)? {
+        Some(cell) => {
+            let kopts = pbc_py::kpoint_options(
+                &cell,
+                scf.clone(),
+                kpts,
+                smearing,
+                smearing_width_ev,
+                charged_cell,
+                allow_undersampled_cell,
+            )?;
+            Some((cell, kopts))
+        }
+        None => None,
+    };
+    let mut out = pbc_py::compute(&mol, &params, scf, periodic, pbc_py::parse_dc(dc)?, forces)?;
+
+    let d = PyDict::new(py);
+    // Before anything else is reported: a broken identity means the numbers below describe
+    // nothing, so `attach_sanity` raises rather than filling a dict the caller would read.
+    let report = std::mem::take(&mut out.sanity);
+    attach_sanity(py, &d, report, strict)?;
+    pbc_py::fill_common(&d, &out)?;
+    if forces {
+        let neg: Vec<crate::math::Vec3> = out.gradient.iter().map(|v| *v * -1.0).collect();
+        d.set_item(
+            "gradient_ev_per_angstrom",
+            pbc_py::gradient_ev_per_angstrom(&out.gradient),
+        )?;
+        d.set_item(
+            "forces_ev_per_angstrom",
+            pbc_py::gradient_ev_per_angstrom(&neg),
+        )?;
+    }
+    if let Some(s) = out.stress {
+        d.set_item(
+            "stress_voigt_ev_per_angstrom3",
+            pbc_py::stress_voigt_ev_per_angstrom3(&s),
+        )?;
+    }
+    Ok(d.into())
+}
+
+/// Converged molecular orbitals: energies, coefficients and occupations.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
+fn orbitals(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyObject> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let r = run_pm6(
+        &mol,
+        &params,
+        &apply_scf_options(
+            options(
+                charge,
+                multiplicity,
+                parse_reference(reference)?,
+                parse_variant(method)?,
+                parse_field(electric_field)?,
+            ),
+            scf,
+        )?,
+    )
+    .map_err(to_py_err)?;
+
+    let d = PyDict::new(py);
+    fill_spin(&d, "", &r.mo_energies, &r.mo_coeff, r.n_occ)?;
+    if let Some(b) = &r.beta {
+        fill_spin(&d, "beta_", &b.mo_energies, &b.mo_coeff, b.n_occ)?;
+    }
+    d.set_item("homo_ev", r.homo_ev)?;
+    d.set_item("lumo_ev", r.lumo_ev)?;
+    d.set_item(
+        "homo_lumo_gap_ev",
+        match (r.homo_ev, r.lumo_ev) {
+            (Some(h), Some(l)) => Some(l - h),
+            _ => None,
+        },
+    )?;
+    d.set_item("unrestricted", r.unrestricted)?;
+    d.set_item("converged", r.converged)?;
+    Ok(d.into())
+}
+
+/// One spin channel's orbital data, under an optional key prefix.
+fn fill_spin(
+    d: &Bound<'_, PyDict>,
+    prefix: &str,
+    eps: &[f64],
+    c: &crate::linalg::Matrix,
+    n_occ: usize,
+) -> PyResult<()> {
+    d.set_item(format!("{prefix}mo_energies_ev"), eps.to_vec())?;
+    d.set_item(
+        format!("{prefix}mo_energies_hartree"),
+        eps.iter().map(|e| e * EV_TO_HARTREE).collect::<Vec<_>>(),
+    )?;
+    // Column `k` is orbital `k`, so the outer index is the AO — the order `ao_labels` reports.
+    let coeff: Vec<Vec<f64>> = (0..c.rows)
+        .map(|mu| (0..c.cols).map(|k| c[(mu, k)]).collect())
+        .collect();
+    d.set_item(format!("{prefix}mo_coefficients"), coeff)?;
+    d.set_item(format!("{prefix}n_occupied"), n_occ)?;
+    Ok(())
+}
+
+/// The wavefunction as a molden-format string.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, vibrations=false, step=1.0e-3))]
+#[allow(clippy::too_many_arguments)]
+fn molden(
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+    vibrations: bool,
+    step: f64,
+) -> PyResult<String> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let r = run_pm6(&mol, &params, &opts).map_err(to_py_err)?;
+    // `vibrations` costs an analytic Hessian, so it is opt-in rather than always-on.
+    let modes = if vibrations {
+        Some(crate::vibrational_analysis(&mol, &params, &opts, step).map_err(to_py_err)?)
+    } else {
+        None
+    };
+    crate::molden::to_molden(&mol, &params, &r, modes.as_ref()).map_err(to_py_err)
+}
+
+/// Dipole derivatives: the dense `3N x 3` atomic polar tensor.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
+fn dipole_derivatives(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyObject> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let dd = crate::response::dipole_derivatives(&mol, &params, &opts).map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item(
+        "dipole_derivatives_e",
+        dd.apt.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+    )?;
+    d.set_item("charges", dd.charges.clone())?;
+    d.set_item(
+        "charge_sum_rule_residual_e",
+        dd.charge_sum_rule_residual(charge),
+    )?;
+    Ok(d.into())
+}
+
+/// Infrared spectrum: per-mode intensities and the raw dipole-derivative tensor.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, step=1.0e-3))]
+#[allow(clippy::too_many_arguments)]
+fn ir_spectrum(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+    step: f64,
+) -> PyResult<PyObject> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let ir = crate::response::ir_spectrum(&mol, &params, &opts, step).map_err(to_py_err)?;
+    let bands = ir.vibrational_bands();
+    let d = PyDict::new(py);
+    d.set_item("frequencies_cm", ir.frequencies_cm.clone())?;
+    d.set_item("intensities_km_per_mol", ir.intensities_km_per_mol.clone())?;
+    d.set_item(
+        "transition_dipoles",
+        ir.transition_dipoles
+            .iter()
+            .map(|t| t.to_vec())
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item(
+        "dipole_derivatives_e",
+        ir.derivatives
+            .apt
+            .iter()
+            .map(|r| r.to_vec())
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item("mode_vectors", ir.mode_vectors.clone())?;
+    d.set_item("n_zero_modes", ir.n_zero_modes)?;
+    d.set_item(
+        "vibrational_frequencies_cm",
+        bands.iter().map(|b| b.0).collect::<Vec<_>>(),
+    )?;
+    d.set_item(
+        "vibrational_intensities_km_per_mol",
+        bands.iter().map(|b| b.1).collect::<Vec<_>>(),
+    )?;
+    // The three that make this a superset of `frequencies`, so the ASE layer can serve one
+    // from the other instead of building a second analytic Hessian.
+    d.set_item("eigenvalues", ir.eigenvalues.clone())?;
+    d.set_item("n_imaginary", ir.n_imaginary)?;
+    d.set_item("is_transition_state", ir.is_transition_state)?;
+    Ok(d.into())
+}
+
+/// First-order orbital response coefficients, one per nuclear degree of freedom.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[allow(clippy::too_many_arguments)]
+fn orbital_response(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    electric_field: Option<Vec<f64>>,
+    scf: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyObject> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let r = crate::response::nuclear_orbital_response(&mol, &params, &opts).map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    let u: Vec<Vec<Vec<f64>>> =
+        r.u.iter()
+            .map(|m| {
+                (0..m.rows)
+                    .map(|a| (0..m.cols).map(|i| m[(a, i)]).collect())
+                    .collect()
+            })
+            .collect();
+    d.set_item("u", u)?;
+    d.set_item("n_occupied", r.n_occ)?;
+    d.set_item("n_virtual", r.n_vir)?;
+    d.set_item("mo_energies_ev", r.mo_energies.clone())?;
+    Ok(d.into())
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(single_point, m)?)?;
+    m.add_function(wrap_pyfunction!(orbitals, m)?)?;
+    m.add_function(wrap_pyfunction!(molden, m)?)?;
+    m.add_function(wrap_pyfunction!(dipole_derivatives, m)?)?;
+    m.add_function(wrap_pyfunction!(ir_spectrum, m)?)?;
+    m.add_function(wrap_pyfunction!(orbital_response, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::periodic_hessian, m)?)?;
     m.add_function(wrap_pyfunction!(gradient, m)?)?;
     m.add_function(wrap_pyfunction!(forces, m)?)?;
     m.add_function(wrap_pyfunction!(optimize, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_transition_state, m)?)?;
     m.add_function(wrap_pyfunction!(frequencies, m)?)?;
     m.add_function(wrap_pyfunction!(hessian, m)?)?;
+    m.add_function(wrap_pyfunction!(calculate, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::stress, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::phonons, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::band_structure, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::phonons_dfpt, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::response_properties, m)?)?;
     Ok(())
 }

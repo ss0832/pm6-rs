@@ -4,7 +4,7 @@
 //!
 //! Because NDDO assumes an orthonormal AO basis, the working equations are the plain
 //! eigenproblem `F C = C ε` (no `S`); overlap enters only the resonance term of `H_core`.
-//! The initial density is a **superposition of atomic densities** ([`sad_density`]) — the
+//! The initial density is a **superposition of atomic densities** (`sad_density`) — the
 //! exact free-atom density in a minimal valence basis, far better than the bare-core guess —
 //! and charge convergence is accelerated with the A-DIIS→CDIIS hybrid on the `[F,P]` commutator.
 
@@ -12,12 +12,33 @@ use crate::basis::Basis;
 use crate::constants::{AU_DIPOLE_TO_DEBYE, EV_TO_KCAL};
 use crate::error::{Pm6Error, Result};
 use crate::fock::{build_fock, build_fock_spin};
-use crate::hamiltonian::{build_core, CoreHamiltonian};
+use crate::hamiltonian::{build_core_with_field, CoreHamiltonian};
 use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
 use crate::repulsion::core_core_energy;
 use crate::system::Molecule;
+
+/// How far the worst of two convergence criteria is from its own tolerance, as a ratio.
+///
+/// An SCF that tests both an energy change and a density change has no single raw "error" —
+/// the two are in different units and have different tolerances. Dividing each by the
+/// tolerance it is tested against makes them comparable and makes the answer mean something
+/// on its own: below 1 is converged, and `4.2e3` says the loop is still three orders out.
+///
+/// A zero or non-finite tolerance is treated as "not a criterion" rather than dividing by it,
+/// so a caller who disables one does not get an infinity for the other.
+#[inline]
+pub(crate) fn tolerance_ratio(de: f64, e_tol: f64, dp: f64, p_tol: f64) -> f64 {
+    let one = |value: f64, tol: f64| -> f64 {
+        if tol.is_finite() && tol > 0.0 {
+            value / tol
+        } else {
+            0.0
+        }
+    };
+    one(de, e_tol).max(one(dp, p_tol))
+}
 
 /// Choice of SCF reference (restricted vs unrestricted), independent of the
 /// spin multiplicity. `Auto` picks RHF for a closed shell and UHF for an open
@@ -62,6 +83,41 @@ pub struct Pm6Options {
     pub reference: Reference,
     /// PM6 method variant: which post-SCF corrections (D3/H4/X) to add.
     pub variant: crate::corrections::Variant,
+    /// How the H4 covalent selection gate is applied.
+    ///
+    /// [`H4Smoothing::Mopac`](crate::corrections::h4::H4Smoothing::Mopac) (the default) is
+    /// bit-exact with MOPAC but leaves a
+    /// genuine jump discontinuity in the surface at `rDH = 1.15 Å` — measured at
+    /// 2.3–3.7 kcal/mol on ordinary systems, and present in MOPAC itself. The
+    /// gradient and Hessian do not exist there. Switch to
+    /// [`H4Smoothing::C2`](crate::corrections::h4::H4Smoothing::C2) for optimization, MD,
+    /// Hessians or phonons; the
+    /// deviation is confined to a narrow window below the gate.
+    pub h4_smoothing: crate::corrections::h4::H4Smoothing,
+    /// Real-space cutoffs for the classical correction sums. The defaults are
+    /// the DFT-D3 reference values (truncation error below 1 µeV).
+    pub correction_cutoffs: crate::corrections::CorrectionCutoffs,
+    /// Periodic cell, or `None` for a molecule.
+    ///
+    /// Consumed here by the classical D3/H4/X corrections, which become lattice
+    /// sums when it is set. Setting it does **not** by itself make this SCF
+    /// periodic: the periodic Hamiltonian has its own entry points
+    /// ([`crate::pbc::run_pm6_periodic`], [`crate::pbc::run_pm6_kpoints`]), and
+    /// the Python/ASE layers route to them on the same field.
+    pub cell: Option<crate::pbc::Cell>,
+    /// Uniform external electric field in **V/Bohr**, or `None` for no field.
+    ///
+    /// `None` takes exactly the field-free path, byte for byte — which is what
+    /// keeps molecular results bit-identical to 0.1.2.
+    ///
+    /// Molecular only. The convention is `E = −µ·F` with `µ` the NDDO dipole of
+    /// [`crate::dipole`]; note that MOPAC's `FIELD=` keyword is the **negative**
+    /// of this vector. Public APIs take V/Å and convert here.
+    ///
+    /// For a **charged** molecule the energy is origin-dependent — that is
+    /// physics, not a defect — and the origin is the coordinate origin, as in
+    /// MOPAC.
+    pub electric_field: Option<crate::math::Vec3>,
     /// Level shift (eV) applied to the virtual space during diagonalization
     /// (Saunders–Hillier). It changes the SCF path/basin without changing the
     /// converged fixed point, preventing the variational collapse to
@@ -108,12 +164,28 @@ impl Default for Pm6Options {
             adiis_switch: 0.1,
             reference: Reference::Auto,
             variant: crate::corrections::Variant::Pm6,
+            h4_smoothing: crate::corrections::h4::H4Smoothing::Mopac,
+            correction_cutoffs: crate::corrections::CorrectionCutoffs::default(),
+            cell: None,
+            electric_field: None,
             level_shift_ev: 0.0,
             damping: 0.0,
             d_penalty_start: 0.0,
             d_penalty_iters: 0,
             hessian_cutoff: None,
             hessian_memory_mb: 1024,
+        }
+    }
+}
+
+impl Pm6Options {
+    /// The correction settings implied by these options.
+    pub fn correction_options(&self) -> crate::corrections::CorrectionOptions {
+        crate::corrections::CorrectionOptions {
+            variant: self.variant,
+            h4_smoothing: self.h4_smoothing,
+            cutoffs: self.correction_cutoffs,
+            cell: self.cell,
         }
     }
 }
@@ -142,9 +214,14 @@ pub struct Pm6Result {
     pub density: Matrix,
     /// Spin density `P_α − P_β` (open-shell UHF only; `None` for RHF).
     pub spin_density: Option<Matrix>,
+    /// Alpha-spin (or, closed shell, the only) orbital energies in eV.
     pub mo_energies: Vec<f64>,
+    /// Alpha-spin (or, closed shell, the only) MO coefficients, columns are orbitals.
     pub mo_coeff: Matrix,
+    /// Number of occupied alpha (closed shell: doubly occupied) orbitals.
     pub n_occ: usize,
+    /// Beta-spin orbitals; `None` for a closed shell, where they equal the alpha set.
+    pub beta: Option<SpinOrbitals>,
     pub electronic_ev: f64,
     pub core_ev: f64,
     pub total_ev: f64,
@@ -152,8 +229,22 @@ pub struct Pm6Result {
     pub charges: Vec<f64>,
     pub dipole_debye: Vec3,
     pub dipole_magnitude: f64,
+    /// Highest occupied orbital energy over **both** spin channels (eV).
+    ///
+    /// For an open shell this is `max(HOMO_alpha, HOMO_beta)`. A singly-occupied orbital (SOMO)
+    /// is the alpha HOMO, so it appears here; the per-spin fields below say which channel won.
     pub homo_ev: Option<f64>,
+    /// Lowest unoccupied orbital energy over both spin channels: `min(LUMO_alpha, LUMO_beta)`.
     pub lumo_ev: Option<f64>,
+    /// Alpha-channel frontier orbitals. Equal to [`Self::homo_ev`]/[`Self::lumo_ev`] for a
+    /// closed shell.
+    pub homo_alpha_ev: Option<f64>,
+    pub lumo_alpha_ev: Option<f64>,
+    /// Beta-channel frontier orbitals. `None` for a closed shell, where they equal the alpha
+    /// pair rather than being absent — reported as `None` so "closed shell" is distinguishable
+    /// from "open shell whose beta channel happens to match".
+    pub homo_beta_ev: Option<f64>,
+    pub lumo_beta_ev: Option<f64>,
     pub iterations: usize,
     pub converged: bool,
     /// True when the UHF (open-shell) path was used.
@@ -180,15 +271,36 @@ impl Pm6Calculator {
     }
 }
 
+/// One spin channel's converged orbitals.
+#[derive(Clone, Debug)]
+pub struct SpinOrbitals {
+    pub mo_energies: Vec<f64>,
+    pub mo_coeff: Matrix,
+    pub n_occ: usize,
+}
+
 struct ScfState {
     density: Matrix,
     spin_density: Option<Matrix>,
     mo_energies: Vec<f64>,
     mo_coeff: Matrix,
     n_occ: usize,
+    /// Beta-spin orbitals, `None` for a closed shell.
+    beta: Option<SpinOrbitals>,
     electronic_ev: f64,
     converged: bool,
     iterations: usize,
+    /// How far the **worst** convergence criterion was from its own tolerance, as a ratio.
+    ///
+    /// The loop tests two things — the energy change against `e_tol` and the density RMS
+    /// change against `p_tol` — so no single raw number says how close it got. A ratio does:
+    /// below 1 on every criterion is convergence, and the value is how many times over the
+    /// tolerance the worst one still sits.
+    ///
+    /// This field exists because [`crate::error::Pm6Error::ScfNotConverged`] used to be
+    /// constructed with a hardcoded `f64::NAN` in all five places it is raised, so the field
+    /// meant to say "by how much" never said anything.
+    error: f64,
     unrestricted: bool,
 }
 
@@ -226,7 +338,7 @@ pub fn run_pm6(
     let timing = std::env::var("PM6_TIMING").is_ok();
     let t_all = std::time::Instant::now();
     let basis = Basis::build(molecule, params)?;
-    let core = build_core(molecule, &basis, params)?;
+    let core = build_core_with_field(molecule, &basis, params, options.electric_field)?;
     if timing {
         eprintln!(
             "[timing] basis+core (integrals): {:.3}s  (nao={})",
@@ -317,9 +429,15 @@ pub fn run_pm6(
         );
     }
 
-    let core_ev = core_core_energy(molecule, params)?;
+    // The cores' own energy in the field is the other half of `E = −µ·F`, and carries the
+    // opposite sign to the electronic term already inside `electronic_ev` via `h_core`.
+    let mut core_ev = core_core_energy(molecule, params)?;
+    if let Some(f) = options.electric_field {
+        core_ev += crate::dipole::field_core_energy(molecule, params, f)?;
+    }
     // Post-SCF classical corrections (D3/H4/X) per the method variant.
-    let correction_ev = crate::corrections::correction_energy(molecule, options.variant);
+    let correction_ev =
+        crate::corrections::correction_energy_opts(molecule, options.correction_options());
     let total_ev = state.electronic_ev + core_ev + correction_ev;
 
     let mut e_isol_sum = 0.0;
@@ -334,49 +452,47 @@ pub fn run_pm6(
     if !state.converged {
         return Err(Pm6Error::ScfNotConverged {
             iterations: state.iterations,
-            error: f64::NAN,
+            error: state.error,
         });
     }
 
-    // Mulliken net charges from the total density.
-    let mut charges = vec![0.0; molecule.atoms.len()];
-    for (ia, atom) in molecule.atoms.iter().enumerate() {
-        let off = basis.atom_offset[ia];
-        let n = basis.atom_norb[ia];
-        let mut pop = 0.0;
-        for mu in 0..n {
-            pop += state.density[(off + mu, off + mu)];
-        }
-        charges[ia] = params.element(atom.z)?.core_charge - pop;
-    }
-
-    // Dipole: point-charge term + s–p hybrid polarization (both in e·Bohr).
-    let mut dip = Vec3::zero();
-    for (ia, atom) in molecule.atoms.iter().enumerate() {
-        dip += atom.position * charges[ia];
-        let elem = params.element(atom.z)?;
-        if elem.has_p() {
-            let off = basis.atom_offset[ia];
-            let hyb = -2.0 * elem.dd;
-            dip += Vec3::new(
-                hyb * state.density[(off, off + 1)],
-                hyb * state.density[(off, off + 2)],
-                hyb * state.density[(off, off + 3)],
-            );
-        }
-    }
+    // Charges and dipole come from `crate::dipole`, which also defines the external-field
+    // perturbation. One definition, so the observable and the operator cannot drift apart.
+    let charges = crate::dipole::net_charges(molecule, params, &basis, &state.density)?;
+    let dip = crate::dipole::dipole_au(molecule, params, &basis, &state.density, &charges)?;
     let dipole_debye = dip * AU_DIPOLE_TO_DEBYE;
     let dipole_magnitude = dipole_debye.norm();
 
     let nao = basis.nao;
-    let homo_ev = (state.n_occ >= 1).then(|| state.mo_energies[state.n_occ - 1]);
-    let lumo_ev = (state.n_occ < nao).then(|| state.mo_energies[state.n_occ]);
+    // Frontier orbitals over **both** spin channels. Reporting the alpha HOMO alone is wrong
+    // whenever the beta frontier is the higher one, which is exactly what a radical anion does.
+    let frontier = |eps: &[f64], occ: usize| {
+        (
+            (occ >= 1).then(|| eps[occ - 1]),
+            (occ < nao).then(|| eps[occ]),
+        )
+    };
+    let (homo_a, lumo_a) = frontier(&state.mo_energies, state.n_occ);
+    let (homo_b, lumo_b) = match &state.beta {
+        Some(b) => frontier(&b.mo_energies, b.n_occ),
+        None => (homo_a, lumo_a),
+    };
+    let homo_ev = match (homo_a, homo_b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let lumo_ev = match (lumo_a, lumo_b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
 
+    let is_open = state.beta.is_some();
     Ok(Pm6Result {
         density: state.density,
         spin_density: state.spin_density,
         mo_energies: state.mo_energies,
         mo_coeff: state.mo_coeff,
+        beta: state.beta,
         n_occ: state.n_occ,
         electronic_ev: state.electronic_ev,
         core_ev,
@@ -387,6 +503,10 @@ pub fn run_pm6(
         dipole_magnitude,
         homo_ev,
         lumo_ev,
+        homo_alpha_ev: homo_a,
+        lumo_alpha_ev: lumo_a,
+        homo_beta_ev: if is_open { homo_b } else { None },
+        lumo_beta_ev: if is_open { lumo_b } else { None },
         iterations: state.iterations,
         converged: state.converged,
         unrestricted: state.unrestricted,
@@ -513,6 +633,8 @@ fn rhf_loop(
     let mut mo_coeff = Matrix::zeros(nao, nao);
     let mut converged = false;
     let mut iterations = 0;
+    // Set every iteration; what survives the loop belongs to the last one.
+    let mut worst_ratio = f64::INFINITY;
     let mut diis_f: Vec<Matrix> = Vec::new();
     let mut diis_e: Vec<Matrix> = Vec::new();
     let mut diis_d: Vec<Matrix> = Vec::new();
@@ -522,6 +644,8 @@ fn rhf_loop(
     } else {
         ScfAccelerator::None
     };
+    // Whether the density history will ever be read. Only A-DIIS looks at it.
+    let wants_adiis = matches!(accel, ScfAccelerator::AdiisCdiis);
     let timing = std::env::var("PM6_TIMING").is_ok();
     let (mut t_fock, mut t_eigen) = (0.0f64, 0.0f64);
 
@@ -539,11 +663,18 @@ fn rhf_loop(
         // History (Fock, commutator, density) for CDIIS / A-DIIS.
         diis_f.push(f.clone());
         diis_e.push(err);
-        diis_d.push(density.clone());
+        // The density history is A-DIIS's alone: `diis_extrapolate` reads only the Fock and
+        // commutator histories. Keeping it unconditionally held a third of the DIIS memory —
+        // `max_diis` full `M²` matrices — for a solver that was never going to be called.
+        if wants_adiis {
+            diis_d.push(density.clone());
+        }
         if diis_f.len() > max_diis {
             diis_f.remove(0);
             diis_e.remove(0);
-            diis_d.remove(0);
+            if wants_adiis {
+                diis_d.remove(0);
+            }
         }
 
         let f_use = match accel {
@@ -577,6 +708,10 @@ fn rhf_loop(
         // a materially different density, which falsely accepted an excited
         // UHF fixed point.  Density self-consistency is the authoritative
         // condition here; the next iteration evaluates its commutator.
+        // How far the worst criterion still is from its own tolerance. Recorded every
+        // iteration so the value that survives the loop belongs to the last one, which is the
+        // one the caller wants to hear about.
+        worst_ratio = tolerance_ratio(de, options.e_tol, dp, options.p_tol);
         if iter > 0 && de < options.e_tol && dp < options.p_tol {
             converged = true;
             break;
@@ -597,10 +732,12 @@ fn rhf_loop(
         spin_density: None,
         mo_energies,
         mo_coeff,
+        beta: None,
         n_occ,
         electronic_ev,
         converged,
         iterations,
+        error: worst_ratio,
         unrestricted: false,
     })
 }
@@ -645,8 +782,15 @@ fn uhf_loop(
     let mut e_old = 0.0;
     let mut eps_a = vec![0.0; nao];
     let mut c_a = Matrix::zeros(nao, nao);
+    // The beta channel used to be diagonalized and discarded. Keeping it is what lets an
+    // open-shell molden file carry both spins, and what makes the reported HOMO/LUMO the
+    // frontier of the *system* rather than of the alpha channel alone.
+    let mut eps_b = vec![0.0; nao];
+    let mut c_b = Matrix::zeros(nao, nao);
     let mut converged = false;
     let mut iterations = 0;
+    // Set every iteration; what survives the loop belongs to the last one.
+    let mut worst_ratio = f64::INFINITY;
 
     let mut hist_fa: Vec<Matrix> = Vec::new();
     let mut hist_fb: Vec<Matrix> = Vec::new();
@@ -714,7 +858,7 @@ fn uhf_loop(
             }
         }
         let (ea_eps, ca) = symmetric_eigen(&fa_diag)?;
-        let (_eb_eps, cb) = symmetric_eigen(&fb_diag)?;
+        let (eb_eps, cb) = symmetric_eigen(&fb_diag)?;
         let mut pa_new = density_from_coeff(&ca, n_alpha, 1.0);
         let mut pb_new = density_from_coeff(&cb, n_beta, 1.0);
 
@@ -732,6 +876,8 @@ fn uhf_loop(
         let de = (e_elec - e_old).abs();
         eps_a = ea_eps;
         c_a = ca;
+        eps_b = eb_eps;
+        c_b = cb;
         pa = pa_new;
         pb = pb_new;
         e_old = e_elec;
@@ -739,6 +885,10 @@ fn uhf_loop(
         // so it must not by itself accept the newly generated density. Never
         // accept convergence while the d-block penalty is still active.
         let penalty_active = !d_pen_aos.is_empty() && iter < options.d_penalty_iters;
+        // How far the worst criterion still is from its own tolerance. Recorded every
+        // iteration so the value that survives the loop belongs to the last one, which is the
+        // one the caller wants to hear about.
+        worst_ratio = tolerance_ratio(de, options.e_tol, dp, options.p_tol);
         if iter > 0 && !penalty_active && de < options.e_tol && dp < options.p_tol {
             converged = true;
             break;
@@ -765,9 +915,15 @@ fn uhf_loop(
         mo_energies: eps_a,
         mo_coeff: c_a,
         n_occ: n_alpha,
+        beta: Some(SpinOrbitals {
+            mo_energies: eps_b,
+            mo_coeff: c_b,
+            n_occ: n_beta,
+        }),
         electronic_ev,
         converged,
         iterations,
+        error: worst_ratio,
         unrestricted: true,
     })
 }
@@ -1036,6 +1192,51 @@ mod tests {
         let qsum: f64 = r.charges.iter().sum();
         assert!(qsum.abs() < 1e-6);
         assert!(r.charges[0] < 0.0 && r.charges[1] > 0.0);
+    }
+
+    /// A refused SCF says **how far off** it was, rather than `NaN`.
+    ///
+    /// `Pm6Error::ScfNotConverged` carries an `error` field whose whole purpose is to answer
+    /// "by how much". Through 0.2.3 it was constructed with a hardcoded `f64::NAN` at all five
+    /// places the error is raised — molecular, periodic Γ, k-point, and both divide-and-conquer
+    /// paths — so the answer was always the same non-answer. Two comments in the Python layer
+    /// record that the message was "true and useless" and work around it with a separate
+    /// geometry pre-check.
+    ///
+    /// Capping the iteration count at 1 is a reliable way to fail: no SCF converges from the
+    /// atomic-density guess in a single step, and the assertion is only that what comes back is
+    /// a finite number bigger than 1 — a real measurement in units of its own tolerance.
+    #[test]
+    fn a_refused_scf_reports_how_far_it_got() {
+        let params = Pm6Parameters::standard().unwrap();
+        let mol = Molecule::from_xyz_str(
+            "3\nwater\nO 0.0 0.0 0.0\nH 1.02 0.0 0.0\nH -0.28 0.96 0.0\n",
+            0.0,
+        )
+        .unwrap();
+        for reference in [Reference::Rhf, Reference::Uhf] {
+            let options = Pm6Options {
+                max_scf: 1,
+                reference,
+                multiplicity: 1,
+                ..Default::default()
+            };
+            let err = run_pm6(&mol, &params, &options).unwrap_err();
+            let Pm6Error::ScfNotConverged { iterations, error } = err else {
+                panic!("expected ScfNotConverged, got {err}");
+            };
+            eprintln!("  {reference:?}: {iterations} iterations, worst criterion {error:.3e}x");
+            assert!(
+                error.is_finite(),
+                "{reference:?}: the error field came back as {error}, which is what this test \
+                 exists to prevent"
+            );
+            assert!(
+                error > 1.0,
+                "{reference:?}: reported {error:.3e}x tolerance, but the run was refused as \
+                 unconverged — the two statements disagree"
+            );
+        }
     }
 
     #[test]

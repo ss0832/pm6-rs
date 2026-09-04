@@ -1,10 +1,16 @@
-﻿[package]
+[package]
 name = "pm6-rs"
-version = "0.1.2"
+version = "0.2.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["ss0832"]
 description = "Rust-native PM6 semiempirical NDDO method (all PM6 elements incl. d orbitals and lanthanide sparkles): heats of formation, analytic gradients and Hessians, D3/H4/X corrections (PM6-D3, PM6-D3H4, PM6-D3H4X), L-BFGS geometry optimization, with Rust, Python-native and ASE APIs."
+repository = "https://github.com/ss0832/pm6-rs"
+homepage = "https://github.com/ss0832/pm6-rs"
+documentation = "https://docs.rs/pm6-rs"
+readme = "README.md"
+keywords = ["chemistry", "semiempirical", "pm6", "nddo", "phonons"]
+categories = ["science", "simulation"]
 autobins = false
 
 [lib]

@@ -33,7 +33,11 @@ fn hcn_isomerisation_transition_state() {
         res.converged, res.iterations, res.n_negative, res.scf.heat_of_formation_kcal
     );
 
-    assert!(res.converged, "P-RFO did not converge in {} steps", res.iterations);
+    assert!(
+        res.converged,
+        "P-RFO did not converge in {} steps",
+        res.iterations
+    );
 
     // Gradient must actually vanish at the located structure.
     let g = closed_form_gradient(&res.molecule, &params, &opts).unwrap();
@@ -70,8 +74,11 @@ fn minimum_has_no_imaginary_modes() {
     // Control: the HCN minimum must report zero imaginary modes through the same machinery.
     let params = Pm6Parameters::standard().unwrap();
     let opts = Pm6Options::default();
-    let mol = Molecule::from_xyz_str("3\nhcn\nH 0.0 0.0 0.0\nC 1.07 0.0 0.0\nN 2.23 0.0 0.0\n", 0.0)
-        .unwrap();
+    let mol = Molecule::from_xyz_str(
+        "3\nhcn\nH 0.0 0.0 0.0\nC 1.07 0.0 0.0\nN 2.23 0.0 0.0\n",
+        0.0,
+    )
+    .unwrap();
     let optres = pm6_rs::optimizer::optimize(
         &mol,
         &params,

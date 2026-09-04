@@ -69,6 +69,26 @@ impl Add for Vec3 {
         Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
     }
 }
+impl Add for Mat3 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::from_columns(
+            self.col[0] + rhs.col[0],
+            self.col[1] + rhs.col[1],
+            self.col[2] + rhs.col[2],
+        )
+    }
+}
+impl Sub for Mat3 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::from_columns(
+            self.col[0] - rhs.col[0],
+            self.col[1] - rhs.col[1],
+            self.col[2] - rhs.col[2],
+        )
+    }
+}
 impl AddAssign for Vec3 {
     fn add_assign(&mut self, rhs: Self) {
         self.x += rhs.x;
@@ -130,7 +150,57 @@ impl Mat3 {
         Self::from_columns(Vec3::zero(), Vec3::zero(), Vec3::zero())
     }
     #[inline]
+    pub fn identity() -> Self {
+        Self::from_columns(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+    }
+    #[inline]
     pub fn mul_vec(self, v: Vec3) -> Vec3 {
         self.col[0] * v.x + self.col[1] * v.y + self.col[2] * v.z
+    }
+    /// Row `i` (the matrix is stored by columns).
+    #[inline]
+    pub fn row(self, i: usize) -> Vec3 {
+        Vec3::new(self.col[0].get(i), self.col[1].get(i), self.col[2].get(i))
+    }
+    #[inline]
+    pub fn transpose(self) -> Self {
+        Self::from_columns(self.row(0), self.row(1), self.row(2))
+    }
+    /// Matrix product `self · rhs`.
+    #[inline]
+    pub fn mul_mat(self, rhs: Self) -> Self {
+        Self::from_columns(
+            self.mul_vec(rhs.col[0]),
+            self.mul_vec(rhs.col[1]),
+            self.mul_vec(rhs.col[2]),
+        )
+    }
+    #[inline]
+    pub fn scale(self, s: f64) -> Self {
+        Self::from_columns(self.col[0] * s, self.col[1] * s, self.col[2] * s)
+    }
+    /// Signed determinant; for a lattice matrix this is the (signed) cell volume.
+    #[inline]
+    pub fn det(self) -> f64 {
+        self.col[0].dot(self.col[1].cross(self.col[2]))
+    }
+    /// Matrix inverse, or `None` when the determinant is negligible.
+    #[allow(clippy::wrong_self_convention)] // `Mat3` is `Copy`; taking self by value is cheapest
+    pub fn inverse(self) -> Option<Self> {
+        let d = self.det();
+        if d.abs() <= 1.0e-14 {
+            return None;
+        }
+        let inv = 1.0 / d;
+        // Rows of the inverse are the scaled cross products of the columns.
+        let r0 = self.col[1].cross(self.col[2]) * inv;
+        let r1 = self.col[2].cross(self.col[0]) * inv;
+        let r2 = self.col[0].cross(self.col[1]) * inv;
+        // `r0..r2` are rows; store them as columns of the transpose.
+        Some(Self::from_columns(r0, r1, r2).transpose())
     }
 }

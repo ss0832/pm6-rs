@@ -82,7 +82,7 @@ CASES = [
 
 
 def write_xyz(path, atoms):
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(f"{len(atoms)}\nsweep\n")
         for s, x, y, z in atoms:
             fh.write(f"{s} {x:.6f} {y:.6f} {z:.6f}\n")

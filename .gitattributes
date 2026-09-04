@@ -1,0 +1,7 @@
+# Keep the tree LF-normalized: the upstream 0.1.2 sources are LF and the
+# Rust/Python toolchains are line-ending agnostic. Windows checkouts stay LF.
+* text=auto eol=lf
+
+# Binary / generated data kept verbatim.
+*.csv  text eol=lf
+*.zip  binary

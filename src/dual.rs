@@ -73,6 +73,26 @@ impl Scalar for f64 {
     }
 }
 
+/// Replace a non-finite derivative factor with zero.
+///
+/// Power rules give `±inf` (a zero base raised to a negative exponent) or `NaN`
+/// (a negative base raised to a fractional one) exactly where the underlying
+/// function has no derivative. Those points are outside the physical domain of
+/// every PM6 kernel — interatomic distances are positive — so the derivative is
+/// clamped rather than propagated as a poison value.
+///
+/// Testing the *base* instead (the previous `if v != 0.0` guard) is wrong: it
+/// also discards derivatives that are perfectly well defined at a zero base,
+/// such as `d/dx x = 1` and `d²/dx² x² = 2`.
+#[inline]
+pub(crate) fn finite_or_zero(d: f64) -> f64 {
+    if d.is_finite() {
+        d
+    } else {
+        0.0
+    }
+}
+
 /// Forward-mode dual number: value plus three partial derivatives (∂/∂x, ∂/∂y, ∂/∂z).
 #[derive(Clone, Copy, Debug)]
 pub struct Dual {
@@ -228,22 +248,15 @@ impl Scalar for Dual {
     #[inline]
     fn powi(self, n: i32) -> Self {
         let p = self.v.powi(n);
-        let dfac = if self.v != 0.0 {
-            n as f64 * self.v.powi(n - 1)
-        } else {
-            0.0
-        };
-        self.map(p, dfac)
+        // `n·v^(n-1)` is only ill-defined at `v = 0` when the exponent goes
+        // negative, i.e. `n < 1`. Testing `v != 0` instead would zero the
+        // derivative of `x` itself at the origin (`d/dx x = 1`, not 0).
+        self.map(p, finite_or_zero(n as f64 * self.v.powi(n - 1)))
     }
     #[inline]
     fn powf(self, x: f64) -> Self {
         let p = self.v.powf(x);
-        let dfac = if self.v > 0.0 {
-            x * self.v.powf(x - 1.0)
-        } else {
-            0.0
-        };
-        self.map(p, dfac)
+        self.map(p, finite_or_zero(x * self.v.powf(x - 1.0)))
     }
     #[inline]
     fn abs(self) -> Self {
@@ -270,6 +283,21 @@ impl Scalar for Dual {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `d/dx x = 1` at the origin. The previous `if v != 0.0` guard returned 0.
+    #[test]
+    fn powi_first_derivative_at_zero_base() {
+        for (n, expect) in [(0_i32, 0.0_f64), (1, 1.0), (2, 0.0), (3, 0.0)] {
+            let f = Scalar::powi(Dual::var(0.0, 0), n);
+            assert!(
+                (f.d[0] - expect).abs() < 1e-12,
+                "d/dx x^{n} at 0 = {}, expected {expect}",
+                f.d[0]
+            );
+        }
+        // Negative exponents have no derivative there; clamp instead of inf.
+        assert_eq!(Scalar::powi(Dual::var(0.0, 0), -1).d[0], 0.0);
+    }
 
     #[test]
     fn dual_matches_analytic_derivative() {

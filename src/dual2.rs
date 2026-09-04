@@ -14,7 +14,7 @@
 //! analytic (finite-difference-free) skeleton Hessian. The Hessian array is kept full 3×3
 //! (symmetric); the redundant upper/lower entries carry the same value.
 
-use crate::dual::Scalar;
+use crate::dual::{finite_or_zero, Scalar};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Value, gradient, and Hessian of a scalar quantity w.r.t. a 3-vector variable.
@@ -234,24 +234,21 @@ impl Scalar for Dual2 {
     #[inline]
     fn powi(self, n: i32) -> Self {
         let val = self.v.powi(n);
-        if self.v != 0.0 {
-            let d1 = n as f64 * self.v.powi(n - 1);
-            let d2 = n as f64 * (n - 1) as f64 * self.v.powi(n - 2);
-            self.chain(val, d1, d2)
-        } else {
-            self.chain(val, 0.0, 0.0)
-        }
+        // Guard the individual factors, not the base: at `v = 0` the first
+        // derivative is well defined for `n >= 1` and the second for `n >= 2`.
+        // The previous `if v != 0.0` test zeroed both, so `d²/dx²[x²]` came back
+        // as 0 instead of 2 wherever a squared coordinate difference vanished --
+        // e.g. a hydrogen sitting exactly on a symmetry axis.
+        let d1 = finite_or_zero(n as f64 * self.v.powi(n - 1));
+        let d2 = finite_or_zero(n as f64 * (n - 1) as f64 * self.v.powi(n - 2));
+        self.chain(val, d1, d2)
     }
     #[inline]
     fn powf(self, x: f64) -> Self {
         let val = self.v.powf(x);
-        if self.v > 0.0 {
-            let d1 = x * self.v.powf(x - 1.0);
-            let d2 = x * (x - 1.0) * self.v.powf(x - 2.0);
-            self.chain(val, d1, d2)
-        } else {
-            self.chain(val, 0.0, 0.0)
-        }
+        let d1 = finite_or_zero(x * self.v.powf(x - 1.0));
+        let d2 = finite_or_zero(x * (x - 1.0) * self.v.powf(x - 2.0));
+        self.chain(val, d1, d2)
     }
     #[inline]
     fn abs(self) -> Self {
@@ -322,6 +319,61 @@ mod tests {
         }
         eprintln!("Dual2 second-derivative max delta vs FD = {max_delta:.2e}");
         assert!(max_delta < 1e-5, "Dual2 Hessian mismatch {max_delta:.3e}");
+    }
+
+    /// `x^n` at the origin: the first derivative is defined for `n >= 1` and the
+    /// second for `n >= 2`. A base-value guard (`if v != 0`) zeroes both, which
+    /// silently reports `d²/dx²[x²] = 0` instead of 2 — reachable whenever a
+    /// squared coordinate difference vanishes by symmetry.
+    #[test]
+    fn powi_derivatives_at_zero_base() {
+        let cases: [(i32, f64, f64); 5] = [
+            (0, 0.0, 0.0),
+            (1, 1.0, 0.0),
+            (2, 0.0, 2.0),
+            (3, 0.0, 0.0),
+            (4, 0.0, 0.0),
+        ];
+        for (n, d1, d2) in cases {
+            let f = Scalar::powi(Dual2::var(0.0, 0), n);
+            assert!(
+                (f.g[0] - d1).abs() < 1e-12,
+                "d/dx x^{n} at 0 = {}, expected {d1}",
+                f.g[0]
+            );
+            assert!(
+                (f.h[0][0] - d2).abs() < 1e-12,
+                "d2/dx2 x^{n} at 0 = {}, expected {d2}",
+                f.h[0][0]
+            );
+        }
+        // The product form has always been right; the power form must agree.
+        let x = Dual2::var(0.0, 0);
+        assert!(((x * x).h[0][0] - Scalar::powi(x, 2).h[0][0]).abs() < 1e-12);
+    }
+
+    /// A negative exponent at a zero base has no derivative; it must clamp to 0
+    /// rather than propagate an infinity into the Hessian.
+    #[test]
+    fn powi_negative_exponent_at_zero_is_clamped() {
+        let f = Scalar::powi(Dual2::var(0.0, 0), -2);
+        assert!(f.g[0] == 0.0 && f.h[0][0] == 0.0, "{:?}", f);
+        let g = Scalar::powf(Dual2::var(0.0, 0), 0.5);
+        assert!(g.g[0].is_finite() && g.h[0][0].is_finite(), "{:?}", g);
+    }
+
+    /// Away from the origin the power rules must be exact, so the guard cannot
+    /// be masking an ordinary-case error.
+    #[test]
+    fn powi_and_powf_are_exact_away_from_zero() {
+        let v = 1.7_f64;
+        let f = Scalar::powi(Dual2::var(v, 0), 5);
+        assert!((f.g[0] - 5.0 * v.powi(4)).abs() < 1e-10);
+        assert!((f.h[0][0] - 20.0 * v.powi(3)).abs() < 1e-10);
+        let x = 1.72905_f64;
+        let g = Scalar::powf(Dual2::var(v, 0), x);
+        assert!((g.g[0] - x * v.powf(x - 1.0)).abs() < 1e-10);
+        assert!((g.h[0][0] - x * (x - 1.0) * v.powf(x - 2.0)).abs() < 1e-10);
     }
 
     #[test]

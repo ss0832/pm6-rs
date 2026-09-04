@@ -100,7 +100,7 @@ fn symmetrize_average_in_place(matrix: &mut Matrix) {
     }
 }
 
-fn add_transpose_in_place(matrix: &mut Matrix) {
+pub(crate) fn add_transpose_in_place(matrix: &mut Matrix) {
     debug_assert_eq!(matrix.rows, matrix.cols);
     for i in 0..matrix.rows {
         matrix[(i, i)] *= 2.0;
@@ -129,6 +129,17 @@ pub struct VibrationalModes {
     pub frequencies_cm: Vec<f64>,
     /// Mass-weighted eigenvalues (eV/(Å²·amu)), same ordering as [`Self::frequencies_cm`].
     pub eigenvalues: Vec<f64>,
+    /// Normal-mode displacements in **Cartesian** coordinates, `mode_vectors[mode][3a + β]`,
+    /// same ordering as [`Self::frequencies_cm`].
+    ///
+    /// `L = M^{−1/2} v` with `v` the orthonormal eigenvector of the mass-weighted Hessian, so
+    /// the normalization is `Σ_i m_i |L_i|² = 1` and the units are `amu^{−1/2}`. That is the
+    /// convention in which `∂µ/∂Q = APTᵀ · L` carries **no further mass factor** — applying one
+    /// is the standard way to get infrared intensities wrong by `m`.
+    ///
+    /// Translations and rotations are Eckart-projected out before diagonalization, so the
+    /// [`Self::n_zero_modes`] entries at zero frequency are the projected directions.
+    pub mode_vectors: Vec<Vec<f64>>,
     /// Number of genuinely imaginary **vibrational** modes (translations/rotations excluded).
     /// A minimum has `0`; a first-order saddle point (transition state) has exactly `1`.
     pub n_imaginary: usize,
@@ -267,7 +278,7 @@ fn project_out_null_space(mw: &mut Matrix, null: &[Vec<f64>]) {
 /// derivative needs, most visibly for slowly-converging near-degenerate systems (linear
 /// molecules' π shells). Converging the SCF tighter here removes that error (ZnCl₂ 1.8e-5 →
 /// 2.5e-7) while leaving the public energy/gradient tolerances untouched.
-fn tighten_scf_for_hessian(options: &Pm6Options) -> Pm6Options {
+pub(crate) fn tighten_scf_for_hessian(options: &Pm6Options) -> Pm6Options {
     let mut o = options.clone();
     o.e_tol = o.e_tol.min(1.0e-12);
     o.p_tol = o.p_tol.min(1.0e-11);
@@ -284,76 +295,60 @@ fn tighten_scf_for_hessian(options: &Pm6Options) -> Pm6Options {
 /// Each Dual2 tracks a 3-vector, so the diagonal 3×3 atom blocks come from one evaluation per
 /// atom (seed that atom's `x,y,z`), and each off-diagonal element from an evaluation seeding one
 /// coordinate of atom `a` and one of atom `b` — exact, `O(N²)` cheap classical evaluations.
-fn correction_hessian(molecule: &Molecule, variant: crate::corrections::Variant) -> Matrix {
-    use crate::dual2::Dual2;
+pub fn correction_hessian_opts(
+    molecule: &Molecule,
+    opts: crate::corrections::CorrectionOptions,
+) -> Matrix {
+    correction_hessian(molecule, opts)
+}
+
+fn correction_hessian(molecule: &Molecule, opts: crate::corrections::CorrectionOptions) -> Matrix {
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
     let mut h = Matrix::zeros(ndof, ndof);
-    if variant == crate::corrections::Variant::Pm6 {
+    if opts.variant == crate::corrections::Variant::Pm6 {
         return h;
     }
     let (numbers, p0) = crate::corrections::geometry_f64(molecule);
-    let const_pos = || -> Vec<[Dual2; 3]> {
-        p0.iter()
-            .map(|p| {
-                [
-                    Dual2::constant(p[0]),
-                    Dual2::constant(p[1]),
-                    Dual2::constant(p[2]),
-                ]
-            })
-            .collect()
-    };
-    // Diagonal 3×3 blocks: seed all three coordinates of atom `a` (variables 0,1,2).
-    for a in 0..nat {
-        let mut pos = const_pos();
-        pos[a] = [
-            Dual2::var(p0[a][0], 0),
-            Dual2::var(p0[a][1], 1),
-            Dual2::var(p0[a][2], 2),
-        ];
-        let e = crate::corrections::correction_energy_g::<Dual2>(&numbers, &pos, variant);
-        for k in 0..3 {
-            for l in 0..3 {
-                h[(3 * a + k, 3 * a + l)] = e.h[k][l];
+    // Build the neighbour topology **once**. The geometry is fixed here — AD perturbs it only
+    // infinitesimally — so rebuilding it per term would dominate everything else.
+    let nb = crate::corrections::CorrectionNeighbors::from_triples(
+        &p0,
+        opts.cell.as_ref(),
+        opts.cutoffs,
+    );
+
+    // Two routes, and between them the whole correction Hessian — with **no distance screen**.
+    //
+    // This used to be a loop over `O(N²)` atom pairs, each differentiating the entire correction
+    // energy five times, and it was the slowest path in the library. It also carried an
+    // approximation: pairs beyond 40 Bohr were skipped, worth about `6e-10 eV/Bohr²`.
+    //
+    // The D3 dispersion goes through the closed-form chain rule, which is a lattice sum and so
+    // cannot be localized to a few atoms. Everything else *is* few-body — the H–H repulsion and
+    // the halogen term are pair terms, hbsimple is a three-atom term, and an H4 hydrogen bond
+    // depends on its donor, acceptor and hydrogen plus their covalent neighbours — so each term
+    // is differentiated over its own atoms and scattered, which is `O(N_terms)`.
+    if let Some(d3p) = crate::corrections::dispersion_params(opts.variant) {
+        let disp = crate::corrections::d3_hessian::dispersion_hessian(
+            &numbers,
+            &p0,
+            &d3p,
+            &nb.dispersion,
+            &nb.coordination,
+        );
+        for i in 0..ndof {
+            for j in 0..ndof {
+                h[(i, j)] += disp[(i, j)];
             }
         }
     }
-    // Off-diagonal blocks (a < b): seed coordinate `k` of `a` (var 0) and `l` of `b` (var 1);
-    // the mixed second derivative is `e.h[0][1]`. Every 3×3 block is independent, and each
-    // evaluation walks the whole correction energy, so this dominates the cost — run the pairs
-    // in parallel (the per-task allocation is one `Vec<[Dual2;3]>`, i.e. O(N), so the memory
-    // footprint stays bounded by the thread count).
-    {
-        use rayon::prelude::*;
-        let pairs: Vec<(usize, usize)> = (0..nat)
-            .flat_map(|a| ((a + 1)..nat).map(move |b| (a, b)))
-            .collect();
-        let blocks: Vec<(usize, usize, [[f64; 3]; 3])> = pairs
-            .par_iter()
-            .map(|&(a, b)| {
-                let mut blk = [[0.0f64; 3]; 3];
-                for k in 0..3 {
-                    for l in 0..3 {
-                        let mut pos = const_pos();
-                        pos[a][k] = Dual2::var(p0[a][k], 0);
-                        pos[b][l] = Dual2::var(p0[b][l], 1);
-                        let e = crate::corrections::correction_energy_g::<Dual2>(
-                            &numbers, &pos, variant,
-                        );
-                        blk[k][l] = e.h[0][1];
-                    }
-                }
-                (a, b, blk)
-            })
-            .collect();
-        for (a, b, blk) in blocks {
-            for k in 0..3 {
-                for l in 0..3 {
-                    h[(3 * a + k, 3 * b + l)] = blk[k][l];
-                    h[(3 * b + l, 3 * a + k)] = blk[k][l];
-                }
-            }
+
+    let rest =
+        crate::corrections::term_hessian::scattered_correction_hessian(&numbers, &p0, opts, &nb);
+    for i in 0..ndof {
+        for j in 0..ndof {
+            h[(i, j)] += rest[(i, j)];
         }
     }
     h
@@ -514,17 +509,43 @@ pub fn vibrational_analysis(
     // Restore exact symmetry after the rank-2 updates.
     symmetrize_average_in_place(&mut mw);
 
-    let (mut eigs, _vecs) = symmetric_eigen(&mw)?;
+    let (mut eigs, vecs) = symmetric_eigen(&mw)?;
+
+    // A non-finite eigenvalue means the Hessian itself was poisoned upstream. Say so, rather
+    // than sorting NaNs into an arbitrary position and reporting a frequency spectrum built
+    // around them — `partial_cmp(..).unwrap()` used to panic here instead.
+    if let Some(bad) = eigs.iter().find(|l| !l.is_finite()) {
+        return Err(crate::error::Pm6Error::InvalidInput(format!(
+            "vibrational analysis: the mass-weighted Hessian has a non-finite eigenvalue ({bad}); \
+             the Hessian is not usable"
+        )));
+    }
 
     // The projected directions are exact null vectors of `P H P`; numerically they land at
     // ~1e-10. Pin the `n_zero_modes` eigenvalues of smallest magnitude to exactly zero, so the
     // imaginary count below can never be polluted by their roundoff sign.
     let mut order: Vec<usize> = (0..eigs.len()).collect();
-    order.sort_by(|&i, &j| eigs[i].abs().partial_cmp(&eigs[j].abs()).unwrap());
+    order.sort_by(|&i, &j| eigs[i].abs().total_cmp(&eigs[j].abs()));
     for &idx in order.iter().take(n_zero_modes) {
         eigs[idx] = 0.0;
     }
-    eigs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Sort eigenvalues and eigenvectors **together**. Sorting the values alone — as this did
+    // while the vectors were discarded — would silently mismatch every mode vector with the
+    // wrong frequency the moment the vectors started being returned.
+    let mut order: Vec<usize> = (0..eigs.len()).collect();
+    order.sort_by(|&i, &j| eigs[i].total_cmp(&eigs[j]));
+    let sorted: Vec<f64> = order.iter().map(|&i| eigs[i]).collect();
+    // Mass-weighted eigenvector -> Cartesian displacement, `L = M^{-1/2} v`, so that
+    // `Σ_i m_i |L_i|² = 1` and `∂µ/∂Q = APTᵀ · L` needs no further mass factor.
+    let mode_vectors: Vec<Vec<f64>> = order
+        .iter()
+        .map(|&col| {
+            (0..ndof)
+                .map(|dof| vecs[(dof, col)] / mass_of(dof).sqrt())
+                .collect()
+        })
+        .collect();
+    eigs = sorted;
 
     let frequencies_cm: Vec<f64> = eigs
         .iter()
@@ -543,6 +564,7 @@ pub fn vibrational_analysis(
         hessian,
         frequencies_cm,
         eigenvalues: eigs,
+        mode_vectors,
         n_imaginary,
         n_zero_modes,
     })
@@ -556,7 +578,7 @@ pub fn vibrational_analysis(
 /// physical frequencies and the imaginary-mode count use [`vibrational_analysis`], which applies
 /// the Eckart projection internally.
 ///
-/// Thin wrapper over [`analytic_hessian_core`]. The d/sparkle two-center rotation
+/// Thin wrapper over `analytic_hessian_core`. The d/sparkle two-center rotation
 /// ([`crate::rotations::Rotation`]) parametrizes the diatomic frame by a polar/azimuthal angle
 /// pair that is singular when a bond lies on the global **z-axis** (`sqb = √(x²+y²) → 0`, the
 /// azimuth undefined): the analytic *second* derivatives of that one pair lose accuracy within
@@ -565,7 +587,7 @@ pub fn vibrational_analysis(
 /// molecule into a generic frame (every such bond then well off the z-axis, where the analytic
 /// path is correct to ~`1e-7`), evaluate the core Hessian there, and rotate it back **exactly**
 /// via `H = Qᵀ H_rot Q`, `Q = blockdiag(R0)`. Inputs with no near-axis d/sparkle pair skip all of
-/// this and are bit-identical to [`analytic_hessian_core`].
+/// this and are bit-identical to `analytic_hessian_core`.
 pub fn analytic_hessian(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -634,7 +656,12 @@ fn analytic_hessian_core(
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
     let basis = crate::basis::Basis::build(molecule, params)?;
-    let core = crate::hamiltonian::build_core(molecule, &basis, params)?;
+    let core = crate::hamiltonian::build_core_with_field(
+        molecule,
+        &basis,
+        params,
+        options.electric_field,
+    )?;
     let p = scf.density.clone();
     let c = scf.mo_coeff.clone();
     let eps = scf.mo_energies.clone();
@@ -701,12 +728,12 @@ fn analytic_hessian_core(
                 // Electron–core attraction.
                 for i in 0..na {
                     for j in 0..na {
-                        epair = epair + te.e1b[i][j] * p[(oa + i, oa + j)];
+                        epair = epair + te.e1b(i, j) * p[(oa + i, oa + j)];
                     }
                 }
                 for k in 0..nb {
                     for l in 0..nb {
-                        epair = epair + te.e2a[k][l] * p[(ob + k, ob + l)];
+                        epair = epair + te.e2a(k, l) * p[(ob + k, ob + l)];
                     }
                 }
                 // Two-electron Coulomb (J) + exchange (K), fixed density.
@@ -857,7 +884,7 @@ fn analytic_hessian_core(
     // Symmetrize in place to keep peak Hessian storage bounded.
     symmetrize_average_in_place(&mut hess);
     // Classical D3/H4/X correction second derivatives (variant-dependent; zero for plain PM6).
-    let ch = correction_hessian(molecule, options.variant);
+    let ch = correction_hessian(molecule, options.correction_options());
     for i in 0..ndof {
         for j in 0..ndof {
             hess[(i, j)] += ch[(i, j)];
@@ -867,7 +894,7 @@ fn analytic_hessian_core(
 }
 
 /// Copy `count` columns of `c` starting at `start` into a fresh `nao × count` matrix.
-fn submatrix_cols(c: &Matrix, start: usize, count: usize) -> Matrix {
+pub(crate) fn submatrix_cols(c: &Matrix, start: usize, count: usize) -> Matrix {
     let nao = c.rows;
     let mut m = Matrix::zeros(nao, count);
     for mu in 0..nao {
@@ -880,7 +907,7 @@ fn submatrix_cols(c: &Matrix, start: usize, count: usize) -> Matrix {
 
 /// Orbital-energy denominators `ε_i − ε_a` (occupied `i`, virtual `a`), as an `n_vir × n_occ`
 /// matrix — the diagonal of the uncoupled orbital Hessian.
-fn ov_denominators(eps: &[f64], n_occ: usize, nvir: usize) -> Matrix {
+pub(crate) fn ov_denominators(eps: &[f64], n_occ: usize, nvir: usize) -> Matrix {
     let mut d = Matrix::zeros(nvir, n_occ);
     for a in 0..nvir {
         for i in 0..n_occ {
@@ -891,7 +918,7 @@ fn ov_denominators(eps: &[f64], n_occ: usize, nvir: usize) -> Matrix {
 }
 
 /// Project an AO-basis matrix `f` onto the MO occupied–virtual block `Cvᵀ F Co` (n_vir × n_occ).
-fn project_ov(f: &Matrix, cv: &Matrix, co: &Matrix) -> Matrix {
+pub(crate) fn project_ov(f: &Matrix, cv: &Matrix, co: &Matrix) -> Matrix {
     // Sequential: called per-perturbation inside the parallel CPHF loop.
     let m = f.matmul_seq(co); // nao × n_occ
     cv.transpose_matmul_seq(&m) // n_vir × n_occ
@@ -904,7 +931,7 @@ fn project_ov(f: &Matrix, cv: &Matrix, co: &Matrix) -> Matrix {
 /// block, so peak memory is `O(nao²)` (a few transient matrices per thread) rather than
 /// `O(ndof · nao²)`. Each pair's dual integrals are evaluated twice overall (once per endpoint),
 /// a negligible cost next to the CPHF solve.
-fn skeleton_fock_ov(
+pub(crate) fn skeleton_fock_ov(
     molecule: &Molecule,
     params: &Pm6Parameters,
     options: &Pm6Options,
@@ -963,12 +990,12 @@ fn skeleton_fock_ov(
                         // Electron–core attraction.
                         for i in 0..na {
                             for j in 0..na {
-                                fm[(oa + i, oa + j)] += sign * te.e1b[i][j].d[axis];
+                                fm[(oa + i, oa + j)] += sign * te.e1b(i, j).d[axis];
                             }
                         }
                         for k in 0..nb {
                             for l in 0..nb {
-                                fm[(ob + k, ob + l)] += sign * te.e2a[k][l].d[axis];
+                                fm[(ob + k, ob + l)] += sign * te.e2a(k, l).d[axis];
                             }
                         }
                         // Two-electron Coulomb (J).
@@ -1010,6 +1037,20 @@ fn skeleton_fock_ov(
                                 fm[(oa + mu, ob + la)] += val;
                                 fm[(ob + la, oa + mu)] += val;
                             }
+                        }
+                    }
+                }
+                // External field. `h_field` puts `F·R_A` on atom `A`'s AO diagonal, so
+                // `∂h/∂R_{c,axis}` is `F_axis` on atom `c`'s own diagonal and zero elsewhere —
+                // a constant, but not a negligible one. It is only *here* that the field reaches
+                // the Hessian: its fixed-density second derivative vanishes identically, because
+                // `E_field` is linear in every coordinate at fixed `P`. Dropping this term leaves
+                // an answer that looks plausible and is wrong by the whole response.
+                if let Some(f) = options.electric_field {
+                    let off = basis.atom_offset[c];
+                    for (axis, fa) in [f.x, f.y, f.z].into_iter().enumerate() {
+                        for mu in 0..basis.atom_norb[c] {
+                            fmat[axis][(off + mu, off + mu)] += fa;
                         }
                     }
                 }
@@ -1141,7 +1182,11 @@ fn cphf_pcg(
     prof: bool,
 ) -> Result<Option<Matrix>> {
     let n = g_ov.as_slice().len();
-    let mask: Vec<bool> = denom.as_slice().iter().map(|d| d.abs() >= 1.0e-10).collect();
+    let mask: Vec<bool> = denom
+        .as_slice()
+        .iter()
+        .map(|d| d.abs() >= 1.0e-10)
+        .collect();
     // gap = ε_a − ε_i > 0 for an aufbau reference; used as the diagonal preconditioner.
     let gap: Vec<f64> = denom.as_slice().iter().map(|d| -d).collect();
     if gap.iter().zip(&mask).any(|(g, &m)| m && *g <= 0.0) {
@@ -1173,7 +1218,11 @@ fn cphf_pcg(
     }
     let mut z = vec![0.0; n];
     for idx in 0..n {
-        z[idx] = if mask[idx] { r.as_slice()[idx] / gap[idx] } else { 0.0 };
+        z[idx] = if mask[idx] {
+            r.as_slice()[idx] / gap[idx]
+        } else {
+            0.0
+        };
     }
     let mut p = Matrix::zeros(g_ov.rows, g_ov.cols);
     p.as_mut_slice().copy_from_slice(&z);
@@ -1202,7 +1251,11 @@ fn cphf_pcg(
             r.as_mut_slice()[idx] -= alpha * ap.as_slice()[idx];
         }
         for idx in 0..n {
-            z[idx] = if mask[idx] { r.as_slice()[idx] / gap[idx] } else { 0.0 };
+            z[idx] = if mask[idx] {
+                r.as_slice()[idx] / gap[idx]
+            } else {
+                0.0
+            };
         }
         let rz_new = dot_slices(r.as_slice(), &z);
         let beta = rz_new / rz;
@@ -1231,7 +1284,7 @@ fn cphf_pcg(
 /// If `A` is not positive definite (an SCF saddle rather than a minimum) CG can break down; that
 /// is detected and the routine falls back to the DIIS-accelerated fixed-point iteration.
 #[allow(clippy::too_many_arguments)]
-fn cphf_ov(
+pub(crate) fn cphf_ov(
     g_ov: &Matrix,
     denom: &Matrix,
     cv: &Matrix,
@@ -1324,6 +1377,7 @@ fn cphf_ov(
         return Err(crate::error::Pm6Error::CphfNotConverged {
             iterations: CPHF_MAX_ITER,
             residual,
+            tolerance: CPHF_TOL,
         });
     }
     Ok(u)
@@ -1650,6 +1704,7 @@ fn cphf_ov_local(
         return Err(crate::error::Pm6Error::CphfNotConverged {
             iterations: CPHF_MAX_ITER,
             residual,
+            tolerance: CPHF_TOL,
         });
     }
     Ok(u)
@@ -1672,7 +1727,12 @@ fn analytic_hessian_uhf(
     let ndof = 3 * nat;
     let basis = crate::basis::Basis::build(molecule, params)?;
     let nao = basis.nao;
-    let core = crate::hamiltonian::build_core(molecule, &basis, params)?;
+    let core = crate::hamiltonian::build_core_with_field(
+        molecule,
+        &basis,
+        params,
+        options.electric_field,
+    )?;
 
     // Spin densities Pα = (P_tot + S)/2, Pβ = (P_tot − S)/2.
     let pt = scf.density.clone();
@@ -1745,12 +1805,12 @@ fn analytic_hessian_uhf(
                 }
                 for i in 0..na {
                     for j in 0..na {
-                        epair = epair + te.e1b[i][j] * pt[(oa + i, oa + j)];
+                        epair = epair + te.e1b(i, j) * pt[(oa + i, oa + j)];
                     }
                 }
                 for k in 0..nb {
                     for l in 0..nb {
-                        epair = epair + te.e2a[k][l] * pt[(ob + k, ob + l)];
+                        epair = epair + te.e2a(k, l) * pt[(ob + k, ob + l)];
                     }
                 }
                 for mu in 0..na {
@@ -1865,7 +1925,7 @@ fn analytic_hessian_uhf(
     // Symmetrize in place to avoid a duplicate Hessian allocation.
     symmetrize_average_in_place(&mut hess);
     // Classical D3/H4/X correction second derivatives (variant-dependent; zero for plain PM6).
-    let ch = correction_hessian(molecule, options.variant);
+    let ch = correction_hessian(molecule, options.correction_options());
     for i in 0..ndof {
         for j in 0..ndof {
             hess[(i, j)] += ch[(i, j)];
@@ -1879,7 +1939,7 @@ fn analytic_hessian_uhf(
 /// differs — `Kα(Pα)` into the α Fock, `Kβ(Pβ)` into the β Fock. Built one atom at a time and
 /// projected to each spin's occ–virt block (peak memory `O(nao²)`).
 #[allow(clippy::too_many_arguments)]
-fn skeleton_fock_ov_spin(
+pub(crate) fn skeleton_fock_ov_spin(
     molecule: &Molecule,
     params: &Pm6Parameters,
     options: &Pm6Options,
@@ -1960,14 +2020,14 @@ fn skeleton_fock_ov_spin(
                         }
                         for i in 0..na {
                             for j in 0..na {
-                                let val = sign * te.e1b[i][j].d[axis];
+                                let val = sign * te.e1b(i, j).d[axis];
                                 fma[(oa + i, oa + j)] += val;
                                 fmb[(oa + i, oa + j)] += val;
                             }
                         }
                         for k in 0..nb {
                             for l in 0..nb {
-                                let val = sign * te.e2a[k][l].d[axis];
+                                let val = sign * te.e2a(k, l).d[axis];
                                 fma[(ob + k, ob + l)] += val;
                                 fmb[(ob + k, ob + l)] += val;
                             }
@@ -2019,6 +2079,19 @@ fn skeleton_fock_ov_spin(
                                 fmb[(oa + mu, ob + la)] += vb;
                                 fmb[(ob + la, oa + mu)] += vb;
                             }
+                        }
+                    }
+                }
+                // External field, both spin channels: the one-electron term is spin-independent,
+                // so each channel gets the same `F_axis` on atom `c`'s AO diagonal. See the RHF
+                // path in `skeleton_fock_ov` for why this is the field's only route into the
+                // Hessian.
+                if let Some(f) = options.electric_field {
+                    let off = basis.atom_offset[c];
+                    for (axis, fv) in [f.x, f.y, f.z].into_iter().enumerate() {
+                        for mu in 0..basis.atom_norb[c] {
+                            fa[axis][(off + mu, off + mu)] += fv;
+                            fb[axis][(off + mu, off + mu)] += fv;
                         }
                     }
                 }
@@ -2113,8 +2186,16 @@ fn ucphf_pcg(
     basis: &crate::basis::Basis,
     core: &crate::hamiltonian::CoreHamiltonian,
 ) -> Result<Option<(Matrix, Matrix)>> {
-    let mask_a: Vec<bool> = denom_a.as_slice().iter().map(|d| d.abs() >= 1.0e-10).collect();
-    let mask_b: Vec<bool> = denom_b.as_slice().iter().map(|d| d.abs() >= 1.0e-10).collect();
+    let mask_a: Vec<bool> = denom_a
+        .as_slice()
+        .iter()
+        .map(|d| d.abs() >= 1.0e-10)
+        .collect();
+    let mask_b: Vec<bool> = denom_b
+        .as_slice()
+        .iter()
+        .map(|d| d.abs() >= 1.0e-10)
+        .collect();
     let gap_a: Vec<f64> = denom_a.as_slice().iter().map(|d| -d).collect();
     let gap_b: Vec<f64> = denom_b.as_slice().iter().map(|d| -d).collect();
     if gap_a.iter().zip(&mask_a).any(|(g, &m)| m && *g <= 0.0)
@@ -2167,7 +2248,8 @@ fn ucphf_pcg(
     let mut zb = precond(&rb, &gap_b, &mask_b);
     let mut pa = za.clone();
     let mut pb = zb.clone();
-    let mut rz = dot_slices(ra.as_slice(), za.as_slice()) + dot_slices(rb.as_slice(), zb.as_slice());
+    let mut rz =
+        dot_slices(ra.as_slice(), za.as_slice()) + dot_slices(rb.as_slice(), zb.as_slice());
 
     for _ in 0..CPHF_MAX_ITER {
         let rnorm = (dot_slices(ra.as_slice(), ra.as_slice())
@@ -2219,7 +2301,7 @@ fn ucphf_pcg(
 /// orbital Hessian is not positive definite. The α and β channels couple through the total
 /// response density `ΔP_tot = ΔPα + ΔPβ` in the Coulomb term.
 #[allow(clippy::too_many_arguments)]
-fn ucphf_ov(
+pub(crate) fn ucphf_ov(
     ga: &Matrix,
     gb: &Matrix,
     denom_a: &Matrix,
@@ -2298,6 +2380,7 @@ fn ucphf_ov(
         return Err(crate::error::Pm6Error::CphfNotConverged {
             iterations: CPHF_MAX_ITER,
             residual,
+            tolerance: CPHF_TOL,
         });
     }
     Ok((ua, ub))

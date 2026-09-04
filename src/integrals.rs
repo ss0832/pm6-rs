@@ -65,20 +65,123 @@ pub fn rotation_to_x(v: Vec3) -> [[f64; 3]; 3] {
 
 /// Rotated two-electron integrals + electron–core attractions for one ordered atom pair,
 /// generic over the scalar type.
+///
+/// # Why the attractions are usually not stored (0.2.4)
+///
+/// `e1b` and `e2a` used to be `[[S; 9]; 9]` fields — 162 scalars at a fixed `9 × 9`, so an
+/// H–H pair carried 162 stored zeros, and a `Dual2` pair carried 162 of a much larger type.
+/// In the s/p path they are **derived data**: every branch of [`pair_two_electron_g`] fills
+/// them with `w[pack(a,b)][0] · (−Z_j)` and `w[0][pack(c,d)] · (−Z_i)`. So they are computed
+/// on read now, by the same expression, and the numbers are unchanged.
+///
+/// The MNDO-d path is the exception, and the `attraction` field is what records it: there
+/// `e1b` comes from the d-multipole kernel (`rijkl` through `rotate2`) and is genuinely
+/// independent of `w`, with only the s/p sub-block seeded from the s/p path. Deriving it
+/// there would silently return the wrong integrals for every d element, so it is stored —
+/// right-sized to `n_i × n_i` rather than `9 × 9`.
+///
+/// `w` is one flat `Vec` with a stride rather than `Vec<Vec<S>>`, which removes eleven heap
+/// allocations per s/p pair and a pointer chase from [`two_e`](Self::two_e) — the innermost
+/// expression of the Fock build.
+#[derive(Clone)]
 pub struct PairTwoElecG<S: Scalar> {
     pub norb_i: usize,
     pub norb_j: usize,
-    /// `w[pack_i(a,b)][pack_j(c,d)] = (a_i b_i | c_j d_j)` (eV).
-    pub w: Vec<Vec<S>>,
-    /// Electron–core attraction blocks (up to 9 AOs; sp pairs use the top-left 4×4).
-    pub e1b: [[S; 9]; 9],
-    pub e2a: [[S; 9]; 9],
+    /// `w[pack_i(a,b) * w_cols + pack_j(c,d)] = (a_i b_i | c_j d_j)` (eV).
+    w: Vec<S>,
+    /// Row stride of `w`: the number of packed index pairs on atom `j`.
+    w_cols: usize,
+    /// `−Z_j` and `−Z_i`, the core charges the derived attractions are scaled by.
+    neg_core_j: f64,
+    neg_core_i: f64,
+    /// `(e1b, e2a)` as `n_i × n_i` and `n_j × n_j`, present **only** where the d-multipole
+    /// kernel makes them independent of `w`.
+    attraction: Option<(Vec<S>, Vec<S>)>,
 }
 
 impl<S: Scalar> PairTwoElecG<S> {
+    /// The two-electron integral `(a_i b_i | c_j d_j)`, in eV.
     #[inline]
     pub fn two_e(&self, a: usize, b: usize, c: usize, d: usize) -> S {
-        self.w[pack(a, b)][pack(c, d)]
+        self.w[pack(a, b) * self.w_cols + pack(c, d)]
+    }
+
+    /// `(a_i b_i | core_j)`: atom `j`'s core attracting a charge distribution on atom `i`.
+    #[inline]
+    pub fn e1b(&self, a: usize, b: usize) -> S {
+        match &self.attraction {
+            Some((e1b, _)) => e1b[a * self.norb_i + b],
+            None => self.w[pack(a, b) * self.w_cols] * self.neg_core_j,
+        }
+    }
+
+    /// `(c_j d_j | core_i)`, the same the other way round.
+    #[inline]
+    pub fn e2a(&self, c: usize, d: usize) -> S {
+        match &self.attraction {
+            Some((_, e2a)) => e2a[c * self.norb_j + d],
+            None => self.w[pack(c, d)] * self.neg_core_i,
+        }
+    }
+
+    /// The integral at already-packed indices, for callers that walk the block.
+    #[inline]
+    pub fn w_packed(&self, pij: usize, pkl: usize) -> S {
+        self.w[pij * self.w_cols + pkl]
+    }
+
+    /// Every stored integral, row-major in the packed indices.
+    #[inline]
+    pub fn w_all(&self) -> &[S] {
+        &self.w
+    }
+
+    /// `(packed rows on atom i, packed columns on atom j)`.
+    #[inline]
+    pub fn w_shape(&self) -> (usize, usize) {
+        (self.w.len() / self.w_cols, self.w_cols)
+    }
+
+    /// Build a pair whose attractions are derived from `w` — the s/p path.
+    pub(crate) fn derived(
+        norb_i: usize,
+        norb_j: usize,
+        w: Vec<S>,
+        w_cols: usize,
+        core_i: f64,
+        core_j: f64,
+    ) -> Self {
+        Self {
+            norb_i,
+            norb_j,
+            w,
+            w_cols,
+            neg_core_j: -core_j,
+            neg_core_i: -core_i,
+            attraction: None,
+        }
+    }
+
+    /// Build a pair carrying its own attraction blocks — the MNDO-d path.
+    pub(crate) fn with_attraction(
+        norb_i: usize,
+        norb_j: usize,
+        w: Vec<S>,
+        w_cols: usize,
+        e1b: Vec<S>,
+        e2a: Vec<S>,
+    ) -> Self {
+        debug_assert_eq!(e1b.len(), norb_i * norb_i);
+        debug_assert_eq!(e2a.len(), norb_j * norb_j);
+        Self {
+            norb_i,
+            norb_j,
+            w,
+            w_cols,
+            neg_core_j: 0.0,
+            neg_core_i: 0.0,
+            attraction: Some((e1b, e2a)),
+        }
     }
 }
 
@@ -104,8 +207,6 @@ pub fn pair_two_electron_g<S: Scalar>(
 
     let heavy_i = ei.has_p();
     let heavy_j = ej.has_p();
-    let mut e1b = [[S::cst(0.0); 9]; 9];
-    let mut e2a = [[S::cst(0.0); 9]; 9];
 
     // Two-electron frame uses v = -xij (PySEQM convention).
     let rot = rotation_to_x_g(-xij[0], -xij[1], -xij[2]);
@@ -116,61 +217,20 @@ pub fn pair_two_electron_g<S: Scalar>(
     if !heavy_i && !heavy_j {
         let aee = (ei.rho0 + ej.rho0).powi(2);
         let ee = (r * r + aee).sqrt().recip() * PM6_EV;
-        e1b[0][0] = ee * (-ej.core_charge);
-        e2a[0][0] = ee * (-ei.core_charge);
-        return PairTwoElecG {
-            norb_i: 1,
-            norb_j: 1,
-            w: vec![vec![ee]],
-            e1b,
-            e2a,
-        };
+        return PairTwoElecG::derived(1, 1, vec![ee], 1, ei.core_charge, ej.core_charge);
     }
 
     if heavy_i && !heavy_j {
         let ri = local_xh_g(ei, ej, r);
         let mut wxh = [S::cst(0.0); 10];
         build_wxh_g(&ri, &r0, &r1, &r2, &mut wxh);
-        let mut w = vec![vec![S::cst(0.0)]; 10];
-        for (p, wv) in wxh.iter().enumerate() {
-            w[p][0] = *wv;
-        }
-        for a in 0..4 {
-            for b in 0..4 {
-                e1b[a][b] = wxh[pack(a, b)] * (-ej.core_charge);
-            }
-        }
-        e2a[0][0] = wxh[0] * (-ei.core_charge);
-        return PairTwoElecG {
-            norb_i: 4,
-            norb_j: 1,
-            w,
-            e1b,
-            e2a,
-        };
+        // One column: atom `j` is hydrogen, so `pack_j(c, d)` is always 0.
+        return PairTwoElecG::derived(4, 1, wxh.to_vec(), 1, ei.core_charge, ej.core_charge);
     }
 
     let ri = local_xx_g(ei, ej, r);
     let w100 = rotate_xx_g(&ri, &r0, &r1, &r2);
-    let mut w = vec![vec![S::cst(0.0); 10]; 10];
-    for a in 0..10 {
-        for b in 0..10 {
-            w[a][b] = w100[a * 10 + b];
-        }
-    }
-    for a in 0..4 {
-        for b in 0..4 {
-            e1b[a][b] = w[pack(a, b)][0] * (-ej.core_charge);
-            e2a[a][b] = w[0][pack(a, b)] * (-ei.core_charge);
-        }
-    }
-    PairTwoElecG {
-        norb_i: 4,
-        norb_j: 4,
-        w,
-        e1b,
-        e2a,
-    }
+    PairTwoElecG::derived(4, 4, w100.to_vec(), 10, ei.core_charge, ej.core_charge)
 }
 
 fn local_xh_g<S: Scalar>(ei: &Pm6Element, ej: &Pm6Element, r: S) -> [S; 4] {
@@ -475,9 +535,9 @@ mod tests {
         let r = 2.6;
         let a = pair_two_electron(c, c, Vec3::new(1.0, 0.0, 0.0), r);
         let b = pair_two_electron(c, c, Vec3::new(0.3, -0.5, 0.8).normalized(), r);
-        assert!((a.w[0][0] - b.w[0][0]).abs() < 1e-9);
+        assert!((a.two_e(0, 0, 0, 0) - b.two_e(0, 0, 0, 0)).abs() < 1e-9);
         let expect = PM6_EV / (r * r + (2.0 * c.rho0).powi(2)).sqrt();
-        assert!((a.w[0][0] - expect).abs() < 1e-9);
+        assert!((a.two_e(0, 0, 0, 0) - expect).abs() < 1e-9);
     }
 
     #[test]
@@ -510,8 +570,8 @@ mod tests {
             let wm = pair_two_electron_g::<f64>(c, o, [dm.x, dm.y, dm.z]);
             for a in 0..10 {
                 for b in 0..10 {
-                    let fd = (wp.w[a][b] - wm.w[a][b]) / (2.0 * h);
-                    max_delta = max_delta.max((dual.w[a][b].d[axis] - fd).abs());
+                    let fd = (wp.w_packed(a, b) - wm.w_packed(a, b)) / (2.0 * h);
+                    max_delta = max_delta.max((dual.w_packed(a, b).d[axis] - fd).abs());
                 }
             }
         }
@@ -545,8 +605,8 @@ mod tests {
             let wp = pair_two_electron_g::<f64>(o, h_atom, [dp.x, dp.y, dp.z]);
             let wm = pair_two_electron_g::<f64>(o, h_atom, [dm.x, dm.y, dm.z]);
             for a in 0..10 {
-                let fd = (wp.w[a][0] - wm.w[a][0]) / (2.0 * h);
-                max_delta = max_delta.max((dual.w[a][0].d[axis] - fd).abs());
+                let fd = (wp.w_packed(a, 0) - wm.w_packed(a, 0)) / (2.0 * h);
+                max_delta = max_delta.max((dual.w_packed(a, 0).d[axis] - fd).abs());
             }
         }
         assert!(

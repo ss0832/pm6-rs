@@ -24,6 +24,28 @@ Or, from a checkout, build the extension into the current environment:
 maturin develop --release --features python
 ```
 
+## External electric field
+
+Every molecular entry point takes `electric_field=[Fx, Fy, Fz]` in **V/Å**, or `None`
+(the default). The field enters the SCF, so the energy, the analytic gradient and the
+analytic Hessian all carry it, and so do `optimize`, `optimize_transition_state`,
+`frequencies` and the divide-and-conquer engine.
+
+The convention is `E = −µ·F`, so the induced dipole is parallel to the field and the
+polarizability comes out positive.
+
+> **MOPAC's `FIELD=` keyword is the negative of this vector.** Measured on water,
+> `dE/dF_MOPAC = +µ` to six significant figures. A triple copied from a MOPAC input must
+> be negated. Passing the same numbers to both codes reverses the linear term while the
+> quadratic (polarizability) term still agrees — so a one-sided comparison will not
+> notice.
+
+A field on a **periodic** cell raises `ValueError` rather than being ignored: a uniform
+potential `−F·r` is not lattice-periodic, and a cell's dipole depends on its surface
+termination, so there is nothing to compute. For a **charged** molecule the energy is
+origin-dependent — physics, not a defect — and the origin is the coordinate origin, as
+in MOPAC.
+
 ## Common arguments
 
 Every function/calculator accepts the same model selectors:
@@ -39,13 +61,64 @@ The `method` variant selects the post-SCF classical corrections — Grimme **D3*
 dispersion, the Řezáč **H4** hydrogen-bond term, and the **X** halogen-bond term.
 They contribute to the energy, the analytic gradient **and** the analytic Hessian.
 
+### Periodic and divide-and-conquer arguments
+
+Which engine runs is decided by the arguments, not by a mode flag. Not every periodic entry
+point takes every argument, and the last column says which — the table used to claim they all
+did:
+
+| argument | values | meaning | taken by |
+|---|---|---|---|
+| `cell` | `None` (default) or a 3×3 array in Å | lattice vectors; `None` = molecule | all |
+| `pbc` | `(True, True, True)` | which axes are periodic | all |
+| `kpts` | `None` (auto) or `(n1, n2, n3)` | Monkhorst–Pack mesh, Γ-centred | all |
+| `allow_undersampled_cell` | `False` (default) | override the Γ-only refusal | all |
+| `smearing` | `None`, `"fermi-dirac"`, `"gaussian"` | fractional occupation | all but `phonons` |
+| `smearing_width_ev` | float, default `0.01` | smearing width | all but `phonons` |
+| `charged_cell` | `"background"` (default), `"makov-payne"`, `"none"` | finite-size treatment when `charge ≠ 0` | all but `phonons` |
+| `dc` | `None` or a dict | divide-and-conquer settings | `calculate`, `stress` |
+| `scf` | `None` or a dict | SCF and Hessian settings | all |
+
+| `cell` | `dc` | engine |
+|---|---|---|
+| `None` | `None` | molecular — bit-identical to 0.1.2 |
+| `None` | set | linear-scaling molecular |
+| set | `None` | zone-sampled periodic (`kpts=(1,1,1)` is Γ) |
+| set | set | periodic divide-and-conquer |
+
+For a periodic system `charge` is the net charge **per cell**, and
+`heat_of_formation_kcal` is `None` — ΔH_f is not defined per cell.
+
+`kpts=None` does *not* mean Γ. Γ is wrong, not merely coarse, on a cell smaller
+than the integral cutoff: with one k-point an atom exchanges with its own image
+using the full on-site density, an error of electron volts. Left unset, the mesh
+is chosen from the cell so that it is dense enough; the Γ-only entry point
+refuses such a cell outright rather than returning a plausible wrong number.
+
+The `dc` dict accepts `core_size`, `buffer_radius`, `integral_cutoff`,
+`far_field_theta`, `fermi_width_ev` and `damping`. Below ~390 atoms (chains) or a
+few thousand (bulk) the dense path is both faster and exact — see
+[`dc.md`](dc.md).
+
 ---
 
 ## `pm6_rs.native`
 
-All functions take `(numbers, positions, charge=0, multiplicity=1, reference="auto", method="pm6")`,
-where `numbers` is a length-`N` sequence of atomic numbers and `positions` an
-`(N, 3)` array in **Ångström**. Each returns a `dict`.
+Every function takes `numbers` — a length-`N` sequence of atomic numbers — and `positions`,
+an `(N, 3)` array in **Ångström**, and returns a `dict`.
+
+The **molecular** entry points then take
+`(charge=0, multiplicity=1, reference="auto", method="pm6")` in that order. The **periodic**
+ones — `stress`, `phonons`, `band_structure`, `phonons_dfpt`, `periodic_hessian` — take the
+required `cell` (and `path` or `qpoints` where they need one) *before* `charge`, so the
+positional order is not the same. Pass them by keyword; a positional call written from the
+molecular order misbinds silently.
+
+`scf=None` is accepted by every entry point, molecular and periodic alike: a dict of SCF and
+Hessian settings — `max_scf`, `e_tol`, `p_tol`, `use_diis`, `level_shift_ev`, `damping`,
+`hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`. An unknown key raises and names the
+valid ones, so a typo does not leave the default quietly in place. It was reachable only from
+`calculate` before 0.2.4.
 
 ### `single_point(...) -> dict`
 Keys: `energy_hartree`, `energy_ev`, `heat_of_formation_kcal`, `electronic_ev`,
@@ -93,6 +166,221 @@ derivatives for the correction variants). Keys: `hessian_hartree_per_bohr2`
 > Hessian — translations and rotations are *not* removed, which is what external
 > optimizers (Sella, dimer / eigenvector-following methods) expect. `projected=True`
 > applies the Eckart projection so those six (five, if linear) modes are exactly zero.
+
+### `calculate(..., cell=None, pbc=(True,True,True), kpts=None, smearing=None, smearing_width_ev=0.01, charged_cell="background", allow_undersampled_cell=False, dc=None, forces=True, electric_field=None, scf=None, strict=False) -> dict`
+Energy, forces and — for a periodic cell — stress, through one entry point.
+Keys: `engine` (which of the four ran), `energy_ev`, `energy_hartree`,
+`forces_ev_per_angstrom`, `charges`, `iterations`, `converged`, `unrestricted`,
+`sanity` (see below), plus `stress_voigt_ev_per_angstrom3` (Voigt,
+`xx yy zz yz xz xy`), `fermi_ev`, `electronic_entropy_ev`,
+`electronic_free_energy_ev` and `energy_zero_broadening_ev` when periodic, and
+`subsystems` when divide-and-conquer ran.
+
+### `stress(numbers, positions, cell, ...) -> dict`
+The same, with the stress required rather than optional. Keys as above, plus
+`stress_ev_per_bohr3` beside the Voigt vector.
+
+### `phonons(numbers, positions, cell, pbc=..., supercell=(2,2,2), qpoints=None, kpts=None, displacement_bohr=0.01, temperature_k=298.15) -> dict`
+Force constants from supercell finite differences of the analytic periodic
+forces, then `D(q)` by Fourier transform. Keys: `frequencies_cm` (one list per
+`q`), `qpoints`, `qmesh`, `decay_ratio`, `acoustic_residual_cm`,
+`zero_point_energy_ev`, `vibrational_free_energy_ev`.
+
+`supercell` sets the range of `Φ(T)`; `kpts` sets how well the electronic
+structure is converged at each displacement. They are independent — see
+[`pbc.md`](pbc.md#supercell-size-and-zone-sampling-are-separate-choices).
+Check `decay_ratio`: it says whether `Φ` decayed inside the supercell, and a
+value near 1 means the branches between commensurate `q` are not to be believed.
+
+### `phonons_dfpt(numbers, positions, cell, qpoints, pbc=..., kpts=None, ...) -> dict`
+Phonons by perturbation theory, computed from the primitive cell at a cost that does
+not depend on `q` — where [`phonons`](#phonons) is exact only at the `q` commensurate
+with its supercell and interpolates between them.
+
+> **`q` must lie on the k-mesh**: every component of `q · kpts` must be an integer, so
+> `q = [0.25, 0, 0]` needs `kpts = [4, 1, 1]` or a multiple. A `q` between mesh points
+> is refused — the self-consistent response is not defined there and the iteration
+> diverges rather than degrading. Use a finer mesh, or `phonons` for a free choice of `q`.
+
+`qpoints` is a sequence of fractional reciprocal coordinates. Keys: `modes` (one
+entry per `q`, each with `q`, `frequencies_cm`, `acoustic_residual_cm`, `iterations`,
+`converged`), `converged` and `residual` for the set, and `engine`.
+
+> **Check `acoustic_residual_cm` before trusting a spectrum.** At `q = 0` translational
+> invariance puts the acoustic modes at exactly zero for *any* geometry, so this measures the
+> approximations rather than the physics — and it is by far the most sensitive thing in the
+> result to an under-sampled k-mesh. Rocksalt NaCl on a `[3,3,3]` mesh over the conventional
+> 8-atom cell reports `139.6` and nine imaginary modes; the same crystal on a properly sampled
+> primitive cell reports `0.000`. It is `None` away from `q = 0`, where there is no acoustic
+> branch at zero to compare against.
+>
+> The SCF's own under-sampling guard deliberately stops at a Γ-only mesh, because demanding
+> that the Born–von Kármán supercell clear the whole integral cutoff would refuse a great deal
+> of legitimate energy work. That is the right call for an energy and the wrong one for a
+> spectrum, so the spectrum reports its own residual instead.
+
+RHF and UHF, in 1D, 2D and 3D. The long-range monopole term has a kernel per
+dimension — 3D Ewald, the Parry bracket for a slab, a direct sum for a wire — and only
+in 3D does it open at the zone centre. A slab closes linearly in `|q|` and a wire as
+`q² ln(1/q)`, so neither has LO–TO splitting; asserting one there would be asserting
+false physics. See [`pbc.md`](pbc.md#perturbation-theory-at-arbitrary-q).
+
+### `response_properties(numbers, positions, cell, pbc=..., kpts=None, properties=None, origin_sensitivity=False, ...) -> dict`
+Born effective charges, the clamped-ion polarizability, and the high-frequency dielectric
+tensor of a cell.
+
+`properties` picks what to compute — any of `"born"`, `"polarizability"`, `"dielectric"` —
+and defaults to `["born", "dielectric"]`. Each costs its own set of coupled-perturbed solves,
+so asking for all three when you wanted one is a threefold bill.
+
+| key | meaning |
+|---|---|
+| `born_charges` | `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}`, indexed `[atom][α][β]`, in electrons |
+| `born_charge_sum_rule_e` | `max\|Σ_a Z*_a − δ_αβ Q\|`; zero for an exact response |
+| `polarizability_bohr3` | `α_{αβ} = ∂µ_α/∂F_β`, clamped-ion, in Bohr³ |
+| `polarizability_asymmetry_bohr3` | `max\|α_αβ − α_βα\|` before symmetrisation |
+| `dielectric_tensor` | `ε∞ = 1 + 4πα/Ω` |
+| `origin_sensitivity` | only with `origin_sensitivity=True`; see below |
+
+`Z*` is **not** the Mulliken charge and is **not** symmetric in `αβ`. The difference is the
+charge that flows when the atom moves, which is the whole content of the quantity — for a
+rigid-ion model it would be `δ_αβ Q_a` and there would be nothing to compute.
+
+The two residuals are reported rather than imposed. Both are exactly zero for a perfectly
+solved response, so what comes back measures how well it was solved; a routine that quietly
+subtracted them would destroy the cheapest available check on its own output.
+
+> **`dielectric_tensor` is 3-D only.** For a slab or a chain the depolarizing field of a
+> longitudinal mode is not `4πP/Ω` — it depends on the field's orientation relative to the
+> vacuum — and no single tensor expresses that. The call raises there, naming
+> `properties=["polarizability"]`, which is well defined in any dimensionality because it is a
+> property of the cell's contents rather than of the array.
+
+> **Open shell**: all three work for an unrestricted cell (new in 0.2.4). Every one of them is
+> `dipole_au` evaluated on a response density from the same spin-resolved solver — `Z*` on the
+> response to a displacement, `α` on the response to a field — so Coulomb sees `Δp^α + Δp^β`,
+> exchange sees only its own spin, and the two channels are iterated as the one coupled fixed
+> point they are. `α` on a methyl radical matches an unrestricted finite-field calculation to
+> 8e-7 Bohr³.
+>
+> One caveat that is about the *system* and not the code: a radical whose singly-occupied
+> orbital is one of a **degenerate** pair (OH, NO, …) has no well-defined UHF field response
+> perpendicular to the axis — the solution has to pick one of the degenerate orbitals and the
+> response runs through a vanishing energy denominator. Expect disagreement with any other code
+> there, including between two runs of this one.
+
+**The position operator, and what `origin_sensitivity` measures.** A uniform field is not a
+periodic perturbation: `F·r` grows without bound, so it has no representation on a lattice.
+This evaluates `F·R_A` at each atom's position in the home cell and repeats that operator
+everywhere — the cell treated as a polarizable unit. Sliding *every* atom by the same vector
+is then exactly invariant (it adds a multiple of the identity, whose occupied–virtual
+projection vanishes), but the choice of **which image** of each atom lives in the home cell is
+not. `origin_sensitivity=True` re-wraps with the origin at the middle of each periodic axis and
+reports the largest relative change in `α`. A large value almost always means the cell's
+contents straddle a boundary, so re-wrapping tears a bonded group in half; wrap them into one
+connected group and measure again.
+
+For the **LO–TO splitting** built from these, see [`pbc.md`](pbc.md#lo-to-splitting). It
+belongs to the supercell route in [`phonons`](#phonons) and must never be applied on top of
+`phonons_dfpt`, whose `D(q)` already carries the long-range term.
+
+### Physical validity checks
+
+Every result from `single_point` carries a `sanity` list. Each entry has `check`,
+`severity` and `detail`:
+
+```python
+r = pm6_rs.single_point(numbers, positions)
+for finding in r["sanity"]:
+    print(finding["severity"], finding["check"], finding["detail"])
+```
+
+A **violation** breaks an exact identity and raises rather than being reported — no
+physically odd system produces one, so it means something is wrong. A **suspicion** is a
+bounded quantity outside its plausible range and is reported; pass `strict=True` to raise
+on either.
+
+The checks live in `pm6_rs::sanity` on the Rust side and run at the API boundary rather
+than inside the solvers, because a solver knows only whether its own iteration converged.
+See `docs/scope.md` for what the layer can and cannot catch.
+
+### `orbitals(...) -> dict`
+Converged molecular orbitals. Keys: `mo_energies_ev`, `mo_energies_hartree`,
+`mo_coefficients` (`[ao][mo]`), `n_occupied`, `homo_ev`, `lumo_ev`,
+`homo_lumo_gap_ev`, `unrestricted`, `converged`. An open shell repeats the first
+four under a `beta_` prefix, and `homo_ev`/`lumo_ev` are the frontier orbitals over
+**both** spins — not the alpha channel alone.
+
+Coefficients are in NDDO's orthonormal minimal basis; see `molden` for what that
+does and does not mean.
+
+### `molden(..., vibrations=False, step=1e-3) -> str`
+The wavefunction as a molden-format string: `[Atoms] Angs`, `[STO]`, `[MO]` (both
+spins), and — with `vibrations=True`, which costs an analytic Hessian — `[FREQ]`,
+`[FR-COORD]` and `[FR-NORM-COORD]`.
+
+The PM6 valence basis really is Slater-type, so `[STO]` represents it exactly; each
+line is Molden's `atom kx ky kz kr alfa norm` primitive, in Ångström as that section
+is documented, with the normalization derived rather than tabulated.
+
+> **A d-block element raises.** A `[STO]` line is a single Cartesian monomial, and two
+> of the five real d functions (`d_{x²−y²}`, `d_{z²}`) are sums of monomials. Writing
+> the file anyway would give it fewer basis functions than orbital coefficients. A
+> `[GTO]` export would need an invented STO-nG fit, which is a different approximation
+> and not one to make silently.
+
+> NDDO also assumes an **orthonormal** AO basis, so the coefficients are in an
+> implicitly orthogonalized basis while `[STO]` describes the raw, non-orthogonal
+> Slater functions a viewer draws — they differ by `S^{−1/2}`. Shapes, nodes and
+> symmetry are faithful; amplitudes in the bonding region are approximate. The note is
+> written into the file too, so it travels with the data. And `[STO]` itself is read by
+> Molden but ignored by most other viewers (Jmol, Avogadro), which show the geometry
+> and no orbitals.
+
+### `dipole_derivatives(...) -> dict`
+The atomic polar tensor `∂µ/∂R`, uncontracted. Keys: `dipole_derivatives_e`
+(`3N × 3`, units of `e`, row `3a+β`), `charges`, `charge_sum_rule_residual_e`.
+
+Computed by the interchange theorem — **three** coupled-perturbed solves in the
+field rather than `3N` over the nuclei — so it costs far less than a Hessian.
+
+Closed **and** open shell; the unrestricted case solves the coupled α/β response. Like
+the open-shell analytic Hessian it is s/p only.
+
+### `ir_spectrum(..., step=1e-3) -> dict`
+Infrared spectrum in both forms. Keys: `vibrational_frequencies_cm` and
+`vibrational_intensities_km_per_mol` (genuine vibrations, translations/rotations
+dropped); `frequencies_cm`, `intensities_km_per_mol`, `transition_dipoles` and
+`mode_vectors` over all `3N` modes; `dipole_derivatives_e` for the dense raw
+tensor; `n_zero_modes`.
+
+`mode_vectors` are Cartesian displacements `L = M^{−1/2} v`, normalized so that
+`Σ_i m_i |L_i|² = 1`. That is the convention in which `∂µ/∂Q = APTᵀ·L` needs **no
+further mass factor**.
+
+**Expensive and lazy**: an analytic Hessian plus three field solves, never computed
+as part of an energy or force evaluation.
+
+### `orbital_response(...) -> dict`
+First-order orbital response `U^b`, one matrix per nuclear coordinate — the
+coupled-perturbed amplitudes the analytic Hessian contracts and then discards.
+Keys: `u` (`3N` matrices, `n_virtual × n_occupied`), `n_occupied`, `n_virtual`,
+`mo_energies_ev`.
+
+**Expensive in memory rather than time.** The Hessian deliberately streams these in
+chunks so the full `O(3N·n_occ·n_vir)` set is never resident; asking for all of them
+undoes that. The size is checked against the Hessian memory budget and refused up
+front rather than discovered by an allocation failure. Closed shell only.
+
+### `band_structure(numbers, positions, cell, path, ...) -> dict`
+Eigenvalues along a list of fractional `q` points. Keys: `path`, `bands_ev` (one
+list per point), `fermi_ev`, `band_gap_ev`.
+
+### `periodic_hessian(numbers, positions, cell, pbc=..., kpts=None, ...) -> dict`
+The analytic periodic Hessian at `q = 0`, in `hessian_hartree_per_bohr2`. This is what
+`get_property("hessian")` returns for a periodic system, and what `pm6-rs hessian --cell …`
+prints. Closed shell only — the k-point Hessian refuses an unrestricted reference rather than
+contracting the wrong density.
 
 ### Example
 
@@ -144,14 +432,58 @@ The top-level module re-exports the native functions for convenience:
 An ASE `Calculator`. Units follow ASE: **eV**, **eV/Å**, **Å**, **eV/Å²**.
 
 ```python
-PM6(charge=0, multiplicity=1, reference="auto", method="pm6", **kwargs)
+PM6(charge=0, multiplicity=1, reference="auto", method="pm6",
+    kpts=None, smearing=None, smearing_width_ev=0.01,
+    charged_cell="background", dc=None, **kwargs)
 ```
 
-`implemented_properties` = `["energy", "forces", "charges", "dipole",
-"heat_of_formation_kcal", "hessian"]`. Energy, forces, charges and dipole are
-computed eagerly and served through ASE's standard accessors
-(`get_potential_energy`, `get_forces`, `get_charges`, `get_dipole_moment`, and
-`get_property("heat_of_formation_kcal")`).
+`implemented_properties` = `["energy", "free_energy", "forces", "stress",
+"charges", "dipole", "heat_of_formation_kcal", "hessian"]`. Energy, forces,
+charges and dipole are computed eagerly and served through ASE's standard
+accessors (`get_potential_energy`, `get_forces`, `get_charges`,
+`get_dipole_moment`, and `get_property("heat_of_formation_kcal")`).
+
+**The cell is read from the `Atoms` object.** A non-zero `atoms.cell` with any
+`atoms.pbc` true selects the periodic path; there is no separate `cell` argument
+to keep in step. `charge` is then the net charge per cell.
+
+`get_stress()` returns the six-component Voigt vector in eV/Å³ in ASE's
+`xx yy zz yz xz xy` order, so `StrainFilter`, `FrechetCellFilter`,
+`ase.md.npt.NPT` (Nosé–Hoover + Parrinello–Rahman) and `nptberendsen` all work
+directly — each of those is exercised in `tests/test_ase_npt.py`, checking not
+only that the run completes but that the conserved quantity does not drift and
+the equilibrium pressure matches the target.
+
+`free_energy` is the smeared functional whose gradient is the force; `energy` is
+the `E₀` extrapolation. With `smearing=None` they coincide. Use `free_energy` for
+anything that must be consistent with the forces, which is what ASE's optimizers
+and dynamics take.
+
+### Two free energies, and which is which
+
+The smeared periodic SCF minimises the **Mermin** functional of the *electrons*,
+
+```text
+F_el = E_el − T·S_el
+```
+
+with `S_el` the entropy of the fractional orbital occupations the smearing produces. That is
+what ASE receives as `free_energy`, and the native result reports its pieces as
+`electronic_entropy_ev` (`−T·S_el`), `electronic_free_energy_ev` and
+`energy_zero_broadening_ev` (`E₀ = E_el + ½(−T·S_el)`, what ASE receives as `energy`).
+
+`phonons(...)` reports a **different** free energy: `vibrational_free_energy_ev`, the harmonic
+free energy of the *nuclei*, summed over phonon modes at `temperature_k`, alongside
+`zero_point_energy_ev`. It is a thermal correction on top of a converged electronic structure,
+not a replacement for it, and the two are independent contributions to a thermodynamic total.
+
+The prefixes are there because the names would otherwise differ by one word in the middle. A
+test pins that an SCF result carries no vibrational free energy and a phonon result carries no
+electronic one, so the distinction cannot quietly erode.
+
+Before 0.2.4 neither `electronic_entropy_ev` nor `energy_zero_broadening_ev` crossed the
+binding boundary at all, and ASE was handed `E_el` under both names — so `free_energy` was
+short by the whole `−T·S_el` and inconsistent with the forces derived from it.
 
 The **Hessian is lazy**: it is declared as a property but built only when
 requested (`get_hessian()` / `get_property("hessian")`), never as part of an
@@ -163,11 +495,26 @@ energy/forces cycle, and then cached like any other ASE property.
 | `get_forces(atoms=None)`           | forces `(N, 3)` (eV/Å) |
 | `get_charges(atoms=None)`          | Mulliken charges (e) — ASE base class |
 | `get_dipole_moment(atoms=None)`    | dipole (e·Å) — ASE base class |
+| `get_gradient(atoms=None)`         | `∂E/∂R` `(N, 3)` (eV/Å) — the negative of `get_forces` |
+| `get_stress(atoms=None)`           | Voigt stress `(6,)` (eV/Å³), periodic only |
+| `get_phonons(atoms=None, supercell=(2,2,2), qpoints=None, temperature_k=298.15, displacement_bohr=0.01)` | phonon dict, periodic only |
+| `get_band_structure(path, atoms=None)` | eigenvalues along a k-path, periodic only |
 | `get_hessian(atoms=None)`          | **raw** Cartesian Hessian `(3N, 3N)` (eV/Å²), lazy |
 | `get_projected_hessian(atoms=None)`| Hessian with translations/rotations removed (eV/Å²) |
 | `get_frequencies(atoms=None)`      | genuine vibrations (cm⁻¹), trans/rot excluded |
 | `get_vibrations(atoms=None)`       | full projected analysis dict (incl. `n_imaginary`) |
 | `optimize_transition_state(atoms=None, ...)` | P-RFO saddle search; updates `atoms` in place |
+| `optimize(atoms=None)` | L-BFGS relaxation; updates `atoms` in place (molecular only) |
+| `get_phonons_dfpt(qpoints, atoms=None, ...)` | phonons at any `q` of the k-mesh, periodic only |
+| `get_orbitals(atoms=None)` | MO energies, coefficients, occupations, HOMO/LUMO |
+| `get_molden(atoms=None, vibrations=False)` | molden-format string |
+| `write_molden(path, atoms=None, vibrations=False)` | the same, straight to a UTF-8 file |
+| `get_dipole_derivatives(atoms=None)` | atomic polar tensor `∂µ/∂R` (`3N × 3`, `e`), **lazy** |
+| `get_ir_spectrum(atoms=None)` | IR intensities + the raw tensor, **lazy** |
+| `get_orbital_response(atoms=None)` | first-order `U^b`, **lazy** |
+
+These take `atoms` explicitly, or use the ones a previous calculation supplied. A
+calculator that has not run yet has no atoms of its own and says so.
 
 > **`get_hessian` returns the RAW Cartesian Hessian** — translations and rotations are
 > *not* projected out, because that is the true second-derivative matrix external

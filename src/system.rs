@@ -64,7 +64,10 @@ impl Molecule {
 
     /// Parse a standard XYZ block. Coordinates are Ångström and converted to Bohr.
     pub fn from_xyz_str(text: &str, charge: f64) -> Result<Self> {
-        let mut lines = text.lines();
+        // Strip a UTF-8 BOM. Windows editors and PowerShell write one by
+        // default, and it lands on the atom count, where it would be reported
+        // as an invalid atom count rather than as an encoding artefact.
+        let mut lines = text.trim_start_matches('\u{feff}').lines();
         let natoms_line = lines
             .next()
             .ok_or_else(|| Pm6Error::InvalidInput("empty XYZ".to_string()))?;
@@ -149,3 +152,24 @@ pub const ELEMENTS: [&str; 87] = [
     "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
     "Tl", "Pb", "Bi", "Po", "At", "Rn",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WATER: &str = "3\n\nO 0.0 0.0 0.1173\nH 0.0 0.7572 -0.4692\nH 0.0 -0.7572 -0.4692\n";
+
+    #[test]
+    fn a_utf8_bom_does_not_break_the_atom_count() {
+        // Every Windows tool that writes UTF-8 writes this BOM, so a file that
+        // round-trips through Notepad or PowerShell arrives with one.
+        let with_bom = format!("\u{feff}{WATER}");
+        let plain = Molecule::from_xyz_str(WATER, 0.0).expect("plain XYZ parses");
+        let bom = Molecule::from_xyz_str(&with_bom, 0.0).expect("BOM-prefixed XYZ parses");
+        assert_eq!(bom.atoms.len(), plain.atoms.len());
+        for (b, p) in bom.atoms.iter().zip(&plain.atoms) {
+            assert_eq!(b.z, p.z);
+            assert_eq!(b.position, p.position);
+        }
+    }
+}

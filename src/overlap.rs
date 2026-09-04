@@ -24,7 +24,7 @@ const SPD_M: [i8; 9] = [0, 0, 1, -1, 0, 1, -1, 2, -2];
 
 /// Diatomic overlap block `S[μ_i][ν_j]` (9×9, global frame) for a pair where at
 /// least one atom carries d orbitals. Local σ/π/δ Slater overlaps are evaluated
-/// by numerical quadrature ([`overlap_sto`]) and rotated to the molecular frame
+/// by numerical quadrature (`overlap_sto`) and rotated to the molecular frame
 /// with the p/d rotation ([`Rotation`]). Generic over the scalar type so the
 /// analytic gradient/Hessian differentiate through it.
 pub fn diatom_overlap_spd<S: Scalar>(
@@ -578,12 +578,71 @@ fn aintgs<S: Scalar>(x: S) -> [S; 13] {
     a
 }
 
+/// Radius within which the power series is used. See [`bintgs`].
+pub(crate) const BINTGS_SERIES_RANGE: f64 = 3.0;
+
+/// `B_k(x)` for `f64` only, exposed so tests can probe the branch seam directly.
+#[doc(hidden)]
+pub fn b_integrals_for_test(x: f64) -> [f64; 13] {
+    bintgs(x)
+}
+
 /// B auxiliary integrals `B_k(x) = ∫₋₁^¹ t^k e^{-xt} dt`, returned as `[B_0 … B_12]`.
 /// Generic over the scalar type so the radial (`x ∝ r`) dependence differentiates exactly.
+///
+/// # Why this is a series and not the closed form
+///
+/// `x = r(ζ_A − ζ_B)/2`, so `x → 0` whenever the two Slater exponents are close —
+/// which for a homonuclear `s`–`s` channel is exact, and for many real pairs is
+/// merely small. The closed form
+///
+/// ```text
+/// B₀ = (e^x − e^{−x}) / x,   B_k = (±e^x − e^{−x})/x + (k/x)·B_{k−1}
+/// ```
+///
+/// is formally `0/0` at `x = 0`, and the upward recursion multiplies the error by
+/// `k/x` at every step: for `k` up to 12 and `x = 0.5` that is a factor of 24 per
+/// step, twelve times over. It is unusable near zero, so a series is needed.
+///
+/// # The subtlety: it is the *switch*, not the singularity, that bites
+///
+/// The removable singularity at `x = 0` is easy — the limits are `B_k(0) =
+/// 2/(k+1)` for even `k` and `0` for odd `k`, and the series gives them and their
+/// derivatives exactly. What is not easy is that a **truncated** series and the
+/// closed form disagree wherever they meet, which puts a step discontinuity in
+/// the potential energy surface at whatever geometry the switch happens to fall.
+///
+/// With the series truncated after `x⁵` and the switch at `|x| = 0.5`, the first
+/// dropped term of `B₁` is `−x⁷/22680 = −3.4 × 10⁻⁷`. And `|x| = 0.5` is not a
+/// remote corner of configuration space:
+///
+/// | pair, channel | `\|ζ_A − ζ_B\|` | switch at |
+/// |---|---:|---:|
+/// | C–C, `s`–`p` | 0.3447 | 1.535 Å |
+/// | C–N, `s`–`s` | 0.3328 | 1.590 Å |
+///
+/// An ethane C–C bond is 1.51–1.53 Å, so every alkane C–C stretch crosses it. The
+/// jump is small in the energy but it is a *discontinuity*, so the gradient has a
+/// step and a finite-difference Hessian across it picks up a spurious force
+/// constant of order `10⁻³ eV/Bohr²`.
+///
+/// # The fix
+///
+/// Sum the series to machine precision instead of truncating it, and take it out
+/// to `|x| = 3` where the closed form is well conditioned. Expanding `e^{−xt}`
+/// term by term and integrating,
+///
+/// ```text
+/// B_k(x) = Σ_{m ≥ 0, k+m even} (−1)^m · (xᵐ/m!) · 2/(k+m+1)
+/// ```
+///
+/// which converges for every `x` and is analytic at `x = 0` — so no special case
+/// is needed there at all, and the derivatives come out right without a guard.
+/// At `|x| = 3` the terms have fallen below `10⁻¹⁸` by `m ≈ 32`. The two branches
+/// now agree to round-off wherever they meet, so the surface is smooth.
 fn bintgs<S: Scalar>(x: S) -> [S; 13] {
     let mut b = [S::cst(0.0); 13];
-    let absx = x.val().abs();
-    if absx > 0.5 {
+    if x.val().abs() > BINTGS_SERIES_RANGE {
         let inv = x.recip();
         let tx = x.exp() * inv;
         let tmx = (-x).exp() * inv * (-1.0);
@@ -592,36 +651,26 @@ fn bintgs<S: Scalar>(x: S) -> [S; 13] {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
             b[i] = tx * sign + tmx + b[i - 1] * inv * (i as f64);
         }
-    } else if absx > 1.0e-6 {
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let x4 = x2 * x2;
-        let x5 = x4 * x;
-        let x6 = x4 * x2;
-        // even index (b1,b3,...): power series in x²
-        b[0] = x2 * (1.0 / 3.0) + x4 * (1.0 / 60.0) + x6 * (1.0 / 2520.0) + 2.0;
-        b[2] = x2 * (1.0 / 5.0) + x4 * (1.0 / 84.0) + x6 * (1.0 / 3240.0) + 2.0 / 3.0;
-        b[4] = x2 * (1.0 / 7.0) + x4 * (1.0 / 108.0) + x6 * (1.0 / 3960.0) + 2.0 / 5.0;
-        b[6] = x2 * (1.0 / 9.0) + x4 * (1.0 / 132.0) + x6 * (1.0 / 4680.0) + 2.0 / 7.0;
-        b[8] = x2 * (1.0 / 11.0) + x4 * (1.0 / 156.0) + x6 * (1.0 / 5400.0) + 2.0 / 9.0;
-        b[10] = x2 * (1.0 / 13.0) + x4 * (1.0 / 180.0) + x6 * (1.0 / 6120.0) + 2.0 / 11.0;
-        b[12] = x2 * (1.0 / 15.0) + x4 * (1.0 / 204.0) + x6 * (1.0 / 6840.0) + 2.0 / 13.0;
-        // odd index (b2,b4,...): power series in x
-        b[1] = x * (-2.0 / 3.0) - x3 * (1.0 / 15.0) - x5 * (1.0 / 420.0);
-        b[3] = x * (-2.0 / 5.0) - x3 * (1.0 / 21.0) - x5 * (1.0 / 540.0);
-        b[5] = x * (-2.0 / 7.0) - x3 * (1.0 / 27.0) - x5 * (1.0 / 660.0);
-        b[7] = x * (-2.0 / 9.0) - x3 * (1.0 / 33.0) - x5 * (1.0 / 780.0);
-        b[9] = x * (-2.0 / 11.0) - x3 * (1.0 / 39.0) - x5 * (1.0 / 900.0);
-        b[11] = x * (-2.0 / 13.0) - x3 * (1.0 / 45.0) - x5 * (1.0 / 1020.0);
-    } else {
-        // x ≈ 0
-        for (i, bi) in b.iter_mut().enumerate() {
-            *bi = S::cst(if i % 2 == 0 {
-                2.0 / (i as f64 + 1.0)
-            } else {
-                0.0
-            });
+        return b;
+    }
+
+    // `term` is xᵐ/m!, built up rather than powered so the cost is one multiply
+    // per order and the derivatives follow the same recurrence.
+    let mut term = S::cst(1.0);
+    for m in 0..40 {
+        let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
+        // Only `k` of the same parity as `m` gets a contribution: the integrand
+        // `t^{k+m}` over a symmetric interval vanishes when `k + m` is odd.
+        for (k, bk) in b.iter_mut().enumerate().skip(m % 2).step_by(2) {
+            *bk = *bk + term * (sign * 2.0 / (k + m + 1) as f64);
         }
+        // Every remaining term is smaller than this one by at least `|x|/(m+1)`,
+        // which is below 1 once `m` exceeds `|x|`, so this is a real bound and
+        // not a hopeful one.
+        if m > 0 && term.val().abs() < 1.0e-19 {
+            break;
+        }
+        term = term * x * (1.0 / (m + 1) as f64);
     }
     b
 }

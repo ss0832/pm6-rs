@@ -24,6 +24,8 @@ standard ASE properties and are computed lazily, on demand, via
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 
 try:
@@ -66,12 +68,55 @@ class PM6(Calculator):
     # `get_hessian`/`get_property("hessian")`); a plain energy/forces cycle never builds it.
     implemented_properties = [
         "energy",
+        "free_energy",
         "forces",
+        "stress",
         "charges",
         "dipole",
         "heat_of_formation_kcal",
         "hessian",
     ]
+
+    # A settings change must invalidate `results`, not just the derived cache. ASE's own
+    # `check_state` compares the `Atoms` and nothing else, so without this a
+    # `calc.set(method=...)` would be recorded and then ignored.
+    discard_results_on_any_change = True
+
+    # Every setting this calculator owns, with the normalisation it gets on the way in.
+    # `__init__` and `set` both go through this table, so `PM6(kpts=(2,2,2))` and
+    # `calc.set(kpts=(2,2,2))` store the same thing and cannot drift apart.
+    _SETTINGS = {
+        "charge": int,
+        "multiplicity": int,
+        "reference": str,
+        "method": str,
+        "kpts": lambda v: None if v is None else [int(k) for k in v],
+        "smearing": lambda v: v,
+        "smearing_width_ev": float,
+        "charged_cell": str,
+        # Proceed even when the k-mesh is Gamma-only on a cell whose nearest image lies
+        # inside the integral cutoff. Off by default: such a cell does not give a slightly
+        # worse answer but a different one — measured at -3777.7 eV against a converged
+        # -485.2 eV — and the failure used to be masked by the SCF not converging at all.
+        "allow_undersampled_cell": bool,
+        # `None` means no divide-and-conquer; an **empty dict** means DC with its defaults,
+        # which is what `parse_dc` and the CLI's bare `--dc` both mean by it. A falsy test
+        # here would collapse the second onto the first and silently turn DC off.
+        "dc": lambda v: None if v is None else dict(v),
+        # Uniform external field [Fx, Fy, Fz] in V/Å, or None. ASE speaks eV/Å throughout and
+        # V/Å is the matching field unit, so no conversion happens at this boundary.
+        "electric_field": lambda v: None if v is None else [float(x) for x in v],
+        # SCF controls: `max_scf`, `e_tol`, `p_tol`, `use_diis`, `level_shift_ev`, `damping`,
+        # `hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`. The native layer refuses
+        # unknown keys and names the valid ones, so they are not re-listed here.
+        #
+        # Reachable from the calculator because `h4_smoothing="c2"` is the setting the docs
+        # say you need for "optimization, MD, Hessians or phonons" with `pm6-d3h4` — and this
+        # is the calculator that exists to do MD. It had no way to ask for it.
+        "scf": lambda v: None if v is None else dict(v),
+        # Escalate every physical-validity *suspicion* to an error. Violations already raise.
+        "strict": bool,
+    }
 
     def __init__(
         self,
@@ -79,13 +124,128 @@ class PM6(Calculator):
         multiplicity: int = 1,
         reference: str = "auto",
         method: str = "pm6",
+        kpts=None,
+        smearing: str | None = None,
+        smearing_width_ev: float = 0.01,
+        charged_cell: str = "background",
+        allow_undersampled_cell: bool = False,
+        dc=None,
+        electric_field=None,
+        scf=None,
+        strict: bool = False,
         **kwargs,
     ):
+        # Derived products, keyed by (name, arguments, system fingerprint). See `_cached`.
+        self._derived_key = None
+        self._derived: dict = {}
+        # The settings the last completed `calculate` ran under. See `check_state`.
+        self._state_key = None
         super().__init__(**kwargs)
-        self.charge = int(charge)
-        self.multiplicity = int(multiplicity)
-        self.reference = str(reference)
-        self.method = str(method)
+        self.set(
+            charge=charge,
+            multiplicity=multiplicity,
+            reference=reference,
+            method=method,
+            kpts=kpts,
+            smearing=smearing,
+            smearing_width_ev=smearing_width_ev,
+            charged_cell=charged_cell,
+            allow_undersampled_cell=allow_undersampled_cell,
+            dc=dc,
+            electric_field=electric_field,
+            scf=scf,
+            strict=strict,
+        )
+
+    def set(self, **kwargs):
+        """Normalise and record settings, mirroring them onto attributes.
+
+        ASE's `set` writes only to `self.parameters`, so a calculator that reads its
+        settings from attributes ignores it. Both are kept, and both are the same object's
+        worth of state: `parameters` so `todict`/`set` behave as ASE promises, attributes
+        because that is how the rest of this class reads them.
+
+        Unknown keys are refused rather than absorbed. ASE's base class accepts arbitrary
+        kwargs, which turns `PM6(mehtod="pm6-d3")` into a silently ignored typo — the same
+        failure the Rust side refuses on purpose in `apply_scf_options` and `parse_dc`.
+        """
+        unknown = sorted(set(kwargs) - set(self._SETTINGS))
+        if unknown:
+            raise TypeError(
+                f"unknown PM6 calculator setting(s): {', '.join(unknown)}. "
+                f"Valid settings are: {', '.join(sorted(self._SETTINGS))}."
+            )
+        normalised = {key: self._SETTINGS[key](value) for key, value in kwargs.items()}
+        changed = super().set(**normalised)
+        for key, value in normalised.items():
+            setattr(self, key, value)
+        return changed
+
+    def check_state(self, atoms, tol=1e-15):
+        """ASE's system check, plus the settings.
+
+        `Calculator.check_state` compares the `Atoms` only, so a settings change between
+        two calls to the same geometry would return the first answer. Assigning an
+        attribute directly (`calc.method = "pm6-d3h4"`) bypasses `set` entirely, which is
+        why this compares the values rather than trusting a change to have been recorded.
+        """
+        changes = super().check_state(atoms, tol=tol)
+        if self._state_key is not None and self._state_key != self._settings_key():
+            return list(all_changes)
+        return changes
+
+    # ---- memoization of the derived products ----
+
+    def _settings_key(self):
+        """Every calculator setting that reaches the native layer, as a hashable tuple."""
+        return tuple(
+            (
+                key,
+                tuple(value)
+                if isinstance(value, list)
+                else tuple(sorted(value.items()))
+                if isinstance(value, dict)
+                else value,
+            )
+            for key, value in ((k, getattr(self, k)) for k in sorted(self._SETTINGS))
+        )
+
+    def _fingerprint(self, atoms):
+        """What a cached derived product is a function of.
+
+        Everything that can change the answer: the system, and every calculator setting
+        that reaches the native layer. Keying on the *contents* rather than trusting
+        ASE's `system_changes` matters because these getters accept an explicit `atoms`
+        that need not be the one ASE last ran, so there is no invalidation signal to
+        listen to — two calls with different `atoms` must simply not collide.
+        """
+        cell = atoms.get_cell()
+        return (
+            atoms.get_atomic_numbers().tobytes(),
+            atoms.get_positions().tobytes(),
+            np.asarray(cell).tobytes(),
+            tuple(bool(x) for x in atoms.get_pbc()),
+            self._settings_key(),
+        )
+
+    def _cached(self, atoms, key, build):
+        """Return `build()`, computing it at most once per (system, settings, key).
+
+        Only the most recent fingerprint is retained. A derived product is `O(N²)` or
+        worse in memory, and keeping one per geometry an optimizer visits would turn a
+        cache into a leak.
+
+        The stored value is deep-copied on the way out, so a caller who edits the array
+        they were handed cannot corrupt what the next caller receives. That copy is a
+        memcpy against a Hessian's `O(N³)` build; the asymmetry is the whole point.
+        """
+        fingerprint = self._fingerprint(atoms)
+        if self._derived_key != fingerprint:
+            self._derived_key = fingerprint
+            self._derived = {}
+        if key not in self._derived:
+            self._derived[key] = build()
+        return copy.deepcopy(self._derived[key])
 
     def _args(self, atoms):
         return (
@@ -97,29 +257,143 @@ class PM6(Calculator):
             self.method,
         )
 
+    def _resolve(self, atoms):
+        """The Atoms to work on, with a usable message when there are none.
+
+        `self.atoms` is only populated once ASE has run a calculation through this
+        calculator, so calling any of these methods first — which is the natural thing to
+        do for a property that is not part of an energy cycle — used to fail with
+        ``'NoneType' object has no attribute 'get_atomic_numbers'``.
+        """
+        resolved = atoms if atoms is not None else self.atoms
+        if resolved is None:
+            raise ValueError(
+                "this calculator has no atoms yet: pass them explicitly, e.g. "
+                "calc.get_ir_spectrum(atoms), or run a calculation first"
+            )
+        return resolved
+
+    def _field(self):
+        """The field as a keyword bundle, empty when there is none.
+
+        Kept separate from `_args` because the periodic entry points take no field at all —
+        passing one there is an error, not a no-op.
+        """
+        return {} if self.electric_field is None else {"electric_field": self.electric_field}
+
+    def _cell_args(self, atoms):
+        """Cell and periodicity as the native layer wants them, or ``None``.
+
+        ``atoms.cell`` and ``atoms.pbc`` are read straight off the Atoms object,
+        so a periodic system simply works and there is no separate "periodic
+        mode" to remember to switch on. A cell that is present but has ``pbc``
+        false everywhere is a molecule, which is what ASE means by it.
+        """
+        pbc = tuple(bool(p) for p in atoms.get_pbc())
+        if not any(pbc):
+            return None, pbc
+        cell = np.asarray(atoms.get_cell(), dtype=float)
+        if not np.any(cell):
+            raise ValueError(
+                "atoms.pbc is set but atoms.cell is empty; a periodic calculation "
+                "needs lattice vectors"
+            )
+        return [list(row) for row in cell], pbc
+
+    def _kwargs(self, atoms):
+        cell, pbc = self._cell_args(atoms)
+        return dict(
+            cell=cell,
+            pbc=pbc,
+            kpts=self.kpts,
+            smearing=self.smearing,
+            smearing_width_ev=self.smearing_width_ev,
+            charged_cell=self.charged_cell,
+            allow_undersampled_cell=self.allow_undersampled_cell,
+            dc=self.dc,
+            scf=self.scf,
+            strict=self.strict,
+        )
+
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
+        # What `check_state` compares against, so that changing a setting between two
+        # calls on the same geometry recomputes instead of returning the first answer.
+        self._state_key = self._settings_key()
 
-        if "forces" in properties:
-            f = native.forces(*self._args(self.atoms))
-            energy_ev = f["energy_ev"]
-            self.results["forces"] = np.asarray(f["forces_ev_per_angstrom"], dtype=float)
-        else:
-            energy_ev = None
+        kw = self._kwargs(self.atoms)
+        periodic = kw["cell"] is not None
+        want_forces = "forces" in properties or "stress" in properties
 
-        sp = native.single_point(*self._args(self.atoms))
-        if energy_ev is None:
-            energy_ev = sp["energy_ev"]
+        r = native.calculate(
+            *self._args(self.atoms), forces=want_forces, **kw, **self._field()
+        )
+        energy_ev = r["energy_ev"]
+        if want_forces:
+            self.results["forces"] = np.asarray(r["forces_ev_per_angstrom"], dtype=float)
+        if "stress_voigt_ev_per_angstrom3" in r:
+            self.results["stress"] = np.asarray(
+                r["stress_voigt_ev_per_angstrom3"], dtype=float
+            )
 
+        if periodic:
+            # ΔH_f and the dipole are molecular quantities. ΔH_f is referenced to
+            # isolated atoms, and the dipole of a periodic cell is not defined
+            # without choosing a surface termination. Reporting either would be
+            # reporting a number that does not mean what its name says.
+            # ASE reads `free_energy` for anything that minimises a free energy, which is
+            # what a smeared occupation does: the SCF minimises the Mermin functional
+            # `F_el = E_el - T*S_el` over the fractional orbital occupations, and the analytic
+            # gradient and stress are derivatives of it -- so that is the potential an
+            # optimizer or an MD integrator must be handed. `energy` is the usual `E0`
+            # extrapolation back to zero broadening. Both used to be set to `E`, which left
+            # `free_energy` short by `-T*S_el` and inconsistent with its own forces. Without
+            # smearing all three coincide, so nothing changes for a gapped cell.
+            #
+            # This is the *electronic* free energy. The harmonic free energy of the nuclei is
+            # a separate quantity, reported by `get_phonons` as `vibrational_free_energy_ev`;
+            # the two are independent contributions and are deliberately not combined here.
+            self.results["energy"] = r["energy_zero_broadening_ev"]
+            self.results["free_energy"] = r["electronic_free_energy_ev"]
+            self.results["charges"] = np.asarray(r["charges"], dtype=float)
+            self.results["heat_of_formation_kcal"] = None
+            if "hessian" in properties:
+                # The periodic analytic Hessian at q = 0, in ASE units. This used to raise:
+                # the capability existed in the Rust crate and had no Python binding.
+                h = native.periodic_hessian(
+                    self.atoms.get_atomic_numbers(),
+                    self.atoms.get_positions(),
+                    kw["cell"],
+                    pbc=kw["pbc"],
+                    kpts=self.kpts,
+                    charge=self.charge,
+                    multiplicity=self.multiplicity,
+                    reference=self.reference,
+                    method=self.method,
+                    smearing=self.smearing,
+                    smearing_width_ev=self.smearing_width_ev,
+                    charged_cell=self.charged_cell,
+                    allow_undersampled_cell=self.allow_undersampled_cell,
+                )
+                hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
+                self.results["hessian"] = hess * (Hartree / Bohr**2)
+            return
+
+        # Everything below comes from the `calculate` call above. It used to run a second full
+        # SCF here via `single_point`, purely to obtain the dipole — doubling the cost of every
+        # optimizer and MD step. `calculate` now reports `dipole_debye` itself.
         self.results["energy"] = energy_ev
-        self.results["charges"] = np.asarray(sp["charges"], dtype=float)
-        self.results["dipole"] = np.asarray(sp["dipole_debye"], dtype=float) * _DEBYE_TO_E_ANGSTROM
-        self.results["heat_of_formation_kcal"] = sp["heat_of_formation_kcal"]
+        self.results["free_energy"] = energy_ev
+        self.results["charges"] = np.asarray(r["charges"], dtype=float)
+        self.results["dipole"] = (
+            np.asarray(r["dipole_debye"], dtype=float) * _DEBYE_TO_E_ANGSTROM
+        )
+        self.results["heat_of_formation_kcal"] = r["heat_of_formation_kcal"]
 
         # Lazy: the Hessian is only built when explicitly requested (never during a plain
         # energy/forces cycle), then cached in `results` like any other ASE property.
         if "hessian" in properties:
-            h = native.hessian(*self._args(self.atoms))
+            h = native.hessian(*self._args(self.atoms), **self._field())
             hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
             self.results["hessian"] = hess * (Hartree / Bohr**2)  # Hartree/Bohr² → eV/Å²
 
@@ -132,6 +406,267 @@ class PM6(Calculator):
         calculation is triggered only when the geometry or parameters change.
         """
         return self.get_property("forces", atoms)
+
+    def get_gradient(self, atoms=None):
+        """Cartesian energy gradient ``dE/dR`` in **eV/Å** — the negative of the forces.
+
+        ASE speaks in forces throughout, so this is not part of its property set;
+        it is here because optimisers and interfaces outside ASE routinely want
+        the gradient and converting by hand is an easy sign to get wrong.
+        """
+        return -self.get_property("forces", atoms)
+
+    def get_stress(self, atoms=None):
+        """Stress as the six Voigt components ``xx, yy, zz, yz, xz, xy`` in eV/Å³.
+
+        ASE's order and units, so ``StrainFilter``, ``FrechetCellFilter`` and the
+        constant-pressure dynamics in ``ase.md`` work directly.
+        """
+        return self.get_property("stress", atoms)
+
+    def get_phonons(
+        self,
+        atoms=None,
+        supercell=(2, 2, 2),
+        qpoints=None,
+        temperature_k: float = 298.15,
+        displacement_bohr: float = 0.01,
+    ):
+        """Phonon frequencies (cm⁻¹) at each requested ``q``, plus thermodynamics.
+
+        Returns the native dict, which also carries ``decay_ratio`` — how far the
+        force constants have decayed at the supercell boundary. It is worth
+        checking: the interpolation between commensurate ``q`` is trustworthy
+        only when that is small, and a value near 1 means the supercell is too
+        small and the branches between commensurate points are not to be
+        believed.
+        """
+        atoms = self._resolve(atoms)
+        cell, pbc = self._cell_args(atoms)
+        if cell is None:
+            raise ValueError(
+                "get_phonons needs a periodic cell; use get_frequencies for a molecule"
+            )
+        key = (
+            "phonons",
+            tuple(int(s) for s in supercell),
+            None if qpoints is None else tuple(tuple(float(x) for x in q) for q in qpoints),
+            float(temperature_k),
+            float(displacement_bohr),
+        )
+        return self._cached(atoms, key, lambda: native.phonons(
+            atoms.get_atomic_numbers(),
+            atoms.get_positions(),
+            cell,
+            pbc=pbc,
+            supercell=tuple(int(s) for s in supercell),
+            qpoints=None if qpoints is None else [list(q) for q in qpoints],
+            charge=self.charge,
+            multiplicity=self.multiplicity,
+            reference=self.reference,
+            method=self.method,
+            kpts=self.kpts,
+            displacement_bohr=float(displacement_bohr),
+            temperature_k=float(temperature_k),
+            allow_undersampled_cell=self.allow_undersampled_cell,
+        ))
+
+    def get_phonons_dfpt(
+        self,
+        qpoints,
+        atoms=None,
+        max_iterations: int = 80,
+        tolerance: float = 1.0e-10,
+        mixing: float = 0.5,
+    ):
+        """Phonons at any ``q`` **of the k-mesh**, by perturbation theory (cm⁻¹).
+
+        Where :meth:`get_phonons` is exact only at the ``q`` commensurate with its
+        supercell and interpolates between them, this computes ``D(q)`` directly from
+        the primitive cell at a cost independent of ``q``.
+
+        ``q`` must be a vector of the k-mesh — every component of ``q * kpts`` an
+        integer. The response density carries wavevector ``q`` and is represented by a
+        Bloch sum over that mesh, which closes only when ``k -> k + q`` maps the mesh
+        onto itself; off it the iteration diverges rather than degrading, so it is
+        refused with a message naming a mesh that would accept the ``q``.
+
+        RHF and UHF, in 1D, 2D and 3D. The long-range monopole term has a kernel per
+        dimension, and only in 3D does it open at the zone centre — a slab closes
+        linearly in ``|q|`` and a wire as ``q^2 ln(1/q)``, so neither has LO-TO
+        splitting.
+
+        **Lazy and expensive**: a self-consistent response per perturbation per ``q``.
+        Never touched by an energy or force cycle.
+        """
+        atoms = self._resolve(atoms)
+        cell, pbc = self._cell_args(atoms)
+        if cell is None:
+            raise ValueError("get_phonons_dfpt needs a periodic cell")
+        key = (
+            "phonons_dfpt",
+            tuple(tuple(float(x) for x in q) for q in qpoints),
+            int(max_iterations),
+            float(tolerance),
+            float(mixing),
+        )
+        return self._cached(atoms, key, lambda: native.phonons_dfpt(
+            atoms.get_atomic_numbers(),
+            atoms.get_positions(),
+            cell,
+            [list(q) for q in qpoints],
+            pbc=pbc,
+            charge=self.charge,
+            multiplicity=self.multiplicity,
+            reference=self.reference,
+            method=self.method,
+            kpts=self.kpts,
+            smearing=self.smearing,
+            smearing_width_ev=self.smearing_width_ev,
+            charged_cell=self.charged_cell,
+            allow_undersampled_cell=self.allow_undersampled_cell,
+            max_iterations=int(max_iterations),
+            tolerance=float(tolerance),
+            mixing=float(mixing),
+        ))
+
+    def optimize(self, atoms=None):
+        """L-BFGS geometry optimization on the analytic gradient; updates ``atoms``.
+
+        ASE has its own optimizers and they are usually the better choice — they can
+        relax a cell, apply constraints and write trajectories. This exists so the ASE
+        surface is not missing something the native one has, and because the built-in
+        optimizer works directly on the analytic gradient with no ASE round trip.
+        """
+        atoms = self._resolve(atoms)
+        cell, _ = self._cell_args(atoms)
+        if cell is not None:
+            raise NotImplementedError(
+                "periodic relaxation is not exposed here; wrap this calculator in ASE's "
+                "FrechetCellFilter or StrainFilter, which is what it is for"
+            )
+        res = native.optimize(*self._args(atoms), **self._field())
+        atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
+        self.reset()
+        return res
+
+    def get_orbitals(self, atoms=None):
+        """Molecular orbital energies (eV), coefficients and occupations.
+
+        Both spin channels for an open shell; ``homo_ev``/``lumo_ev`` are the frontier
+        orbitals over both. Coefficients are in NDDO's orthonormal minimal basis.
+        """
+        atoms = self._resolve(atoms)
+        return self._cached(
+            atoms,
+            ("orbitals",),
+            lambda: native.orbitals(*self._args(atoms), **self._field()),
+        )
+
+    def get_molden(self, atoms=None, vibrations: bool = False):
+        """The wavefunction as a molden-format string.
+
+        ``vibrations=True`` appends the normal modes, which costs an analytic Hessian.
+        """
+        atoms = self._resolve(atoms)
+        return self._cached(
+            atoms,
+            ("molden", bool(vibrations)),
+            lambda: native.molden(
+                *self._args(atoms), vibrations=bool(vibrations), **self._field()
+            ),
+        )
+
+    def write_molden(self, path, atoms=None, vibrations: bool = False):
+        """:meth:`get_molden` straight to a file, in UTF-8 rather than the locale codepage."""
+        text = self.get_molden(atoms=atoms, vibrations=vibrations)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return path
+
+    def get_dipole_derivatives(self, atoms=None):
+        """The atomic polar tensor ``d(mu)/dR`` (``3N x 3``, units of ``e``), uncontracted.
+
+        Three coupled-perturbed solves in the field, not ``3N`` over the nuclei, so this
+        is far cheaper than a Hessian.
+
+        **Lazy and cached**: never computed during an energy or force cycle, and computed
+        once per geometry and settings thereafter.
+        """
+        atoms = self._resolve(atoms)
+
+        def build():
+            r = native.dipole_derivatives(*self._args(atoms), **self._field())
+            r["dipole_derivatives_e"] = np.asarray(
+                r["dipole_derivatives_e"], dtype=float
+            )
+            return r
+
+        return self._cached(atoms, ("dipole_derivatives",), build)
+
+    def get_ir_spectrum(self, atoms=None):
+        """Infrared spectrum: per-mode intensities (km/mol) and the raw tensor.
+
+        **Lazy and expensive** — an analytic Hessian plus three field solves — so it is a
+        method rather than an ASE property, and nothing triggers it implicitly. Cached per
+        geometry and settings, and it also satisfies :meth:`get_frequencies` and
+        :meth:`get_vibrations` for free: this result is a strict superset of theirs, and
+        both come from the same analytic Hessian.
+        """
+        atoms = self._resolve(atoms)
+
+        def build():
+            r = native.ir_spectrum(*self._args(atoms), **self._field())
+            for key in ("dipole_derivatives_e", "mode_vectors", "transition_dipoles"):
+                r[key] = np.asarray(r[key], dtype=float)
+            return r
+
+        return self._cached(atoms, ("ir_spectrum",), build)
+
+    def get_orbital_response(self, atoms=None):
+        """First-order orbital response ``U^b``, one per nuclear coordinate.
+
+        **Lazy, and expensive in memory rather than time**: the Hessian streams these in
+        chunks precisely so they are never all resident. The request is checked against
+        the Hessian memory budget and refused up front if it would not fit. Cached per
+        geometry and settings — which is a second reason to keep the budget honest, since
+        a cached copy stays resident until the geometry moves.
+        """
+        atoms = self._resolve(atoms)
+
+        def build():
+            r = native.orbital_response(*self._args(atoms), **self._field())
+            r["u"] = np.asarray(r["u"], dtype=float)
+            return r
+
+        return self._cached(atoms, ("orbital_response",), build)
+
+    def get_band_structure(self, path, atoms=None):
+        """Electronic bands (eV) along a path of fractional k points."""
+        atoms = self._resolve(atoms)
+        cell, pbc = self._cell_args(atoms)
+        if cell is None:
+            raise ValueError("get_band_structure needs a periodic cell")
+        return self._cached(
+            atoms,
+            ("band_structure", tuple(tuple(float(x) for x in q) for q in path)),
+            lambda: native.band_structure(
+                atoms.get_atomic_numbers(),
+                atoms.get_positions(),
+                cell,
+                [list(q) for q in path],
+                pbc=pbc,
+                charge=self.charge,
+                multiplicity=self.multiplicity,
+                reference=self.reference,
+                method=self.method,
+                kpts=self.kpts,
+                smearing=self.smearing,
+                smearing_width_ev=self.smearing_width_ev,
+                charged_cell=self.charged_cell,
+                allow_undersampled_cell=self.allow_undersampled_cell,
+            ),
+        )
 
     def get_hessian(self, atoms=None):
         """**Raw** analytic Cartesian Hessian in **eV/Å²** (shape ``(3N, 3N)``).
@@ -151,6 +686,30 @@ class PM6(Calculator):
 
     # ---- lazy accessors for properties outside the standard ASE property set ----
 
+    def _vibrations(self, atoms):
+        """The projected vibrational analysis, computed at most once.
+
+        Served from a cached IR spectrum when there is one. `native.ir_spectrum` reports
+        every key `native.frequencies` does — they run the same analysis on the same
+        analytic Hessian, and the IR path simply used to discard `eigenvalues`,
+        `n_imaginary` and `is_transition_state` on the way out. Carrying them means a
+        caller who wants both pays for that Hessian once instead of twice.
+
+        The reverse does not hold: an IR spectrum additionally needs the atomic polar
+        tensor, so it cannot be served from a cached frequency list. Asking for
+        frequencies *first* and the spectrum second therefore still builds two Hessians.
+        Asking in the other order builds one.
+        """
+        if self._derived_key == self._fingerprint(atoms):
+            cached = self._derived.get(("ir_spectrum",))
+            if cached is not None:
+                return copy.deepcopy(cached)
+        return self._cached(
+            atoms,
+            ("vibrations",),
+            lambda: native.frequencies(*self._args(atoms), **self._field()),
+        )
+
     def get_projected_hessian(self, atoms=None):
         """Cartesian Hessian in **eV/Å²** with translations/rotations projected out (Eckart).
 
@@ -158,10 +717,14 @@ class PM6(Calculator):
         translation/rotation modes are exactly zero instead of carrying small
         gradient-proportional eigenvalues.
         """
-        atoms = atoms if atoms is not None else self.atoms
-        h = native.hessian(*self._args(atoms), projected=True)
-        hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
-        return hess * (Hartree / Bohr**2)
+        atoms = self._resolve(atoms)
+
+        def build():
+            h = native.hessian(*self._args(atoms), projected=True, **self._field())
+            hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
+            return hess * (Hartree / Bohr**2)
+
+        return self._cached(atoms, ("projected_hessian",), build)
 
     def get_frequencies(self, atoms=None):
         """Genuine harmonic vibrational frequencies in cm⁻¹ (`3N−6`, or `3N−5` if linear).
@@ -169,9 +732,13 @@ class PM6(Calculator):
         Translations and rotations are projected out (Eckart), so they are excluded rather
         than appearing as spurious small imaginary modes. Use :meth:`get_vibrations` for the
         full analysis including the imaginary-mode count.
+
+        Free if :meth:`get_ir_spectrum` has already run for this geometry — that result is a
+        strict superset and both build the same analytic Hessian. The reverse does not hold,
+        so asking for a spectrum *after* frequencies still builds a second one.
         """
-        atoms = atoms if atoms is not None else self.atoms
-        vib = native.frequencies(*self._args(atoms))
+        atoms = self._resolve(atoms)
+        vib = self._vibrations(atoms)
         return np.asarray(vib["vibrational_frequencies_cm"], dtype=float)
 
     def get_vibrations(self, atoms=None):
@@ -181,8 +748,8 @@ class PM6(Calculator):
         state), ``n_zero_modes``, ``is_transition_state``, ``frequencies_cm``,
         ``eigenvalues``.
         """
-        atoms = atoms if atoms is not None else self.atoms
-        return native.frequencies(*self._args(atoms))
+        atoms = self._resolve(atoms)
+        return self._vibrations(atoms)
 
     def optimize_transition_state(self, atoms=None, max_iter=100, gtol=1.0e-3, follow_mode=0):
         """Locate a transition state with P-RFO on the analytic Hessian.
@@ -192,12 +759,13 @@ class PM6(Calculator):
         indicates a genuine first-order saddle point; confirm with :meth:`get_vibrations`.
         The starting geometry must already be a reasonable transition-state guess.
         """
-        atoms = atoms if atoms is not None else self.atoms
+        atoms = self._resolve(atoms)
         res = native.optimize_transition_state(
             *self._args(atoms),
             max_iter=max_iter,
             gtol=gtol,
             follow_mode=follow_mode,
+            **self._field(),
         )
         atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
         self.reset()

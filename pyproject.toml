@@ -1,21 +1,67 @@
 [build-system]
-requires = ["maturin>=1.5,<2.0"]
+requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "pm6-rs-python"
-version = "0.1.2"
-description = "PM6 semiempirical method (pm6-rs) with a Python-native API and an ASE calculator, including PM6-D3/D3H4/D3H4X corrections"
+description = "PM6 semiempirical method (pm6-rs) with a Python-native API and an ASE calculator: periodic boundary conditions, analytic gradients, stress and Hessians, divide-and-conquer, and the PM6-D3/D3H4/D3H4X corrections"
 readme = "README.md"
-license = { text = "GPL-3.0-or-later" }
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "ss0832" }]
 dependencies = ["numpy>=1.21"]
+keywords = [
+    "chemistry",
+    "computational-chemistry",
+    "semiempirical",
+    "pm6",
+    "nddo",
+    "quantum-chemistry",
+    "ase",
+    "periodic-boundary-conditions",
+    "phonons",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Operating System :: OS Independent",
+    "Typing :: Typed",
+]
+# Single source of truth: `version` in Cargo.toml. maturin reads it from there.
+dynamic = ["version"]
 
 [project.optional-dependencies]
 ase = ["ase>=3.22"]
+
+[project.urls]
+Homepage = "https://github.com/ss0832/pm6-rs"
+Source = "https://github.com/ss0832/pm6-rs"
+Changelog = "https://github.com/ss0832/pm6-rs/blob/main/CHANGELOG.md"
+Issues = "https://github.com/ss0832/pm6-rs/issues"
+
+[project.scripts]
+pm6-rs = "pm6_rs.cli:_entry"
 
 [tool.maturin]
 features = ["python"]
 python-source = "python"
 module-name = "pm6_rs._native"
+# `include_str!` compiles these into the extension, so an sdist without them
+# cannot build. Listing them explicitly means that does not depend on what git
+# happens to be tracking.
+include = [
+    { path = "src/data/*.csv", format = "sdist" },
+    { path = "docs/*.md", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
+]
