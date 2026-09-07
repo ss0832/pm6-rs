@@ -368,9 +368,12 @@ def test_the_default_k_mesh_is_chosen_from_the_cell():
         pbc=True,
     )
 
-    # Explicit Gamma on a cell this small is pathological, and says so.
+    # Explicit Gamma on a cell this small is pathological, and says so. The message
+    # generalised in 0.2.6 -- the Gamma-only special case became the same rule stated for any
+    # mesh whose Born-von Karman supercell fails to clear the integral cutoff -- so what is
+    # matched is the rule rather than the phrase that only the coarsest case produced.
     small.calc = PM6(kpts=(1, 1, 1), smearing="fermi-dirac", smearing_width_ev=0.2)
-    with pytest.raises(ValueError, match="Gamma-only"):
+    with pytest.raises(ValueError, match="undersamples"):
         small.get_potential_energy()
 
     # The default picks its own mesh and works.

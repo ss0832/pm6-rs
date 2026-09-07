@@ -116,9 +116,22 @@ molecular order misbinds silently.
 
 `scf=None` is accepted by every entry point, molecular and periodic alike: a dict of SCF and
 Hessian settings — `max_scf`, `e_tol`, `p_tol`, `use_diis`, `level_shift_ev`, `damping`,
-`hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`. An unknown key raises and names the
-valid ones, so a typo does not leave the default quietly in place. It was reachable only from
-`calculate` before 0.2.4.
+`hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`, `cphf_max_iterations`, `cphf_tolerance`.
+An unknown key raises and names the valid ones, so a typo does not leave the default quietly in
+place. It was reachable only from `calculate` before 0.2.4.
+
+The last two are new in 0.2.6 and govern the **coupled-perturbed** solve that every Hessian,
+polarizability and Born charge runs — four compile-time constants in two files until then, so a
+stiff reference could exhaust the cap with no way to ask for more:
+
+```python
+pm6_rs.hessian(numbers, positions, scf={"cphf_max_iterations": 600})
+```
+
+`cphf_tolerance` defaults to `None`, meaning *each solver's own default*, because the molecular
+and k-point solvers measure different residuals (`‖r‖ ≤ tol·max(‖b‖,1)` on the occupied–virtual
+amplitudes at `1e-9`, against `‖r‖ < tol·‖g‖` over all `k` at `1e-10`). Passing a number
+overrides both.
 
 ### `single_point(...) -> dict`
 Keys: `energy_hartree`, `energy_ev`, `heat_of_formation_kcal`, `electronic_ev`,
@@ -136,8 +149,119 @@ Forces `= −dE/dR`. Keys: `energy_hartree`, `energy_ev`, `heat_of_formation_kca
 
 ### `optimize(...) -> dict`
 L-BFGS geometry optimization on the analytic gradient. Keys:
-`positions_angstrom` (`(N, 3)`), `energy_hartree`, `heat_of_formation_kcal`,
-`converged`, `iterations`.
+`positions_angstrom` (`(N, 3)`), `energy_hartree`, `energy_ev`,
+`heat_of_formation_kcal`, `max_gradient_ev_per_bohr`, `converged`, `iterations`,
+`engine`.
+
+`stability_every=n` runs an SCF stability analysis every `n` energy evaluations
+(`0`, the default, runs none) and adds `stability_curvature_ev`,
+`stability_stable`, `stability_converged` and `stability_unstable_checks`.
+
+> **It reports; it does not repair.** A geometry optimization is a search on *one*
+> energy surface, and which SCF solution the wavefunction sits in is what defines
+> that surface. Switching to a lower solution part-way through moves the surface
+> discontinuously: the L-BFGS curvature history was built on the old one, and the
+> line search compares energies across the jump. The optimizer would still converge
+> to something, with nothing in the output to say it had. So the check reports, and
+> the repair — `stability(..., follow=True)` — belongs *before* the optimization.
+> A non-zero `stability_unstable_checks` means part of the relaxation ran on a
+> wavefunction that is not a minimum.
+
+### `stability(..., follow=False, external=False, max_follows=4, tolerance=1e-6, max_iterations=60, negative_threshold=1e-4) -> dict`
+**SCF stability analysis: is the converged solution a minimum, or a saddle?**
+
+An SCF iteration finds a *stationary* point of the energy with respect to
+occupied–virtual orbital rotations, and has no way to tell a minimum from a saddle.
+Where several solutions lie within a few eV — an open-shell transition metal is the
+standard case — which one it lands in is decided by the initial guess and the mixer
+rather than by the physics.
+
+This diagonalizes the **orbital Hessian**, the same operator the coupled-perturbed
+solver inverts, and returns its lowest eigenvalue scaled to the energy: the curvature
+`d²E/dt²` along the softest real occupied–virtual rotation. Positive is a minimum,
+negative a saddle.
+
+`follow=True` does something about it — rotate the orbitals along the downhill
+eigenvector, re-converge, repeat up to `max_follows` times. A follow is kept only when
+it lands somewhere **lower**, so this can never return a worse solution than the plain
+SCF.
+
+Keys: `curvature_ev`, `stable`, `converged` (whether the *eigenvalue* converged),
+`iterations`, `follows`, `lowered_ev`, `energy_ev`, `heat_of_formation_kcal`,
+`charges`, `unrestricted`.
+
+```python
+import pm6_rs
+H4 = ([1, 1, 1, 1], [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]])
+
+pm6_rs.stability(*H4)
+# curvature_ev = -4.636197, stable = False, energy_ev = -50.435620
+
+pm6_rs.stability(*H4, follow=True)
+# curvature_ev = +4.628260, stable = True, energy_ev = -51.015139,
+# follows = 1, lowered_ev = 0.579519
+```
+
+**Channels.** This is the classification of Seeger and Pople (*J. Chem. Phys.* **66**,
+3045, 1977):
+
+| channel | rotation | operator | available |
+|---|---|---|---|
+| singlet, real | RHF → RHF | `A + B`, full `G` | ✅ default for a closed shell |
+| triplet, real | RHF → UHF (`κ_α = −κ_β`) | `A + B`, **exchange only** | ✅ `external=True` |
+| UHF internal | UHF → UHF | `A + B`, both spin blocks | ✅ default for an open shell |
+| real → complex | — | `A − B` | ❌ not implemented |
+
+Only exchange survives in the triplet channel because the rotation moves the two spin
+channels oppositely: the perturbation is then a pure *spin* density, `ΔP_total = 0`, and
+the Coulomb operator cannot see it. That cancellation is why an RHF solution can be a
+perfectly good minimum against singlet rotations and still sit on a hill with respect to
+breaking spin symmetry.
+
+`external=True` adds `triplet_curvature_ev` and `triplet_stable` (closed-shell input
+only — asking a UHF solution whether it would like to break spin symmetry raises).
+Combined with `follow=True` it will **switch to an unrestricted reference** when that
+reaches a lower solution, setting `switched_to_uhf` and recording it in `warnings`.
+
+```python
+H2 = ([1, 1], [[0, 0, 0], [0, 0, 2.4]])          # a stretched bond
+
+pm6_rs.stability(*H2, external=True)
+# stable = True            <- no lower *closed-shell* solution exists
+# triplet_stable = False, triplet_curvature_ev = -31.86
+
+pm6_rs.stability(*H2, follow=True, external=True)
+# switched_to_uhf = True, energy_ev = -22.533257 (3.561 eV lower)
+# spin_squared = 0.9889, spin_contamination = 0.9889
+```
+
+> **A negative triplet curvature is ordinary, not a defect.** Every stretched bond has
+> one; it is the textbook failure of restricted Hartree–Fock to dissociate correctly,
+> not a flaw in the solution the SCF found. That is why `external` is off by default and
+> why taking the switch is warned about: an unrestricted energy is not comparable with a
+> restricted one, and the returned solution is no longer a spin eigenfunction. Check
+> `spin_contamination`.
+
+**Off by default.** Nothing else in the library runs any of this unless asked.
+
+Also reachable from the ASE calculator as
+`PM6.get_stability(atoms, follow=False, external=False)`, which caches per geometry
+like the other extras. It does **not** change what the calculator reports —
+`get_potential_energy` still comes from the plain SCF; take `energy_ev` from the
+returned dict to use a repaired solution. A periodic cell is refused.
+
+### `⟨S²⟩` and spin contamination
+Any result from an **unrestricted** run now carries `spin_squared`,
+`spin_squared_exact` (`S_z(S_z+1)` for the requested multiplicity) and
+`spin_contamination` (the difference). A closed-shell run omits them — `⟨S²⟩` is
+exactly zero there by construction, and a key that is always zero invites being read as
+a measurement.
+
+A UHF determinant is not an eigenfunction of `S²`, and the contamination is the standard
+measure of how far the answer is from the spin state that was asked for: a methyl radical
+gives `0.7541` against an exact `0.75`, while a broken-symmetry singlet gives `0.9889`
+against an exact `0`. In NDDO the computation is unusually direct — the working basis is
+orthonormal, so the α/β MO overlap is `Cᵀα Cβ` with no overlap matrix in the middle.
 
 ### `optimize_transition_state(..., max_iter=100, gtol=1e-3, follow_mode=0) -> dict`
 Transition-state (first-order saddle point) search by **P-RFO** on the analytic
@@ -180,7 +304,7 @@ Keys: `engine` (which of the four ran), `energy_ev`, `energy_hartree`,
 The same, with the stress required rather than optional. Keys as above, plus
 `stress_ev_per_bohr3` beside the Voigt vector.
 
-### `phonons(numbers, positions, cell, pbc=..., supercell=(2,2,2), qpoints=None, kpts=None, displacement_bohr=0.01, temperature_k=298.15) -> dict`
+### `phonons(numbers, positions, cell, pbc=..., supercell=(2,2,2), qpoints=None, kpts=None, displacement_bohr=0.01, temperature_k=298.15, eigenvectors=False) -> dict`
 Force constants from supercell finite differences of the analytic periodic
 forces, then `D(q)` by Fourier transform. Keys: `frequencies_cm` (one list per
 `q`), `qpoints`, `qmesh`, `decay_ratio`, `acoustic_residual_cm`,
@@ -191,6 +315,19 @@ structure is converged at each displacement. They are independent — see
 [`pbc.md`](pbc.md#supercell-size-and-zone-sampling-are-separate-choices).
 Check `decay_ratio`: it says whether `Φ` decayed inside the supercell, and a
 value near 1 means the branches between commensurate `q` are not to be believed.
+
+`eigenvectors=True` (0.2.6) adds `eigenvectors_real` and `eigenvectors_imag`: the mass-weighted
+polarization vectors, one **column** per mode, indexed `[q][row][mode]` — the same convention
+[`phonons_dfpt`](#phonons_dfpt) uses. Off by default because they are `3N × 3N` per `q`. Before
+0.2.6 this route returned frequencies only, so animating a supercell mode meant going through
+DFPT or rebuilding `D(q)` by hand. `PM6.get_phonons(..., eigenvectors=True)` takes the same
+argument.
+
+```python
+r = pm6_rs.phonons(z, x, cell, qpoints=[[0, 0, 0]], eigenvectors=True)
+v = np.array(r["eigenvectors_real"][0])          # (3N, 3N), columns are modes
+displacement = v[:, mode].reshape(-1, 3) / np.sqrt(masses)[:, None]
+```
 
 ### `phonons_dfpt(numbers, positions, cell, qpoints, pbc=..., kpts=None, ...) -> dict`
 Phonons by perturbation theory, computed from the primitive cell at a cost that does
@@ -224,6 +361,14 @@ dimension — 3D Ewald, the Parry bracket for a slab, a direct sum for a wire �
 in 3D does it open at the zone centre. A slab closes linearly in `|q|` and a wire as
 `q² ln(1/q)`, so neither has LO–TO splitting; asserting one there would be asserting
 false physics. See [`pbc.md`](pbc.md#perturbation-theory-at-arbitrary-q).
+
+`long_range="off"` switches off **both** halves of that term (0.2.6): the classical
+`q_a q_b ∇∇v` force constants at frozen charges, and the response channel — a displacement
+changes the Madelung potential even at frozen charges, and the response density changes the
+charges that make it. Only the first existed before 0.2.6, and the classical half double
+counted every pair inside the integral cutoff. At the zone centre of a polar chain the two
+corrections together move `D(0)` from `3.9e-2` to `1.6e-3 eV/Bohr²` against the analytic
+k-point Hessian, which is that reference's own finite-difference noise.
 
 ### `response_properties(numbers, positions, cell, pbc=..., kpts=None, properties=None, origin_sensitivity=False, ...) -> dict`
 Born effective charges, the clamped-ion polarizability, and the high-frequency dielectric
@@ -512,6 +657,7 @@ energy/forces cycle, and then cached like any other ASE property.
 | `get_dipole_derivatives(atoms=None)` | atomic polar tensor `∂µ/∂R` (`3N × 3`, `e`), **lazy** |
 | `get_ir_spectrum(atoms=None)` | IR intensities + the raw tensor, **lazy** |
 | `get_orbital_response(atoms=None)` | first-order `U^b`, **lazy** |
+| `get_stability(atoms=None, follow=False, external=False)` | SCF stability; molecular only. Does **not** change what the calculator reports |
 
 These take `atoms` explicitly, or use the ones a previous calculation supplied. A
 calculator that has not run yet has no atoms of its own and says so.

@@ -269,7 +269,11 @@ def test_a_gapped_cell_has_no_entropy_to_report():
         [[0.0, 0.0, 0.0], [0.0, 0.0, 0.92]],
         cell=[[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]],
         pbc=(True, True, True),
-        kpts=[4, 4, 4],
+        # 6x6x6, not 4x4x4: on a 3 A cell the latter's Born-von Karman supercell is 22.7 Bohr,
+        # inside the 30 Bohr integral cutoff, and 0.2.6 refuses that rather than returning a
+        # number that differs by tens of eV. Nothing here depends on the mesh -- the assertions
+        # are that a gapped cell reports no entropy -- so it takes the one that is allowed.
+        kpts=[6, 6, 6],
         smearing="fermi-dirac",
         smearing_width_ev=0.2,
     )
@@ -314,7 +318,11 @@ def test_the_electronic_and_vibrational_free_energies_are_distinct_quantities():
         positions,
         cell=cell,
         pbc=(True, False, False),
-        kpts=[4, 1, 1],
+        # [8,1,1], not [4,1,1]: the supercell route divides the mesh by the supercell factor,
+        # so [4,1,1] on a 2x cell samples the 4 A repeat with [2,1,1] -- a Born-von Karman
+        # supercell of 15.1 Bohr, inside the 30 Bohr integral cutoff, which 0.2.6 refuses.
+        # [8,1,1] halves to [4,1,1] on that repeat and clears it.
+        kpts=[8, 1, 1],
         supercell=(2, 1, 1),
         temperature_k=300.0,
     )
@@ -410,7 +418,9 @@ def test_the_cli_computes_a_periodic_hessian(tmp_path):
     while `native.periodic_hessian` had been exported, stubbed, and used by the ASE calculator
     for a release. The capability was there; only this branch had not noticed.
     """
-    code, out = _run_cli(tmp_path, ["hessian", "--kpts", "4,4,4"])
+    # 6,6,6 for the reason `test_a_gapped_cell_has_no_entropy_to_report` gives: the fixture's
+    # 3 A cell needs that much before its Born-von Karman supercell clears the integral cutoff.
+    code, out = _run_cli(tmp_path, ["hessian", "--kpts", "6,6,6"])
     assert code == 0, out
     assert "q = 0" in out, f"expected the periodic Hessian header, got:\n{out[:200]}"
     rows = [line for line in out.splitlines() if not line.startswith("#")]

@@ -7,7 +7,31 @@ name = "pm6-rs-python"
 description = "PM6 semiempirical method (pm6-rs) with a Python-native API and an ASE calculator: periodic boundary conditions, analytic gradients, stress and Hessians, divide-and-conquer, and the PM6-D3/D3H4/D3H4X corrections"
 readme = "README.md"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE"]
+# Every licence text this distribution is obliged to carry, not just this project's own.
+#
+# `pip install pm6-rs-python` fetches a **wheel**, and that wheel contains `_native.pyd`, into
+# which `include_str!` has compiled the PM6 parameter tables extracted from MOPAC — so the wheel
+# is a redistribution of Apache-2.0 material in object form. Apache-2.0 §4(a) requires a copy of
+# the licence to travel with it and §4(c) requires the copyright notices to be retained;
+# BSD-3-Clause asks the same of a binary redistribution of PySEQM-derived work. Until 0.2.6 the
+# third-party texts were listed under `[tool.maturin] include` as `format = "sdist"` only, so
+# they reached the source distribution and **not** the wheel that almost everyone installs.
+#
+# PEP 639 puts each match under `<dist-info>/licenses/`, keeping its path — so the notices sit
+# beside the licence texts they name, and `third_party/README.md` (the index both they and
+# `THIRD_PARTY_NOTICES.md` point at) is carried with them rather than dangling.
+license-files = [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "third_party/README.md",
+    "third_party/**/LICENSE",
+    "third_party/**/NOTICE",
+    # The Rust dependency crates, whose texts are generated into one file rather than one
+    # directory per crate. They are linked *statically* into the extension module in this
+    # wheel, so MIT's "include the copyright notice and this permission notice" attaches to
+    # the wheel itself and not merely to the repository.
+    "third_party/rust-crates/LICENSES.txt",
+]
 requires-python = ">=3.9"
 authors = [{ name = "ss0832" }]
 dependencies = ["numpy>=1.21"]
@@ -53,6 +77,18 @@ Issues = "https://github.com/ss0832/pm6-rs/issues"
 [project.scripts]
 pm6-rs = "pm6_rs.cli:_entry"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `slow` was in use in tests/test_ase_npt.py for two releases without being registered,
+# so it warned on every run and deselected nothing -- CI ran the full Parrinello-Rahman
+# dynamics suite and the whole CLI product every time. Registering it makes the marker
+# mean something; `--runslow` (see tests/conftest.py) is how to ask for it.
+markers = [
+    "slow: a long-running case, deselected unless --runslow is given",
+]
+addopts = "-ra"
+filterwarnings = ["error::pytest.PytestUnknownMarkWarning"]
+
 [tool.maturin]
 features = ["python"]
 python-source = "python"
@@ -64,4 +100,9 @@ include = [
     { path = "src/data/*.csv", format = "sdist" },
     { path = "docs/*.md", format = "sdist" },
     { path = "CHANGELOG.md", format = "sdist" },
+    # Attribution has to travel with the code, not just live in the git repo: Apache-2.0
+    # and BSD-3-Clause both require the license text to accompany redistribution, and the
+    # NOTICE beside each one is what makes the licence text mean something specific.
+    { path = "THIRD_PARTY_NOTICES.md", format = "sdist" },
+    { path = "third_party/**/*", format = "sdist" },
 ]

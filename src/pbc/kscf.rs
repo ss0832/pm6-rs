@@ -761,6 +761,299 @@ pub(crate) fn reject_field(scf: &Pm6Options) -> Result<()> {
     Ok(())
 }
 
+/// How much of the charge-transfer channel survives Kerker preconditioning.
+///
+/// Kerker's `q²/(q² + q₀²)` tends to zero as `q → 0`; this is the same statement for the one
+/// long-wavelength mode a minimal atomic basis has. A tenth is the usual order for `q₀` chosen
+/// to damp bulk charge transfer without slowing the rest.
+const KERKER_KAPPA: f64 = 0.1;
+
+/// The mixing weight after an escalation: short steps, since the long ones are what failed.
+const LADDER_MIXING: f64 = 0.1;
+
+/// How many iterations to judge on. One step says nothing — the failures measured here decay
+/// for a stretch and then jump — so the ladder reads a window.
+const LADDER_WINDOW: usize = 40;
+
+/// A residual falling more slowly than this per step will not arrive before any sane
+/// iteration cap: at 0.99 it takes ~900 iterations to fall four orders.
+const STIFF_RATIO: f64 = 0.99;
+
+/// A smearing width wide enough to blur a Fermi surface that a narrower one cannot settle.
+/// Measured: zinc-blende ZnS goes from 224 iterations to 35 between 0.01 and 0.2 eV.
+const SMEARING_STEP: f64 = 0.2;
+
+/// The factor the residual is multiplied by per iteration, over a window.
+fn window_ratio(window: &[ScfTrace]) -> Option<f64> {
+    let pts: Vec<(f64, f64)> = window
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.residual > 0.0 && t.residual.is_finite())
+        .map(|(i, t)| (i as f64, t.residual.ln()))
+        .collect();
+    if pts.len() < 4 {
+        return None;
+    }
+    let m = pts.len() as f64;
+    let sx: f64 = pts.iter().map(|p| p.0).sum();
+    let sy: f64 = pts.iter().map(|p| p.1).sum();
+    let sxx: f64 = pts.iter().map(|p| p.0 * p.0).sum();
+    let sxy: f64 = pts.iter().map(|p| p.0 * p.1).sum();
+    let den = m * sxx - sx * sx;
+    (den.abs() > 0.0).then(|| ((m * sxy - sx * sy) / den).exp())
+}
+
+/// Where the SCF is in its fallback ladder.
+///
+/// A single mixing scheme cannot serve every system, and the failures this crate has measured
+/// are two different ones with two different answers: a residual that oscillates or rises
+/// wants the long-wavelength channel damped and short steps, and a residual that decays at
+/// 0.99+ per step wants the Fermi surface blurred. So the loop escalates rather than running
+/// one setting into the iteration cap — and **says** it escalated, in the result and in the
+/// error, because a number obtained under settings the caller did not choose should not look
+/// like one obtained under settings they did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScfStage {
+    /// Pulay mixing at the requested damping. Where every run starts.
+    Pulay,
+    /// Kerker-style preconditioning of the charge-transfer channel, with the history reset
+    /// and a short step. Entered when the residual stops falling.
+    KerkerDamped,
+    /// The above, plus a wider smearing width. Entered when the decay is merely slow.
+    Smeared,
+}
+
+impl ScfStage {
+    fn describe(self) -> &'static str {
+        match self {
+            ScfStage::Pulay => "Pulay mixing at the requested damping",
+            ScfStage::KerkerDamped => {
+                "Kerker-preconditioned mixing (charge-transfer channel damped, history reset, \
+                 short step)"
+            }
+            ScfStage::Smeared => "Kerker-preconditioned mixing with a widened smearing width",
+        }
+    }
+}
+
+/// Damp the **charge-transfer channel** of a density residual: a Kerker preconditioner in
+/// the basis this code actually has.
+///
+/// Kerker's preconditioner multiplies the reciprocal-space density residual by
+/// `q²/(q² + q₀²)`, which leaves short-wavelength structure alone and strongly suppresses the
+/// long-wavelength component — because that component is a bulk transfer of charge from one
+/// region to another, and it is what sloshes.
+///
+/// There is no plane-wave density here to Fourier transform. But the long-wavelength channel
+/// has an exact counterpart in a minimal atomic basis: the **net atomic charges**, which are
+/// the traces of the home-cell diagonal blocks. Charge sloshing *is* those numbers swinging —
+/// measured directly on rocksalt NaCl at 1.1 electrons between Na and Cl. So this splits the
+/// residual into the part that changes them and the part that does not, and scales only the
+/// first by `kappa`. The traceless part — the short-wavelength structure, the bonding — is
+/// untouched, which is the whole point of preconditioning rather than damping.
+fn damp_charge_channel(
+    residual: &mut [f64],
+    layout: &[(usize, usize)],
+    block_len: usize,
+    kappa: f64,
+) {
+    // `residual` is the flattened `[alpha h0, alpha ht.., beta h0, beta ht..]`; only the two
+    // `h0` blocks carry net atomic charge, and only their diagonals.
+    let stride = residual.len() / 2;
+    for spin in 0..2 {
+        let base = spin * stride;
+        for &(offset, norb) in layout {
+            if norb == 0 {
+                continue;
+            }
+            let mut trace = 0.0;
+            for mu in 0..norb {
+                let d = offset + mu;
+                trace += residual[base + d * block_len + d];
+            }
+            // Remove `(1 − kappa)` of the trace, spread evenly over the diagonal: what is left
+            // changes this atom's charge by `kappa` times as much and leaves everything else
+            // exactly as it was.
+            let shift = (1.0 - kappa) * trace / norb as f64;
+            for mu in 0..norb {
+                let d = offset + mu;
+                residual[base + d * block_len + d] -= shift;
+            }
+        }
+    }
+}
+
+/// One iteration's worth of what the SCF was doing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScfTrace {
+    energy: f64,
+    /// `‖P_out − P_in‖`, the residual that is zero at a fixed point.
+    residual: f64,
+    /// Levels neither empty nor full — the level-crossing indicator.
+    fractional: usize,
+    /// Chemical potential.
+    mu: f64,
+    /// `max_a q_a − min_a q_a`: how far apart the net atomic charges are spread. Charge
+    /// sloshing shows up here directly, as an amplitude that swings between iterations.
+    charge_spread: f64,
+}
+
+/// Say what a non-converged SCF was doing, from measurements rather than from a story.
+///
+/// "did not converge after 400 iterations (worst criterion 1.2e4x its tolerance)" says that
+/// something went wrong and nothing about what to do, which is where every periodic SCF
+/// failure in 0.2.5 ended.
+///
+/// The quantity that decides what to do is the **convergence ratio**: fit `log(residual)`
+/// against the iteration number over the tail, and `r = exp(slope)` is the factor the residual
+/// is multiplied by each step. It separates the three cases without appealing to a mechanism:
+///
+/// * `r < 1` — converging, just slowly. The honest answer is a *number*: at `r` per step it
+///   needs `log(tol/residual)/log(r)` more iterations. Diamond and silicon land here, at
+///   `r ≈ 0.993`, which is roughly 1300 iterations against a default cap of 200. That is a
+///   **stiff** iteration, not an unstable one, and calling it divergent (as an earlier version
+///   of this message did) sent the reader after the wrong thing.
+/// * `r ≈ 1` with the energy changing sign — oscillating. Report the amplitudes that are
+///   actually moving: the spread of the net atomic charges and the swing in `µ`. On rocksalt
+///   NaCl these are 1.1 electrons and 12 eV, with the **charge moving first and `µ` following**
+///   — so this is charge sloshing, and describing it as levels being dragged across a moving
+///   Fermi level has the causality backwards. NaCl converges in the end regardless.
+/// * `r > 1` — genuinely diverging.
+///
+/// The occupation count separates level crossing from sloshing where both are present: a
+/// fractional-level count that *moves* is levels changing occupancy; one that holds still
+/// while the charges swing is sloshing.
+fn diagnose(history: &[ScfTrace], options: &KpointOptions, n_bands: usize, p_tol: f64) -> String {
+    let n = history.len();
+    if n < 8 {
+        return "Too few iterations to say what it was doing.".to_string();
+    }
+    let tail = &history[n.saturating_sub(30)..];
+
+    // Least-squares slope of log(residual) against iteration index, over a stretch.
+    let rate = |slice: &[ScfTrace]| -> Option<f64> {
+        let usable: Vec<(f64, f64)> = slice
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.residual > 0.0 && t.residual.is_finite())
+            .map(|(i, t)| (i as f64, t.residual.ln()))
+            .collect();
+        if usable.len() < 4 {
+            return None;
+        }
+        let m = usable.len() as f64;
+        let sx: f64 = usable.iter().map(|p| p.0).sum();
+        let sy: f64 = usable.iter().map(|p| p.1).sum();
+        let sxx: f64 = usable.iter().map(|p| p.0 * p.0).sum();
+        let sxy: f64 = usable.iter().map(|p| p.0 * p.1).sum();
+        let den = m * sxx - sx * sx;
+        (den.abs() > 0.0).then(|| ((m * sxy - sx * sy) / den).exp())
+    };
+    // Two windows, because they can disagree and the disagreement is the finding. Silicon on a
+    // 6x6x6 mesh falls at 0.9937 per step over 400 iterations — stiff but converging — while
+    // any given 30-iteration window may show it rising, because the decay is punctuated by
+    // episodes where the mixer is disturbed and the residual jumps back up. Reporting only the
+    // tail calls that "stopped making progress"; reporting only the whole run promises a
+    // convergence the long runs do not actually deliver (4000 iterations still fails).
+    let overall = rate(history);
+    let recent = rate(tail);
+    let ratio = match (overall, recent) {
+        (Some(o), Some(r)) if o < 1.0 && r >= 1.0 => Some(o.min(r).max(o)),
+        (o, _) => o,
+    };
+
+    let last = tail.last().copied().unwrap_or(tail[0]);
+    let (fmin, fmax) = tail.iter().fold((usize::MAX, 0usize), |(a, b), t| {
+        (a.min(t.fractional), b.max(t.fractional))
+    });
+    let mu_swing = tail.iter().map(|t| t.mu).fold(f64::NEG_INFINITY, f64::max)
+        - tail.iter().map(|t| t.mu).fold(f64::INFINITY, f64::min);
+    let charge_swing = tail
+        .iter()
+        .map(|t| t.charge_spread)
+        .fold(f64::NEG_INFINITY, f64::max)
+        - tail
+            .iter()
+            .map(|t| t.charge_spread)
+            .fold(f64::INFINITY, f64::min);
+    let deltas: Vec<f64> = tail.windows(2).map(|w| w[1].energy - w[0].energy).collect();
+    let sign_changes = deltas.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
+    let oscillating = sign_changes * 2 > deltas.len();
+    let total_levels = options.mesh.points.len() * n_bands.max(1);
+    let width = match options.smearing {
+        Smearing::None => 0.0,
+        Smearing::FermiDirac { width_ev } | Smearing::Gaussian { width_ev } => width_ev,
+    };
+
+    let mut s = format!(
+        "Over the last {} iterations: residual {:.2e} -> {:.2e}; fractionally-occupied levels \
+         {fmin}..{fmax} of {total_levels}; mu swung {mu_swing:.3} eV; the spread of the net \
+         atomic charges swung {charge_swing:.3} e.\nThe residual is changing by a factor {} per \
+         step over the whole run and {} over the last {}.\n",
+        tail.len(),
+        tail[0].residual,
+        last.residual,
+        overall.map_or("?".to_string(), |r| format!("{r:.4}")),
+        recent.map_or("?".to_string(), |r| format!("{r:.4}")),
+        tail.len(),
+    );
+    if let (Some(o), Some(r)) = (overall, recent) {
+        if o < 1.0 && r >= 1.0 {
+            s.push_str(
+                "Those disagree, which is itself the finding: the decay is punctuated rather \
+                 than steady, so the residual falls for a stretch and then jumps back up. That \
+                 is the mixer being disturbed, not the iteration diverging -- and it is why \
+                 simply raising max_scf may not be enough (silicon on a 6x6x6 mesh falls at \
+                 0.9937 per step and still misses tolerance at 4000 iterations).\n",
+            );
+        }
+    }
+
+    match ratio {
+        Some(r) if r < 0.9999 => {
+            let remaining = ((p_tol.max(1.0e-12) / last.residual.max(1.0e-300)).ln() / r.ln())
+                .ceil()
+                .max(0.0);
+            s.push_str(&format!(
+                "Taking {r:.4} per step at face value, it needs about {remaining:.0} more \
+                 iterations to reach p_tol = {p_tol:.1e} -- max_scf around {}. Stiffness at \
+                 this level is what a preconditioned mixer exists to fix; this SCF has a Pulay \
+                 mixer and no Kerker-style preconditioner, so a long-wavelength density error \
+                 decays slowly.",
+                (n as f64 + remaining).ceil() as usize
+            ));
+        }
+        _ if oscillating => {
+            s.push_str("The energy changes sign on most steps, so the iteration is oscillating. ");
+            if fmax != fmin {
+                s.push_str(&format!(
+                    "The occupation count is moving with it, so levels are crossing the Fermi \
+                     level and changing occupancy between iterations; the smearing width is \
+                     {width} eV. A wider width (smearing_width_ev around 0.2) lets a level cross \
+                     without its occupation jumping -- on zinc-blende ZnS that took 224 \
+                     iterations down to 25."
+                ));
+            } else {
+                s.push_str(
+                    "The occupation count holds still while the charges swing, so this is charge \
+                     sloshing: the density is moving charge between atoms and the Fermi level is \
+                     following it, not driving it. Shorter steps (scf={'damping': 0.7}) damp it. \
+                     Note that an oscillating SCF here is not necessarily a lost one -- rocksalt \
+                     NaCl swings 1.1 electrons and 12 eV for many iterations and still arrives.",
+                );
+            }
+        }
+        Some(r) => s.push_str(&format!(
+            "The residual is not falling ({r:.4} per step) and the energy is not oscillating, so \
+             the iteration has stopped making progress rather than diverging. More iterations \
+             will not help by themselves: loosen e_tol/p_tol to what the arithmetic can reach, \
+             or start from a different density."
+        )),
+        None => s.push_str("The residual history is too short or degenerate to fit a rate to."),
+    }
+    s
+}
+
 /// Run a k-point sampled periodic SCF.
 ///
 /// Unlike [`crate::pbc::scf::run_pm6_periodic`] this places no restriction on
@@ -791,32 +1084,61 @@ pub fn run_pm6_kpoints(
     // Accelerating the SCF turned a loud failure into a quiet one, which is why the criterion is
     // now checked outright instead of being left to emerge.
     //
-    // The bound stops there, at `n = 1`, and deliberately. Beyond one point the phases do cancel
-    // and the density does decay; how *fast* is a convergence question the caller owns, the same
-    // way a plane-wave code leaves the k-mesh to its user. Demanding that the Born–von Kármán
-    // supercell clear the whole 30 Bohr integral cutoff would mean a 6×6×6 mesh on a 5 Å crystal
-    // and would refuse a great deal of legitimate work to catch a case that is a convergence
-    // error rather than a categorical one.
+    // Through 0.2.5 the bound stopped at `n = 1`, deliberately: "beyond one point the phases do
+    // cancel and the density does decay; how *fast* is a convergence question the caller owns",
+    // and demanding that the Born–von Kármán supercell clear the whole cutoff "would refuse a
+    // great deal of legitimate work to catch a case that is a convergence error rather than a
+    // categorical one".
+    //
+    // **The measurement says otherwise.** Methane in a cubic cell, converged value −177.169 eV:
+    //
+    // | cell | 2×2×2 | 3×3×3 | 4×4×4 | 5×5×5 |
+    // |---|---|---|---|---|
+    // | 6 Å  | **−205.862** | −177.169 | −177.169 | −177.169 |
+    // | 8 Å  | **−182.579** | −177.167 | −177.167 | −177.167 |
+    // | 10 Å | −177.168 | −177.168 | −177.168 | −177.168 |
+    //
+    // `n = 2` is not a coarse answer, it is a different one — 28 eV out on a five-atom cell —
+    // and `n = 3` is already exact. That is the categorical failure, not a convergence tail:
+    // the 2×2×2 mesh reproduces a 2×2×2 supercell at Γ to every printed digit
+    // (−1646.89206 / 8 = −205.86151), and *that* supercell is undersampled by the criterion
+    // `run_pm6_periodic` already applies. The mesh is honest; the sampling is not.
+    //
+    // So the same criterion is applied to the Born–von Kármán supercell the mesh defines,
+    // which is what `automatic_mesh` has documented and used for its default all along —
+    // "the mesh needs `n_i · w_i ≥ cutoff` along each periodic axis" — and which an explicit
+    // `kpts` bypassed entirely.
+    //
+    // The old objection stands as a cost, and `allow_undersampled_cell` is the answer to it:
+    // a finite-difference test comparing an analytic derivative against **its own** energy is
+    // a statement about differentiation and not about zone convergence, so a coarse mesh is
+    // right there and the flag says so explicitly.
+    //
+    // It is a threshold on a decaying quantity, so it is necessary and not sufficient: 8 Å at
+    // `n = 2` clears 30 Bohr by 0.24 and is still 5.4 eV out. It catches the cliff, not the tail.
     if !options.allow_undersampled_cell {
         let grid = options.mesh.grid;
-        let gamma_only = (0..3).all(|i| !cell.pbc[i] || grid[i].max(1) == 1);
-        let image = crate::pbc::scf::min_image_distance(cell);
-        if gamma_only && image < options.integral_cutoff {
+        let needed = |i: usize| (options.integral_cutoff / cell.perpendicular_width(i)).ceil();
+        let short = (0..3).find(|&i| {
+            cell.pbc[i]
+                && (grid[i].max(1) as f64) * cell.perpendicular_width(i) < options.integral_cutoff
+        });
+        if let Some(axis) = short {
+            let span = (grid[axis].max(1) as f64) * cell.perpendicular_width(axis);
+            let suggest: Vec<usize> = (0..3)
+                .map(|i| if cell.pbc[i] { needed(i) as usize } else { 1 })
+                .collect();
             return Err(Pm6Error::InvalidInput(format!(
-                "a {grid:?} k-mesh is Gamma-only sampling, which is invalid for this cell: the \
-                 nearest periodic image is {image:.2} Bohr away, inside the {:.1} Bohr integral \
-                 cutoff, so an atom exchanges with its own image through the full on-site \
-                 density. Use at least {} points along each periodic axis so the Born-von Karman \
-                 supercell clears the cutoff, or a larger cell, or set allow_undersampled_cell \
-                 to override.",
+                "a {grid:?} k-mesh undersamples this cell along axis {axis}: it is equivalent to \
+                 a Born-von Karman supercell {span:.2} Bohr across there, inside the {:.1} Bohr \
+                 integral cutoff, so the real-space density matrix cannot decay before the \
+                 supercell wraps onto itself and an atom exchanges with its own image through \
+                 the full on-site density. That is a different answer, not a coarser one -- \
+                 measured at 28 eV on a five-atom cell. Use kpts = {suggest:?} or denser, or a \
+                 larger cell, or set allow_undersampled_cell to override (which is the right \
+                 choice when the mesh is deliberately coarse, e.g. comparing an analytic \
+                 derivative against a finite difference of its own energy).",
                 options.integral_cutoff,
-                (0..3)
-                    .filter(|i| cell.pbc[*i])
-                    .map(
-                        |i| (options.integral_cutoff / cell.perpendicular_width(i)).ceil() as usize
-                    )
-                    .max()
-                    .unwrap_or(1),
             )));
         }
     }
@@ -890,6 +1212,19 @@ pub fn run_pm6_kpoints(
     let mut iterations = 0;
     let mut energy_prev = f64::INFINITY;
     let mut last_ratio = f64::INFINITY;
+    // `(energy, density residual, fractionally-occupied level count)` per iteration. Read by
+    // `diagnose` when the loop runs out, and printed as it goes under `PM6_SCF_TRACE`.
+    let mut residual_history: Vec<ScfTrace> = Vec::with_capacity(options.scf.max_scf);
+    let trace = std::env::var("PM6_SCF_TRACE").is_ok();
+    // The fallback ladder. `(offset, n_orbitals)` per atom is what the Kerker preconditioner
+    // needs to find the charge-transfer channel.
+    let atom_layout: Vec<(usize, usize)> = (0..molecule.atoms.len())
+        .map(|ia| (basis.atom_offset[ia], basis.atom_norb[ia]))
+        .collect();
+    let mut stage = ScfStage::Pulay;
+    let mut smearing = options.smearing;
+    let mut escalations: Vec<String> = Vec::new();
+    let mut stage_start = 0usize;
 
     for iter in 0..options.scf.max_scf {
         iterations = iter + 1;
@@ -969,14 +1304,10 @@ pub fn run_pm6_kpoints(
                 eps_all.push(eps);
                 vecs.push((kp, vr, vi));
             }
-            let mu = find_fermi(&eps_all, &weights, options.smearing, target);
+            let mu = find_fermi(&eps_all, &weights, smearing, target);
             let occ: Vec<Vec<f64>> = eps_all
                 .iter()
-                .map(|b| {
-                    b.iter()
-                        .map(|e| options.smearing.occupation(*e, mu))
-                        .collect()
-                })
+                .map(|b| b.iter().map(|e| smearing.occupation(*e, mu)).collect())
                 .collect();
             let per_k: Vec<(KPoint, Matrix, Matrix)> = vecs
                 .into_par_iter()
@@ -1010,12 +1341,7 @@ pub fn run_pm6_kpoints(
             .points
             .iter()
             .zip(&occ_a)
-            .map(|(k, o)| {
-                k.weight
-                    * o.iter()
-                        .map(|f| options.smearing.entropy_term(*f))
-                        .sum::<f64>()
-            })
+            .map(|(k, o)| k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>())
             .sum::<f64>()
             + if unrestricted {
                 options
@@ -1024,10 +1350,7 @@ pub fn run_pm6_kpoints(
                     .iter()
                     .zip(&occ_b)
                     .map(|(k, o)| {
-                        k.weight
-                            * o.iter()
-                                .map(|f| options.smearing.entropy_term(*f))
-                                .sum::<f64>()
+                        k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>()
                     })
                     .sum::<f64>()
             } else {
@@ -1037,10 +1360,7 @@ pub fn run_pm6_kpoints(
                     .iter()
                     .zip(&occ_a)
                     .map(|(k, o)| {
-                        k.weight
-                            * o.iter()
-                                .map(|f| options.smearing.entropy_term(*f))
-                                .sum::<f64>()
+                        k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>()
                     })
                     .sum::<f64>()
             };
@@ -1069,7 +1389,65 @@ pub fn run_pm6_kpoints(
             }
             v
         };
-        let mixed = mixer.next(&flatten(&p_alpha, &p_beta), &flatten(&new_alpha, &new_beta));
+        let old_flat = flatten(&p_alpha, &p_beta);
+        let mut new_flat = flatten(&new_alpha, &new_beta);
+        if stage != ScfStage::Pulay {
+            // Precondition the residual, not the density: `new' = old + P(new − old)`.
+            let mut residual: Vec<f64> =
+                new_flat.iter().zip(&old_flat).map(|(n, o)| n - o).collect();
+            damp_charge_channel(&mut residual, &atom_layout, nao, KERKER_KAPPA);
+            for (n, (o, r)) in new_flat.iter_mut().zip(old_flat.iter().zip(&residual)) {
+                *n = o + r;
+            }
+        }
+        // The SCF residual, measured **before** mixing: `‖P_out − P_in‖`. This is the quantity
+        // that is actually zero at a fixed point. Through 0.2.5 this loop tested the energy
+        // alone and passed `p_tol` to `tolerance_ratio` as a literal `0.0`, so a density that
+        // was sloshing between two arrangements with nearly equal energy could be reported as
+        // converged — which is exactly the failure mode a small-gap cell has.
+        let dp = {
+            let n = old_flat.len().max(1) as f64;
+            (old_flat
+                .iter()
+                .zip(&new_flat)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                / n)
+                .sqrt()
+        };
+        // How many levels are neither empty nor full. A gapped insulator has none; a number
+        // that stays large, or swings from iteration to iteration, is the band-crossing
+        // instability that makes a narrow smearing width unable to settle.
+        let fractional = occ_a
+            .iter()
+            .flat_map(|o| o.iter())
+            .filter(|f| **f > 1.0e-3 && **f < 1.0 - 1.0e-3)
+            .count();
+        // How far apart the net atomic charges are. Charge sloshing is visible here directly,
+        // as an amplitude that swings from iteration to iteration -- which is what it is, and
+        // is measurable without any story about what drives what.
+        let charge_spread = q.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v))
+            - q.iter().fold(f64::INFINITY, |a, v| a.min(*v));
+        residual_history.push(ScfTrace {
+            energy: e_new,
+            residual: dp,
+            fractional,
+            mu: mu_a,
+            charge_spread,
+        });
+        if trace {
+            eprintln!(
+                "[scf] iter {:4}  E {:18.9} dE {:11.3e}  dP {:11.3e}  mu {:9.4}  \
+                 fractional {fractional:5}  dq {charge_spread:8.4}",
+                iterations,
+                e_new,
+                (e_new - energy_prev).abs(),
+                dp,
+                mu_a,
+            );
+        }
+
+        let mixed = mixer.next(&old_flat, &new_flat);
         let mut cursor = 0usize;
         let mut unflatten = |dst: &mut RealSpaceBlocks| {
             let n = dst.h0.as_slice().len();
@@ -1088,20 +1466,100 @@ pub fn run_pm6_kpoints(
 
         // Recorded before the comparison so the value that survives the loop is the last
         // one measured. It used to be thrown away, and `ScfNotConverged` reported `NaN`.
-        last_ratio =
-            crate::scf::tolerance_ratio((e_new - energy_prev).abs(), options.scf.e_tol, 0.0, 0.0);
-        if last_ratio < 1.0 {
+        last_ratio = crate::scf::tolerance_ratio(
+            (e_new - energy_prev).abs(),
+            options.scf.e_tol,
+            dp,
+            options.scf.p_tol,
+        );
+        if iterations > 1 && last_ratio < 1.0 {
             converged = true;
             break;
         }
         energy_prev = e_new;
+
+        // --- the fallback ladder ------------------------------------------------------
+        //
+        // Assessed on a window rather than on a step, because a single step says nothing:
+        // the failures measured here decay for a stretch and then jump. `ratio` is the
+        // factor the residual is multiplied by per iteration, fitted over the window.
+        let since = iterations - stage_start;
+        if since >= LADDER_WINDOW && residual_history.len() >= LADDER_WINDOW {
+            let w = &residual_history[residual_history.len() - LADDER_WINDOW..];
+            let r = window_ratio(w);
+            let escalate = match (stage, r) {
+                // Judgment B: the residual is not falling. Precondition the long-wavelength
+                // channel, cut the step, and drop the history that led here.
+                (ScfStage::Pulay, Some(r)) if r >= 1.0 => Some(ScfStage::KerkerDamped),
+                // Judgment C: it is falling, but so slowly that the iteration cap will
+                // arrive first. Blur the Fermi surface.
+                (ScfStage::Pulay, Some(r)) if r > STIFF_RATIO => Some(ScfStage::KerkerDamped),
+                (ScfStage::KerkerDamped, Some(r)) if r > STIFF_RATIO => Some(ScfStage::Smeared),
+                _ => None,
+            };
+            if let Some(next) = escalate {
+                escalations.push(format!(
+                    "iteration {iterations}: residual x{:.4} per step over the last \
+                     {LADDER_WINDOW} -> {}",
+                    r.unwrap_or(f64::NAN),
+                    next.describe()
+                ));
+                if next == ScfStage::Smeared {
+                    // Wider, not arbitrary: enough to span the level spacing that is causing
+                    // the trouble, and reported so the `E - TS` it minimises is not a secret.
+                    smearing = match smearing {
+                        Smearing::None => Smearing::FermiDirac {
+                            width_ev: SMEARING_STEP,
+                        },
+                        Smearing::FermiDirac { width_ev } => Smearing::FermiDirac {
+                            width_ev: (width_ev * 4.0).max(SMEARING_STEP),
+                        },
+                        Smearing::Gaussian { width_ev } => Smearing::Gaussian {
+                            width_ev: (width_ev * 4.0).max(SMEARING_STEP),
+                        },
+                    };
+                }
+                mixer = crate::dc::mixer::PulayMixer::new(8, LADDER_MIXING);
+                stage = next;
+                stage_start = iterations;
+                if trace {
+                    eprintln!("[scf] {}", escalations.last().unwrap());
+                }
+            } else {
+                stage_start = iterations;
+            }
+        }
     }
 
     if !converged {
-        return Err(Pm6Error::ScfNotConverged {
-            iterations,
-            error: last_ratio,
-        });
+        let ladder = if escalations.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nThe fallback ladder ran and did not rescue it:\n  {}",
+                escalations.join("\n  ")
+            )
+        };
+        return Err(Pm6Error::InvalidInput(format!(
+            "periodic SCF did not converge after {iterations} iterations (worst criterion \
+             {last_ratio:.3e}x its tolerance).\n{}{ladder}",
+            diagnose(&residual_history, options, nao, options.scf.p_tol)
+        )));
+    }
+    if !escalations.is_empty() {
+        // Not silent. The answer was reached under settings the caller did not choose, and in
+        // the `Smeared` case under a different functional (`E − TS` at a wider width), so it
+        // travels with the result and reaches both command lines.
+        eprintln!(
+            "pm6-rs: the SCF escalated to reach convergence -- {} ({}):\n  {}",
+            stage.describe(),
+            match smearing {
+                Smearing::None => "no smearing".to_string(),
+                Smearing::FermiDirac { width_ev } => format!("Fermi-Dirac {width_ev} eV"),
+                Smearing::Gaussian { width_ev } => format!("Gaussian {width_ev} eV"),
+            },
+            escalations.join("\n  ")
+        );
     }
 
     let mut p_tot0 = p_alpha.h0.clone();

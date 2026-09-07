@@ -93,9 +93,9 @@ fn water_optimizes_to_mopac_minimum() {
     assert!(res.converged);
     // MOPAC v23.2.5 PM6 optimized HoF = -54.3065331638199 kcal/mol.
     assert!(
-        (res.scf.heat_of_formation_kcal - (-54.3065331638199)).abs() < 5e-3,
+        (res.heat_of_formation_kcal - (-54.3065331638199)).abs() < 5e-3,
         "optimized water HoF {}",
-        res.scf.heat_of_formation_kcal
+        res.heat_of_formation_kcal
     );
 }
 

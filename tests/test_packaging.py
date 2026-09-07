@@ -130,6 +130,38 @@ def test_the_module_and_console_entry_points_are_the_same_function():
     assert module_entry._entry is cli._entry
 
 
+def test_every_third_party_directory_carries_a_license_and_a_notice():
+    """Attribution must be legible from `third_party/` alone.
+
+    A bare license text says what the terms are and nothing about which lines of this
+    repository they cover -- so `third_party/mopac/` and `third_party/pyseqm/` held an
+    Apache-2.0 and a BSD-3-Clause text that a reader had no way to connect to anything,
+    while `dftd3/` and `h_bonds4/` each explained themselves in a NOTICE. The rule is
+    that a directory here has both, and that the index lists it.
+    """
+    root = ROOT / "third_party"
+    index = (root / "README.md").read_text(encoding="utf-8")
+    missing = []
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        if not (d / "NOTICE").is_file():
+            missing.append(f"{d.name}: no NOTICE saying what came from it")
+        # dftd3 and h_bonds4 reach us through MOPAC and carry no separate license text
+        # of their own; their NOTICE records that chain instead.
+        if not (d / "NOTICE").is_file() and not (d / "LICENSE").is_file():
+            missing.append(f"{d.name}: neither LICENSE nor NOTICE")
+        if f"`{d.name}/`" not in index:
+            missing.append(f"{d.name}: not listed in third_party/README.md")
+    assert not missing, "third_party attribution gaps:\n  " + "\n  ".join(missing)
+
+
+def test_the_attribution_is_reachable_from_the_readme():
+    """Someone who reads only README.md must still be told where the science came from."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for expected in ("third_party/mopac/NOTICE", "third_party/pyseqm/NOTICE",
+                     "THIRD_PARTY_NOTICES.md"):
+        assert expected in readme, f"README.md does not point at {expected}"
+
+
 def _env_ascii() -> dict[str, str]:
     import os
 

@@ -401,6 +401,23 @@ Python), so its size is something to measure rather than argue about: on a polar
 `q = ¼` it moves the spectrum by 269 cm⁻¹. `LongRange::Require` makes a cell with no periodic
 direction an error instead of a quiet difference.
 
+The switch turns off **both halves** (0.2.6). The long-range monopole enters `D(q)` twice: as
+the classical `q_a q_b ∇∇v` force constants at frozen charges, and as a channel of the
+*response* — a displacement changes `φ` even at frozen charges, and the response density
+changes the charges that make `φ`. Only the first was ever present. Adding the second brought
+the zone-centre `D(0)` of a polar chain from `3.9e-2` to `1.6e-3 eV/Bohr²` against the analytic
+k-point Hessian, which is that reference's own finite-difference noise. See the changelog entry
+for the measurement, and `pbc::dfpt::monopole_channel` for the two quantities involved.
+
+Both halves also make the same **subtraction**: the bare `1/R` of every pair inside the
+integral cutoff comes off, because those pairs are already described — far better than by a
+point charge — by the NDDO two-centre integrals. `pbc::fock::long_range_potential` has always
+made it; the classical `D(q)` term did not, and double counted every near neighbour by
+`1.06 eV/Bohr²` on a 3 Å H–F chain. That double count is why the term appeared to be unusable
+at `q = 0` and had to be switched off there in an earlier 0.2.6 draft, which then lost the
+Madelung force constants of every ionic cell. With the subtraction it is correct at every `q`,
+`q = 0` included, and nothing is switched off.
+
 **Polarization vectors** come back beside the frequencies (`DfptResult::modes`,
 `eigenvectors=True`), complex because `D(q)` is Hermitian away from Γ — a travelling wave
 carries a phase between atoms, and the real part alone is a standing wave.

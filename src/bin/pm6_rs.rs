@@ -9,8 +9,8 @@
 
 use pm6_rs::constants::ANGSTROM_TO_BOHR;
 use pm6_rs::{
-    analytic_hessian, closed_form_gradient, optimize, run_pm6, vibrational_analysis, Molecule,
-    OptOptions, Pm6Options, Pm6Parameters,
+    analytic_hessian, closed_form_gradient, run_pm6, vibrational_analysis, Molecule, OptOptions,
+    Pm6Options, Pm6Parameters,
 };
 use std::env;
 use std::path::Path;
@@ -441,7 +441,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "optimize" => {
-            let result = optimize(&molecule, &params, &options, &OptOptions::default())?;
+            // `--dc` reaches the optimizer too as of 0.2.6: it used to be accepted here and
+            // silently ignored, so a caller who asked for divide-and-conquer got the dense
+            // relaxation and no indication of it.
+            let dc_opts = cli.dc.then(|| pm6_rs::dc::DcOptions {
+                core_size: cli.dc_core_size,
+                buffer_radius: cli.dc_buffer,
+                ..pm6_rs::dc::DcOptions::default()
+            });
+            if dc_opts.is_some() {
+                println!("Engine: divide-and-conquer");
+            }
+            let result = pm6_rs::optimizer::optimize_with_dc(
+                &molecule,
+                &params,
+                &options,
+                &OptOptions::default(),
+                dc_opts.as_ref(),
+            )?;
             let input = Path::new(&cli.path);
             let stem = input
                 .file_stem()
@@ -453,11 +470,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "Converged: {} after {} optimization steps",
                 result.converged, result.iterations
             );
-            println!("Final energy: {:.12} eV", result.scf.total_ev);
+            println!("Final energy: {:.12} eV", result.energy_ev);
             println!(
                 "Heat of formation: {:.8} kcal/mol",
-                result.scf.heat_of_formation_kcal
+                result.heat_of_formation_kcal
             );
+            println!("Max gradient: {:.8e} eV/Bohr", result.max_gradient());
             println!("Optimized geometry: {}", output.display());
         }
         "saddle" => {

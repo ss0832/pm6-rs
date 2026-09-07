@@ -112,6 +112,12 @@ fn options(grid: [usize; 3], cell: &Cell, method: pm6_rs::corrections::Variant) 
     // Sharp filling: these are wide-gap insulators, and a smeared occupation would put a
     // temperature into a derivative that is supposed to be at fixed occupation.
     o.smearing = Smearing::None;
+    // The meshes here are deliberately coarse -- see the module note. A finite-difference test
+    // compares an analytic derivative against **its own** energy, so it is a statement about
+    // differentiation and not about zone convergence, and 0.2.6's undersampling refusal would
+    // otherwise turn a valid test into an error. This is the case that flag exists for, and
+    // saying so here is the point of its being a flag rather than a tolerance.
+    o.allow_undersampled_cell = true;
     o.scf.variant = method;
     // Tight, because a finite difference of the energy is only as good as the energy: at a
     // 1e-3 Bohr step a loose SCF shows up as noise in the reference rather than as an error in

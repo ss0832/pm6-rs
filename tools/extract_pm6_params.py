@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Extract PM6 parameters from MOPAC v23.2.5 Fortran sources into CSVs.
+
+The MOPAC sources this reads are Apache-2.0, Copyright 2021 Virginia Polytechnic
+Institute and State University; see ../third_party/mopac/NOTICE. This script and
+the CSV layout it writes are original work, GPL-3.0-or-later.
 
 Usage:
     python extract_pm6_params.py <mopac-source-root>

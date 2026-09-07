@@ -6,7 +6,6 @@ fully analytic nuclear gradients and Hessians, L-BFGS geometry optimization,
 P-RFO transition-state search, and the PM6-D3 / PM6-D3H4 / PM6-D3H4X post-SCF
 corrections, with Rust, Python-native, ASE and command-line interfaces.
 
-
 - Author: ss0832
 - License: GPL-3.0-or-later
 - Pure Rust linear algebra (`faer` + `rayon`); **no LAPACK/BLAS**.
@@ -28,6 +27,8 @@ parameters are extracted from the same release.
 | External electric field: energy, analytic gradient, analytic Hessian | ✅ RHF + UHF + DC, vs MOPAC `FIELD=` both signs; periodic refused |
 | Dipole derivatives (atomic polar tensor), IR intensities | ✅ three independent routes agree to 4e-8 e |
 | Molecular orbitals, molden export, first-order orbital response | ✅ round-tripped; the expensive products are lazy |
+| SCF stability analysis (Seeger–Pople: singlet-real, triplet-real, UHF internal) + instability removal | ✅ all three operators vs FD of the energy ≤1e-6; square H₄ saddle → minimum 0.58 eV lower; stretched H₂ singlet-stable / triplet-unstable, UHF switch 3.56 eV lower. Off by default; real→complex not implemented |
+| `⟨S²⟩` and spin contamination (UHF) | ✅ CH₃· 0.7541 vs exact 0.75; broken-symmetry H₂ 0.9889 vs exact 0 |
 | Lanthanide sparkles (Ce…Yb) | ⚠️ functional (0-orbital cores, oracle-derived ΔH_f); energy ~10 kcal/mol from MOPAC |
 | D3 dispersion (PM6-D3) | ✅ matches MOPAC ≤1e-5 kcal/mol (incl. 102 atoms) |
 | H4 / X corrections (PM6-D3H4 / -D3H4X) | ✅ matches MOPAC ≤1e-5 kcal/mol; see the H4 gate note below |
@@ -95,17 +96,45 @@ pm6_rs_cli charges     water.xyz --charge 0 --multiplicity 1
 pm6_rs_cli energy      dimer.xyz --method PM6-D3H4X   # PM6 | PM6-D3 | PM6-D3H4 | PM6-D3H4X
 ```
 
+```sh
+pm6_rs_cli orbitals    water.xyz --coefficients --window 3
+pm6_rs_cli molden      h2s.xyz                       # [GTO]; d elements included
+pm6_rs_cli molden      water.xyz --molden-basis sto  # the exact Slater primitives
+```
+
 `pip install pm6-rs-python` installs the same interface as `pm6-rs`. Periodic
 runs read the cell from an extended-XYZ `Lattice="..."` header, or from `--cell`:
 
 ```sh
-pm6-rs energy   chain.xyz --pbc FFT --kpts 1,1,8
-pm6-rs stress   chain.xyz --pbc FFT --kpts 1,1,8
-pm6-rs bands    chain.xyz --pbc FFT --kpts 1,1,8 --path "0,0,0;0,0,0.5"
-pm6-rs phonons  chain.xyz --pbc FFT --kpts 1,1,8 --supercell 1,1,4
-pm6-rs phonons-dfpt chain.xyz --pbc FFT --kpts 1,1,8 --qpoints "0,0,0;0.5,0,0"
-pm6-rs energy   big.xyz   --dc --dc-buffer 12.0     # divide-and-conquer
+pm6-rs energy   examples/polyethylene.xyz --kpts 1,1,8
+pm6-rs stress   examples/polyethylene.xyz --kpts 1,1,8
+pm6-rs bands    examples/polyethylene.xyz --kpts 1,1,8 --path "0,0,0;0,0,0.5"
+pm6-rs phonons  examples/polyethylene.xyz --kpts 1,1,8 --supercell 1,1,7
+pm6-rs phonons-dfpt examples/polyethylene.xyz --kpts 1,1,8 --qpoints "0,0,0"
+pm6-rs response examples/nacl.xyz --properties born,dielectric
+pm6-rs energy   big.xyz --dc --dc-buffer 12.0        # divide-and-conquer
 ```
+
+Relaxing a cell (new in 0.2.6) — ions, lattice, or both:
+
+```sh
+pm6-rs optimize examples/polyethylene.xyz --kpts 1,1,8 --relax ions
+pm6-rs optimize examples/polyethylene.xyz --kpts 1,1,8 \
+       --relax all --cell-mask 0,0,1,0,0,0     # the c axis only
+```
+
+Which axes are periodic can be said in whichever way reads best, and a single `--kpts N`
+means N points per periodic axis:
+
+```sh
+pm6-rs energy chain.xyz --cell "20 20 2.55" --pbc z       --kpts 8
+pm6-rs energy chain.xyz --cell "20 20 2.55" --pbc FFT     --kpts 1,1,8
+pm6-rs energy slab.xyz  --cell "4 4 30"     --pbc-z false --kpts 6
+```
+
+Every SCF control the library has is now reachable too — `--max-scf`, `--e-tol`, `--p-tol`,
+`--no-diis`, `--level-shift`, `--damping`, `--h4-smoothing`, `--projected`, `--strict`,
+`--sanity`.
 
 ## Rust API
 
@@ -149,12 +178,25 @@ cell = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 2.55]]   # Å
 pbc = (False, False, True)                                       # a 1D chain
 
 r = pm6_rs.calculate(numbers, positions, cell=cell, pbc=pbc, kpts=(1, 1, 8))
-print(r["energy_ev"], r["stress_ev_per_angstrom3"])   # Voigt: xx yy zz yz xz xy
+print(r["energy_ev"], r["stress_voigt_ev_per_angstrom3"])   # Voigt: xx yy zz yz xz xy
 
 ph = pm6_rs.phonons(numbers, positions, cell, pbc=pbc,
-                    supercell=(1, 1, 4), kpts=(1, 1, 8))
+                    supercell=(1, 1, 7), kpts=(1, 1, 8))
 print(ph["frequencies_cm"][0], ph["decay_ratio"])
+
+# Relax the ions, or the lattice, or both (new in 0.2.6).
+out = pm6_rs.relax_cell(numbers, positions, cell, pbc=pbc, kpts=(1, 1, 8),
+                        relax="all", cell_mask=[0, 0, 1, 0, 0, 0])
+print(out["cell_angstrom"][2][2], out["max_stress_ev_per_angstrom3"])
+print(out["cutoff_shell_crossed"])   # did it walk over the lattice-parameter step?
 ```
+
+An explicitly-given `kpts` is now **checked** the way the Γ path has always been: a mesh whose
+Born–von Kármán supercell does not clear the integral cutoff is refused rather than answered.
+That is not conservatism — methane in a 6 Å cell at `kpts=(2,2,2)` returns −205.86 eV against
+a converged −177.17. `allow_undersampled_cell=True` overrides it, which is the right choice
+when the mesh is deliberately coarse (comparing an analytic derivative against a finite
+difference of its own energy, say).
 
 `charge` is the net charge **per cell**, and `heat_of_formation_kcal` is `None` —
 ΔH_f is not defined per cell. `kpts=None` picks a mesh from the cell rather than
@@ -200,10 +242,36 @@ print(atoms.get_stress()[2])     # -2.6e-4 eV/A^3, i.e. relaxed
 Ten BFGS steps, 7 s. The relaxed repeat lands on the experimental polyethylene
 *c*-axis, which nothing in the calculation was fitted to.
 
+## Attribution
+
+`pm6-rs` is an independent Rust implementation, but the science in it is not
+original to this project. Four upstreams are involved, each with its license
+text and a notice naming the exact files here that came from it:
+
+| upstream | license | what came from it | notice |
+|---|---|---|---|
+| [MOPAC](https://github.com/openmopac/mopac) v23.2.5 | Apache-2.0 | the PM6 parameter tables in `src/data/`, the reference algorithms reimplemented across `src/`, and the oracle every numeric claim on this page is measured against | [`third_party/mopac/NOTICE`](third_party/mopac/NOTICE) |
+| [PySEQM](https://github.com/lanl/PYSEQM) | BSD-3-Clause | the closed forms and frame convention for the s/p two-centre integrals in `src/integrals.rs` | [`third_party/pyseqm/NOTICE`](third_party/pyseqm/NOTICE) |
+| `dftd3` (through MOPAC) | see notice | the D3 model and its `C6` / `r0ab` / `r2r4` reference tables | [`third_party/dftd3/NOTICE`](third_party/dftd3/NOTICE) |
+| `h_bonds4` (through MOPAC) | see notice | the H4 hydrogen-bond and X halogen-bond corrections | [`third_party/h_bonds4/NOTICE`](third_party/h_bonds4/NOTICE) |
+
+MOPAC is not vendored here and is not required to run `pm6-rs`; it is required
+to re-run the oracle in `tools/oracle/`. Its copyright notice — *Molecular
+Orbital PACkage (MOPAC), Copyright 2021 Virginia Polytechnic Institute and
+State University* — is retained in full at
+[`third_party/mopac/NOTICE`](third_party/mopac/NOTICE), and every licence text
+and notice under `third_party/` ships inside the wheel as well as the source
+distribution. See
+[`third_party/README.md`](third_party/README.md) for the index and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the same material
+organised by what it is rather than where it came from.
+
 ## References
 
 - J. J. P. Stewart, *J. Mol. Model.* **13**, 1173 (2007) — PM6.
 - W. Thiel, A. A. Voityuk, *J. Phys. Chem.* **100**, 616 (1996) — MNDO-d.
 - S. Grimme et al., *J. Chem. Phys.* **132**, 154104 (2010) — D3.
 - J. Řezáč, P. Hobza, *J. Chem. Theory Comput.* **8**, 141 (2012) — H4.
-- J. J. P. Moussa, J. J. P. Stewart, *J. Open Source Softw.* **11**(119), 8025 (2026) — MOPAC.
+- J. Řezáč, P. Hobza, *Chem. Phys. Lett.* **506**, 286 (2011) — X (halogen).
+- G. Zhou et al., *J. Chem. Theory Comput.* **16**, 4951 (2020) — PySEQM.
+- J. E. Moussa, J. J. P. Stewart, *J. Open Source Softw.* **11**(119), 8025 (2026) — MOPAC.

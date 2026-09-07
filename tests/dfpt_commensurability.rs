@@ -62,13 +62,18 @@ fn options(cell: &Cell, grid: [usize; 3]) -> KpointOptions {
 /// separate and more fundamental error, it is now diagnosed separately (see
 /// `an_integer_q_on_a_non_periodic_axis_is_refused_rather_than_treated_as_gamma`), and a
 /// fixture with two defects cannot say which one the message was for.
+///
+/// The mesh is `[4, 1, 1]` for the same reason. On the `[2, 1, 1]` this used to use, 0.2.6's
+/// under-sampling guard refuses the cell *before* `q` is ever examined — and its message also
+/// mentions "k-mesh" and "kpts", so the assertions below passed while testing the wrong
+/// refusal entirely. Every `q` here is off a 4-point mesh.
 #[test]
 fn a_q_off_the_mesh_is_refused() {
     let (mol, cell) = chain();
     let params = Pm6Parameters::standard().unwrap();
-    let opts = options(&cell, [2, 1, 1]);
+    let opts = options(&cell, [4, 1, 1]);
     for q in [
-        [0.25, 0.0, 0.0],
+        [0.125, 0.0, 0.0],
         [0.137, 0.0, 0.0],
         [0.3, 0.0, 0.0],
         [0.31, 0.0, 0.0],
@@ -237,6 +242,10 @@ fn the_long_range_term_can_be_switched_off_and_its_size_measured() {
 /// Starved of iterations, the solver must refuse rather than hand back what it had. That was the
 /// second half of the original defect: the divergence *was* detected and reported as
 /// `converged: false`, and the frequencies came back regardless.
+///
+/// On `[4, 1, 1]` rather than the `[2, 1, 1]` it used to use: 0.2.6's under-sampling guard
+/// refuses that mesh outright, so the solver was never reached and the test was asserting that
+/// *some* error came back rather than this one. `q = ½` is on a 4-point mesh either way.
 #[test]
 fn an_unconverged_response_is_an_error() {
     let (mol, cell) = chain();
@@ -249,7 +258,7 @@ fn an_unconverged_response_is_an_error() {
         &mol,
         &params,
         &cell,
-        &options(&cell, [2, 1, 1]),
+        &options(&cell, [4, 1, 1]),
         [0.5, 0.0, 0.0],
         &starved,
     )

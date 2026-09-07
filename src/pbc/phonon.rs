@@ -40,28 +40,26 @@ use crate::pbc::scf::PeriodicOptions;
 use crate::pbc::Cell;
 use crate::system::{Atom, Molecule};
 
-/// Atomic masses (amu) for the elements PM6 covers, indexed by `Z`.
+/// Mass of element `z` in amu, from the parameter set in use.
 ///
-/// Standard atomic weights; phonon frequencies scale as `1/√m`, so these matter
-/// directly rather than as a convention.
-const ATOMIC_MASS: [f64; 87] = [
-    0.0, 1.008, 4.0026, 6.94, 9.0122, 10.81, 12.011, 14.007, 15.999, 18.998, 20.180, 22.990,
-    24.305, 26.982, 28.085, 30.974, 32.06, 35.45, 39.948, 39.098, 40.078, 44.956, 47.867, 50.942,
-    51.996, 54.938, 55.845, 58.933, 58.693, 63.546, 65.38, 69.723, 72.630, 74.922, 78.971, 79.904,
-    83.798, 85.468, 87.62, 88.906, 91.224, 92.906, 95.95, 97.0, 101.07, 102.91, 106.42, 107.87,
-    112.41, 114.82, 118.71, 121.76, 127.60, 126.90, 131.29, 132.91, 137.33, 138.91, 140.12, 140.91,
-    144.24, 145.0, 150.36, 151.96, 157.25, 158.93, 162.50, 164.93, 167.26, 168.93, 173.05, 174.97,
-    178.49, 180.95, 183.84, 186.21, 190.23, 192.22, 195.08, 196.97, 200.59, 204.38, 207.2, 208.98,
-    209.0, 210.0, 222.0,
-];
+/// Phonon frequencies scale as `1/√m`, so this is a physical input, not a convention —
+/// which is why it now comes from one place. Until 0.2.6 the periodic code carried its own
+/// hard-coded `[f64; 87]` table of standard atomic weights while the molecular vibrational
+/// analysis read `Pm6Element::mass` (MOPAC's `ams`), and the two disagreed: Ti 47.90 vs
+/// 47.867, H 1.00790 vs 1.008, Cl 35.453 vs 35.45. Small, but it meant the molecular limit
+/// of a phonon calculation could not agree with the molecular calculation to better than
+/// those ratios, and no test could have told you why.
+///
+/// The old table also ran out at `Z = 87` and returned a **1e-6 amu** floor past it, which
+/// would have produced frequencies larger by a factor of ~7000 with nothing to say so.
+/// An element the parameter set does not cover is now an error, as it is everywhere else.
+pub fn atomic_mass(params: &Pm6Parameters, z: u8) -> Result<f64> {
+    Ok(params.element(z)?.mass)
+}
 
-/// Mass of element `z` in amu.
-pub fn atomic_mass(z: u8) -> f64 {
-    ATOMIC_MASS
-        .get(z as usize)
-        .copied()
-        .unwrap_or(0.0)
-        .max(1.0e-6)
+/// Masses (amu) for a list of atomic numbers, in order.
+pub fn atomic_masses(params: &Pm6Parameters, numbers: &[u8]) -> Result<Vec<f64>> {
+    numbers.iter().map(|z| atomic_mass(params, *z)).collect()
 }
 
 /// Real-space force constants `Φ(T)` for a periodic system.
@@ -69,6 +67,10 @@ pub fn atomic_mass(z: u8) -> f64 {
 pub struct ForceConstants {
     /// Primitive-cell atomic numbers.
     pub numbers: Vec<u8>,
+    /// Masses (amu) of those atoms, from the parameter set the constants were built with.
+    /// Carried rather than looked up, so a `ForceConstants` cannot be mass-weighted with a
+    /// different table from the one that produced it.
+    pub masses: Vec<f64>,
     /// Primitive cell.
     pub cell: Cell,
     /// The supercell the constants were extracted from.
@@ -76,6 +78,18 @@ pub struct ForceConstants {
     /// `(T, Φ(T))` with `Φ` stored as a `3N × 3N` block over primitive atoms,
     /// in eV/Bohr².
     pub blocks: Vec<([i32; 3], crate::linalg::Matrix)>,
+    /// Whether [`enforce_acoustic_sum_rule`](Self::enforce_acoustic_sum_rule) has been applied.
+    ///
+    /// This is what licenses removing the acoustic branches at Γ: once the sum rule is
+    /// imposed, a uniform translation is a null vector of `D(0)` **by construction**, and the
+    /// nonzero value an eigensolver returns for it is roundoff. Without it — an Einstein
+    /// solid, or any hand-built `Φ` — the translations are ordinary modes with real
+    /// frequencies, and removing them would delete physics rather than noise.
+    ///
+    /// A flag rather than a tolerance on the measured residual: "is this zero by
+    /// construction" is a fact about how the object was built, not about how small a number
+    /// came out.
+    pub acoustic_sum_rule_imposed: bool,
 }
 
 impl ForceConstants {
@@ -133,6 +147,7 @@ impl ForceConstants {
                 }
             }
         }
+        self.acoustic_sum_rule_imposed = true;
     }
 
     /// Dynamical matrix at `q` (fractional reciprocal coordinates), returned as
@@ -146,11 +161,7 @@ impl ForceConstants {
         let ndof = 3 * n;
         let mut re = Matrix::zeros(ndof, ndof);
         let mut im = Matrix::zeros(ndof, ndof);
-        let inv_sqrt_m: Vec<f64> = self
-            .numbers
-            .iter()
-            .map(|z| 1.0 / atomic_mass(*z).sqrt())
-            .collect();
+        let inv_sqrt_m: Vec<f64> = self.masses.iter().map(|m| 1.0 / m.sqrt()).collect();
         for (t, m) in &self.blocks {
             let phase = std::f64::consts::TAU
                 * (q_frac[0] * t[0] as f64 + q_frac[1] * t[1] as f64 + q_frac[2] * t[2] as f64);
@@ -184,17 +195,155 @@ impl ForceConstants {
         (re, im)
     }
 
+    /// The three mass-weighted uniform translations, orthonormalized.
+    ///
+    /// After [`enforce_acoustic_sum_rule`](Self::enforce_acoustic_sum_rule) these are exact
+    /// null vectors of `D(0)`: `Σ_{b,T} Φ_{aα,bβ}(T) = 0` is precisely the statement that
+    /// moving every atom by the same vector costs nothing. All three, in every
+    /// dimensionality — a uniform translation changes no interatomic distance, to an image
+    /// or otherwise, so a wire and a slab have three acoustic branches just as a crystal does.
+    fn translation_null_space(&self) -> Vec<Vec<f64>> {
+        let n = self.natoms();
+        let ndof = 3 * n;
+        let mut basis = Vec::with_capacity(3);
+        for alpha in 0..3 {
+            let mut v = vec![0.0; ndof];
+            for (a, m) in self.masses.iter().enumerate() {
+                v[3 * a + alpha] = m.sqrt();
+            }
+            let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > 0.0 {
+                for x in v.iter_mut() {
+                    *x /= norm;
+                }
+                basis.push(v);
+            }
+        }
+        basis
+    }
+
     /// Phonon frequencies at `q`, in cm⁻¹ (negative = imaginary).
+    ///
+    /// **At the zone centre the acoustic branches come back as exactly `0.0`.** They are
+    /// analytically zero there — the acoustic sum rule makes a uniform translation a null
+    /// vector of `D(0)` — but a Hermitian eigensolver working on a matrix whose null space is
+    /// zero to ~1e-12 returns them at ~1e-6 eV/(Bohr²·amu), which the square root turns into a
+    /// few thousandths of a cm⁻¹ carrying whatever sign the roundoff had. Reporting
+    /// `-0.002128 cm⁻¹` for a mode that is zero by construction is noise presented as an
+    /// imaginary frequency.
+    ///
+    /// So at `q = 0` the matrix is diagonalized **in the complement** of the translation
+    /// subspace and the three zeros are re-inserted, the same construction the molecular
+    /// vibrational analysis uses. Nothing is selected by size: the null vectors are known in
+    /// closed form, so this removes the modes that are zero rather than the modes that are
+    /// small. How well the sum rule actually held is still reported, by
+    /// [`acoustic_residual_cm`], which measures it before the projection.
+    ///
+    /// Away from `q = 0` there is no null space to remove and nothing is projected.
     pub fn frequencies_cm(&self, q_frac: [f64; 3]) -> Result<Vec<f64>> {
+        Ok(self.modes(q_frac)?.frequencies_cm)
+    }
+
+    /// Frequencies **and** mass-weighted polarization vectors at `q`.
+    ///
+    /// One **column** per mode, split into real and imaginary parts: `D(q)` is Hermitian away
+    /// from Γ because a travelling wave carries a phase between atoms, and the real part alone
+    /// is a standing wave.
+    ///
+    /// The supercell route returned frequencies only until 0.2.6, so anything that needed to
+    /// know *what moves* — an animation, a mode assignment, an irreducible-representation
+    /// label — had to go through `phonons_dfpt` or rebuild the dynamical matrix by hand.
+    /// [`Self::frequencies_cm`] is now this with the vectors dropped, so the two cannot
+    /// disagree about ordering or about the zone-centre projection.
+    pub fn modes(&self, q_frac: [f64; 3]) -> Result<SampledModes> {
         let (re, im) = self.dynamical_matrix(q_frac);
-        let (vals, _, _) = crate::linalg::hermitian_eigen(&re, &im)?;
-        Ok(vals.into_iter().map(eigenvalue_to_cm).collect())
+        let zone_centre = q_frac.iter().all(|c| (c - c.round()).abs() < 1.0e-12);
+        if !(zone_centre && self.acoustic_sum_rule_imposed) {
+            let (vals, vr, vi) = crate::linalg::hermitian_eigen(&re, &im)?;
+            // `hermitian_eigen` returns ascending eigenvalues and `eigenvalue_to_cm` is
+            // monotonic (a sign-preserving square root), so the frequencies come out sorted
+            // and the columns already match them.
+            return Ok(SampledModes {
+                frequencies_cm: vals.into_iter().map(eigenvalue_to_cm).collect(),
+                vectors: (vr, vi),
+            });
+        }
+        // At the zone centre `D` is real symmetric; the imaginary part is zero by construction
+        // and has already been antisymmetrised to exactly zero on the diagonal.
+        let null = self.translation_null_space();
+        let ndof = 3 * self.natoms();
+        let q = crate::hessian::complement_basis(&null, ndof);
+        let m = q.len();
+        let mut reduced = crate::linalg::Matrix::zeros(m, m);
+        for (r, qr) in q.iter().enumerate() {
+            for (c, qc) in q.iter().enumerate() {
+                let mut s = 0.0;
+                for (i, qri) in qr.iter().enumerate() {
+                    for (j, qcj) in qc.iter().enumerate() {
+                        s += qri * re[(i, j)] * qcj;
+                    }
+                }
+                reduced[(r, c)] = s;
+            }
+        }
+        for i in 0..m {
+            for j in 0..i {
+                let v = 0.5 * (reduced[(i, j)] + reduced[(j, i)]);
+                reduced[(i, j)] = v;
+                reduced[(j, i)] = v;
+            }
+        }
+        let (vals, vecs) = crate::linalg::symmetric_eigen(&reduced)?;
+
+        // Frequencies and vectors together, so the sort below cannot separate them. The
+        // rigid-body null vectors are the zero modes and are already orthonormal; the rest come
+        // back from the complement as `Q v`.
+        let mut modes: Vec<(f64, Vec<f64>)> = Vec::with_capacity(ndof);
+        for n in &null {
+            modes.push((0.0, n.clone()));
+        }
+        for (k, lambda) in vals.iter().enumerate() {
+            let mut v = vec![0.0; ndof];
+            for (r, qr) in q.iter().enumerate() {
+                let c = vecs[(r, k)];
+                for (i, qri) in qr.iter().enumerate() {
+                    v[i] += c * qri;
+                }
+            }
+            modes.push((eigenvalue_to_cm(*lambda), v));
+        }
+        modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut vr = crate::linalg::Matrix::zeros(ndof, ndof);
+        let vi = crate::linalg::Matrix::zeros(ndof, ndof);
+        let mut out = Vec::with_capacity(ndof);
+        for (col, (f, v)) in modes.into_iter().enumerate() {
+            out.push(f);
+            for (i, x) in v.into_iter().enumerate() {
+                vr[(i, col)] = x;
+            }
+        }
+        // Real at the zone centre: `D(0)` is real symmetric, which is why the projection above
+        // is done on the real part alone.
+        Ok(SampledModes {
+            frequencies_cm: out,
+            vectors: (vr, vi),
+        })
     }
 
     /// Frequencies along a path of `q` points.
     pub fn band_structure(&self, path: &[[f64; 3]]) -> Result<Vec<Vec<f64>>> {
         path.iter().map(|q| self.frequencies_cm(*q)).collect()
     }
+}
+
+/// What [`ForceConstants::modes`] returns: a spectrum and the motions that go with it.
+#[derive(Clone, Debug)]
+pub struct SampledModes {
+    /// Ascending, in cm⁻¹, with imaginary modes carried as negative numbers.
+    pub frequencies_cm: Vec<f64>,
+    /// Mass-weighted polarization vectors, one **column** per mode, as `(Re, Im)`.
+    pub vectors: (crate::linalg::Matrix, crate::linalg::Matrix),
 }
 
 /// Convert a mass-weighted eigenvalue (eV/(Bohr²·amu)) to cm⁻¹, keeping the sign
@@ -398,28 +547,99 @@ pub fn force_constants_sampled(
         }
     }
 
+    let numbers: Vec<u8> = molecule.atoms.iter().map(|at| at.z).collect();
     let mut fc = ForceConstants {
-        numbers: molecule.atoms.iter().map(|at| at.z).collect(),
+        masses: atomic_masses(params, &numbers)?,
+        numbers,
         cell: *cell,
         supercell: n_rep,
         blocks,
+        acoustic_sum_rule_imposed: false,
     };
     fc.enforce_acoustic_sum_rule();
     Ok(fc)
 }
 
-/// Zero-point energy (eV per cell) from frequencies on a `q` mesh.
-pub fn zero_point_energy(fc: &ForceConstants, mesh: &crate::pbc::KMesh) -> Result<f64> {
+/// How many imaginary branches the thermodynamic sums had to skip, and the worst of them.
+///
+/// The harmonic partition function is undefined for an imaginary mode — `ln(1 − e^{−ħω/kT})`
+/// has no real value — so every code drops them, and this one did too, silently. That turns
+/// "this structure is not a minimum" into a plausible-looking zero-point energy. The count
+/// travels with the number now, and reaches the API and both CLIs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkippedModes {
+    /// Branches with `ω < 0`, summed with their `q`-point weights as a fraction of all
+    /// branches; `0.0` for a stable structure.
+    pub fraction: f64,
+    /// The most negative frequency encountered, in cm⁻¹ (`0.0` when there are none).
+    pub worst_cm: f64,
+    /// Plain count over the sampled `q` points, unweighted.
+    pub count: usize,
+}
+
+impl SkippedModes {
+    fn see(&mut self, f: f64, weight: f64, per_q: f64) {
+        if f < 0.0 {
+            self.fraction += weight * per_q;
+            self.worst_cm = self.worst_cm.min(f);
+            self.count += 1;
+        }
+    }
+}
+
+/// Zero-point energy (eV per cell) from frequencies on a `q` mesh, and what it skipped.
+pub fn zero_point_energy_reported(
+    fc: &ForceConstants,
+    mesh: &crate::pbc::KMesh,
+) -> Result<(f64, SkippedModes)> {
     let mut zpe = 0.0;
+    let mut skipped = SkippedModes::default();
+    let per_q = 1.0 / (3.0 * fc.natoms() as f64).max(1.0);
     for k in &mesh.points {
-        let freqs = fc.frequencies_cm(k.frac)?;
-        for f in freqs {
+        for f in fc.frequencies_cm(k.frac)? {
+            skipped.see(f, k.weight, per_q);
             if f > 0.0 {
                 zpe += 0.5 * k.weight * f * CM_TO_EV;
             }
         }
     }
-    Ok(zpe)
+    Ok((zpe, skipped))
+}
+
+/// Zero-point energy (eV per cell) from frequencies on a `q` mesh.
+pub fn zero_point_energy(fc: &ForceConstants, mesh: &crate::pbc::KMesh) -> Result<f64> {
+    Ok(zero_point_energy_reported(fc, mesh)?.0)
+}
+
+/// Harmonic vibrational free energy (eV per cell) at `t_kelvin`, and what it skipped.
+pub fn vibrational_free_energy_reported(
+    fc: &ForceConstants,
+    mesh: &crate::pbc::KMesh,
+    t_kelvin: f64,
+) -> Result<(f64, SkippedModes)> {
+    const KB_EV: f64 = 8.617_333_262e-5;
+    let mut f_total = 0.0;
+    let mut skipped = SkippedModes::default();
+    let per_q = 1.0 / (3.0 * fc.natoms() as f64).max(1.0);
+    for k in &mesh.points {
+        for f in fc.frequencies_cm(k.frac)? {
+            skipped.see(f, k.weight, per_q);
+            if f <= 0.0 {
+                continue;
+            }
+            let e = f * CM_TO_EV;
+            f_total += k.weight * 0.5 * e;
+            if t_kelvin > 0.0 {
+                let x = e / (KB_EV * t_kelvin);
+                // `ħω/kT > 60` makes `e^{−x}` underflow the log; the term is then zero to
+                // machine precision. An overflow guard, not a mode filter.
+                if x < 60.0 {
+                    f_total += k.weight * KB_EV * t_kelvin * (1.0 - (-x).exp()).ln();
+                }
+            }
+        }
+    }
+    Ok((f_total, skipped))
 }
 
 /// Harmonic vibrational free energy (eV per cell) at temperature `t_kelvin`.
@@ -428,44 +648,39 @@ pub fn vibrational_free_energy(
     mesh: &crate::pbc::KMesh,
     t_kelvin: f64,
 ) -> Result<f64> {
-    const KB_EV: f64 = 8.617_333_262e-5;
-    let mut f_total = 0.0;
-    for k in &mesh.points {
-        for f in fc.frequencies_cm(k.frac)? {
-            if f <= 0.0 {
-                continue;
-            }
-            let e = f * CM_TO_EV;
-            f_total += k.weight * 0.5 * e;
-            if t_kelvin > 0.0 {
-                let x = e / (KB_EV * t_kelvin);
-                if x < 60.0 {
-                    f_total += k.weight * KB_EV * t_kelvin * (1.0 - (-x).exp()).ln();
-                }
-            }
-        }
-    }
-    Ok(f_total)
+    Ok(vibrational_free_energy_reported(fc, mesh, t_kelvin)?.0)
 }
 
 /// One wavenumber in eV.
 const CM_TO_EV: f64 = 1.239_841_984e-4;
 
-/// Frequencies at Γ from an already-computed set of force constants, with a
-/// check that the three acoustic modes really are zero.
+/// How far the acoustic modes at Γ are from zero, **before** they are projected out.
+///
+/// `frequencies_cm` reports them as exactly `0.0`, because they are zero analytically and
+/// what an eigensolver returns for them is roundoff. This is the diagnostic that says whether
+/// they deserved to be: it is the Rayleigh quotient `tᵀ D(0) t` on each of the three
+/// normalized mass-weighted translations, converted to cm⁻¹ — the acoustic frequency an
+/// unprojected diagonalization would have found, and a direct measure of how well
+/// `Σ_{b,T} Φ(T) = 0` actually holds.
+///
+/// It used to be "the largest of the `dimensionality()` frequencies smallest in magnitude",
+/// which identified the acoustic branches by size. That is the same guess this release
+/// removes elsewhere, and it also under-counted: a wire and a slab have three acoustic
+/// branches, not one and two — a uniform translation changes no distance whichever way it
+/// points.
 pub fn acoustic_residual_cm(fc: &ForceConstants) -> Result<f64> {
-    let freqs = fc.frequencies_cm([0.0; 3])?;
-    let periodic = fc.cell.dimensionality();
-    let mut sorted = freqs;
-    sorted.sort_by(|a, b| {
-        a.abs()
-            .partial_cmp(&b.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Ok(sorted
-        .iter()
-        .take(periodic.max(1))
-        .fold(0.0_f64, |m, f| m.max(f.abs())))
+    let (re, _im) = fc.dynamical_matrix([0.0; 3]);
+    let mut worst = 0.0_f64;
+    for t in fc.translation_null_space() {
+        let mut rayleigh = 0.0;
+        for (i, ti) in t.iter().enumerate() {
+            for (j, tj) in t.iter().enumerate() {
+                rayleigh += ti * re[(i, j)] * tj;
+            }
+        }
+        worst = worst.max(eigenvalue_to_cm(rayleigh).abs());
+    }
+    Ok(worst)
 }
 
 /// The ingredients of the non-analytic LO–TO term: Born effective charges and `ε∞`.
@@ -593,11 +808,7 @@ impl ForceConstants {
             .collect();
 
         let (mut re, im) = self.dynamical_matrix([0.0; 3]);
-        let inv_sqrt_m: Vec<f64> = self
-            .numbers
-            .iter()
-            .map(|z| 1.0 / atomic_mass(*z).sqrt())
-            .collect();
+        let inv_sqrt_m: Vec<f64> = self.masses.iter().map(|m| 1.0 / m.sqrt()).collect();
         // `e²/Bohr` is one Hartree, so `4π/Ω` in Bohr⁻³ against `e²` lands in Hartree/Bohr²;
         // `PM6_EV` takes it to the eV/Bohr² the force constants are in.
         let prefactor =
@@ -657,11 +868,21 @@ mod lo_to_tests {
             phi[(i, i)] = k;
         }
         ForceConstants {
+            masses: test_masses(&numbers),
             numbers,
             cell,
             supercell: [1, 1, 1],
             blocks: vec![([0, 0, 0], phi)],
+            // Hand-built, so the sum rule holds (`bound_pair`) or does not (`einstein`) as an
+            // analytic fact about the fixture; either way nothing is projected out.
+            acoustic_sum_rule_imposed: false,
         }
+    }
+
+    /// Masses from the standard parameter set, for the hand-built fixtures above.
+    fn test_masses(numbers: &[u8]) -> Vec<f64> {
+        let params = Pm6Parameters::standard().unwrap();
+        atomic_masses(&params, numbers).unwrap()
     }
 
     /// A force-constant set that obeys the acoustic sum rule: `Φ = k(2δ_ab − 1)δ_αβ`.
@@ -681,10 +902,14 @@ mod lo_to_tests {
             }
         }
         ForceConstants {
+            masses: test_masses(&numbers),
             numbers,
             cell,
             supercell: [1, 1, 1],
             blocks: vec![([0, 0, 0], phi)],
+            // Hand-built, so the sum rule holds (`bound_pair`) or does not (`einstein`) as an
+            // analytic fact about the fixture; either way nothing is projected out.
+            acoustic_sum_rule_imposed: false,
         }
     }
 
@@ -769,7 +994,8 @@ mod lo_to_tests {
             eps_inf: diag(eps),
         };
 
-        let (m_h, m_f) = (atomic_mass(1), atomic_mass(9));
+        let m = test_masses(&[1, 9]);
+        let (m_h, m_f) = (m[0], m[1]);
         // The 2×2 block along the field direction, built here from scratch.
         let pre = 4.0 * std::f64::consts::PI / cell.volume() * crate::constants::PM6_EV / eps;
         let d00 = k / m_h + pre * z * z / m_h;
@@ -868,6 +1094,10 @@ mod lo_to_tests {
         let (mol, cell) = polar_cell();
         let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [2, 1, 1], true));
         opts.scf = crate::hessian::tighten_scf_for_hessian(&crate::scf::Pm6Options::default());
+        // The question here is whether `D(q)` contains the long-range term at all, which is a
+        // difference between two runs on the *same* mesh. Zone convergence would cancel out of
+        // it even if the mesh were dense, so a coarse one is the right choice and says so.
+        opts.allow_undersampled_cell = true;
 
         let with = DfptOptions {
             long_range: LongRange::Auto,

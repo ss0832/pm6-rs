@@ -138,6 +138,15 @@ pub fn pair_core_energy_scalar<S: Scalar>(
         // MOPAC generic PM6 fallback for an unparameterized pair
         // (ccrep.F90:156-183): enuclr = |scale*enuc| + enuc.
         let is_lanthanide = (57..=71).contains(&zi) || (57..=71).contains(&zj);
+        // 3.0, **not** the sparkle's own `alp`.
+        //
+        // `alp` is in the sparkle parameter file and differs element by element (La 2.0955,
+        // Gd 2.1346), so using it here looks like the obvious fix for the lanthanide rows of
+        // the oracle. It is not: substituted in, GdF₃ moves from 2.8 kcal/mol off MOPAC to
+        // **891**, and every other sparkle by a comparable amount. Whatever MOPAC does with
+        // `alp`, it is not the decay rate of this term, and the constant reproduces the
+        // core-core exactly. The residual sparkle disagreement is electronic — see the
+        // lanthanide group in `tests/mopac_oracle.rs`.
         let rate = if is_lanthanide { 3.0 } else { 2.18 };
         let scale = (s * -rate).exp() * 10.0;
         gab * (scale + 1.0) * zz

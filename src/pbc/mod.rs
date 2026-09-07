@@ -48,6 +48,7 @@ pub mod kgradient;
 pub mod kpoints;
 pub mod kscf;
 pub mod phonon;
+pub mod relax;
 pub mod response;
 pub mod scf;
 
@@ -70,5 +71,6 @@ pub use kgradient::{kpoint_gradient, KpointGradient};
 pub use kpoints::{KMesh, KPoint};
 pub use kscf::{run_pm6_kpoints, KpointOptions, KpointResult, RealSpaceBlocks, Smearing};
 pub use phonon::{force_constants, ForceConstants, LoToTerm};
+pub use relax::{relax_periodic, PeriodicRelaxResult, RelaxMode, RelaxOptions};
 pub use response::{born_charge_sum_rule, born_charges, polarizability, polarizability_asymmetry};
 pub use scf::{run_pm6_periodic, PeriodicOptions, PeriodicResult};

@@ -431,6 +431,7 @@ class PM6(Calculator):
         qpoints=None,
         temperature_k: float = 298.15,
         displacement_bohr: float = 0.01,
+        eigenvectors: bool = False,
     ):
         """Phonon frequencies (cm⁻¹) at each requested ``q``, plus thermodynamics.
 
@@ -440,6 +441,12 @@ class PM6(Calculator):
         only when that is small, and a value near 1 means the supercell is too
         small and the branches between commensurate points are not to be
         believed.
+
+        ``eigenvectors=True`` adds ``eigenvectors_real`` / ``eigenvectors_imag``,
+        the mass-weighted polarization vectors with one **column** per mode,
+        indexed ``[q][row][mode]`` — the same shape :meth:`get_phonons_dfpt`
+        returns. New in 0.2.6; this route returned frequencies only before, so
+        animating a supercell mode meant going through DFPT.
         """
         atoms = self._resolve(atoms)
         cell, pbc = self._cell_args(atoms)
@@ -453,6 +460,9 @@ class PM6(Calculator):
             None if qpoints is None else tuple(tuple(float(x) for x in q) for q in qpoints),
             float(temperature_k),
             float(displacement_bohr),
+            # Part of the cache key: a cached frequencies-only result must not be
+            # handed back to a caller who asked for the vectors too.
+            bool(eigenvectors),
         )
         return self._cached(atoms, key, lambda: native.phonons(
             atoms.get_atomic_numbers(),
@@ -469,6 +479,7 @@ class PM6(Calculator):
             displacement_bohr=float(displacement_bohr),
             temperature_k=float(temperature_k),
             allow_undersampled_cell=self.allow_undersampled_cell,
+            eigenvectors=bool(eigenvectors),
         ))
 
     def get_phonons_dfpt(
@@ -530,22 +541,48 @@ class PM6(Calculator):
             mixing=float(mixing),
         ))
 
-    def optimize(self, atoms=None):
+    def optimize(self, atoms=None, relax: str = "ions", cell_mask=None):
         """L-BFGS geometry optimization on the analytic gradient; updates ``atoms``.
 
-        ASE has its own optimizers and they are usually the better choice — they can
-        relax a cell, apply constraints and write trajectories. This exists so the ASE
-        surface is not missing something the native one has, and because the built-in
-        optimizer works directly on the analytic gradient with no ASE round trip.
+        ASE has its own optimizers and they are often the better choice — they apply
+        constraints and write trajectories. This exists so the ASE surface is not missing
+        something the native one has, and because it works directly on the analytic
+        gradient and stress with no ASE round trip.
+
+        For a **periodic** system, ``relax`` is ``"ions"`` (default; the lattice is held),
+        ``"cell"`` or ``"all"``, and ``cell_mask`` is six booleans in ASE's Voigt order —
+        the same meaning ``FrechetCellFilter(mask=...)`` gives them. The lattice is updated
+        on ``atoms`` along with the positions.
+
+        Returns the native result dict, which for a periodic run includes
+        ``cutoff_shell_crossed``: the periodic energy is discontinuous in the lattice
+        parameter, and that flag says whether the relaxation walked over a step.
         """
         atoms = self._resolve(atoms)
-        cell, _ = self._cell_args(atoms)
-        if cell is not None:
-            raise NotImplementedError(
-                "periodic relaxation is not exposed here; wrap this calculator in ASE's "
-                "FrechetCellFilter or StrainFilter, which is what it is for"
-            )
-        res = native.optimize(*self._args(atoms), **self._field())
+        cell, pbc = self._cell_args(atoms)
+        if cell is None:
+            res = native.optimize(*self._args(atoms), **self._field())
+            atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
+            self.reset()
+            return res
+        res = native.relax_cell(
+            atoms.get_atomic_numbers(),
+            atoms.get_positions(),
+            cell,
+            pbc=pbc,
+            relax=relax,
+            cell_mask=cell_mask,
+            charge=self.charge,
+            multiplicity=self.multiplicity,
+            reference=self.reference,
+            method=self.method,
+            kpts=self.kpts,
+            smearing=self.smearing,
+            smearing_width_ev=self.smearing_width_ev,
+            charged_cell=self.charged_cell,
+            allow_undersampled_cell=self.allow_undersampled_cell,
+        )
+        atoms.set_cell(np.asarray(res["cell_angstrom"], dtype=float))
         atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
         self.reset()
         return res
@@ -563,23 +600,75 @@ class PM6(Calculator):
             lambda: native.orbitals(*self._args(atoms), **self._field()),
         )
 
-    def get_molden(self, atoms=None, vibrations: bool = False):
+    def get_stability(
+        self,
+        atoms=None,
+        follow: bool = False,
+        external: bool = False,
+        max_follows: int = 4,
+    ):
+        """SCF stability analysis: is the converged solution a minimum, or a saddle?
+
+        An SCF iteration finds a *stationary* point with respect to occupied-virtual
+        orbital rotations and cannot tell a minimum from a saddle. This diagonalizes the
+        orbital Hessian and returns the lowest curvature ``d2E/dt2`` along a real
+        rotation: positive is a minimum, negative a saddle.
+
+        ``follow=True`` rotates along the downhill direction and re-converges, keeping the
+        result only when it lands somewhere lower. ``external=True`` adds the triplet
+        (RHF->UHF) channel and, with ``follow``, will switch to an unrestricted reference
+        when that is lower -- recorded in ``switched_to_uhf`` and ``warnings``, since an
+        unrestricted energy is not comparable with a restricted one.
+
+        **This does not change what the calculator reports.** ``get_potential_energy`` and
+        the rest still come from the plain SCF; this is a separate question asked about it.
+        To *use* a repaired solution, take ``energy_ev`` from what this returns.
+
+        Periodic systems are not supported -- the analysis is molecular.
+
+        See :func:`pm6_rs.native.stability` for the full key list.
+        """
+        atoms = self._resolve(atoms)
+        if getattr(atoms, "pbc", None) is not None and any(atoms.pbc):
+            raise NotImplementedError(
+                "stability analysis is molecular; a periodic cell has no occupied-virtual "
+                "rotation space of this kind"
+            )
+        return self._cached(
+            atoms,
+            ("stability", bool(follow), bool(external), int(max_follows)),
+            lambda: native.stability(
+                *self._args(atoms),
+                follow=bool(follow),
+                external=bool(external),
+                max_follows=int(max_follows),
+                **self._field(),
+            ),
+        )
+
+    def get_molden(self, atoms=None, vibrations: bool = False, basis: str = "gto",
+                   primitives: int = 6):
         """The wavefunction as a molden-format string.
 
         ``vibrations=True`` appends the normal modes, which costs an analytic Hessian.
+        ``basis`` is ``"gto"`` (default; readable by Jmol/Avogadro/VMD and able to carry a
+        d shell) or ``"sto"`` (the exact Slater primitives, which cannot represent d).
         """
         atoms = self._resolve(atoms)
         return self._cached(
             atoms,
-            ("molden", bool(vibrations)),
+            ("molden", bool(vibrations), str(basis), int(primitives)),
             lambda: native.molden(
-                *self._args(atoms), vibrations=bool(vibrations), **self._field()
+                *self._args(atoms), vibrations=bool(vibrations),
+                basis=str(basis), primitives=int(primitives), **self._field()
             ),
         )
 
-    def write_molden(self, path, atoms=None, vibrations: bool = False):
+    def write_molden(self, path, atoms=None, vibrations: bool = False, basis: str = "gto",
+                     primitives: int = 6):
         """:meth:`get_molden` straight to a file, in UTF-8 rather than the locale codepage."""
-        text = self.get_molden(atoms=atoms, vibrations=vibrations)
+        text = self.get_molden(atoms=atoms, vibrations=vibrations, basis=basis,
+                               primitives=primitives)
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         return path

@@ -19,9 +19,20 @@ from the same release (`tools/extract_pm6_params.py`).
   (CPHF/UCPHF) in the occupied–virtual MO subspace; harmonic frequencies.
 - **L-BFGS geometry optimization** and a **P-RFO transition-state optimizer**.
 - **Properties**: Mulliken charges, dipole (point-charge, s–p **and** p–d channels),
-  HOMO/LUMO per spin and overall, molecular orbital energies and coefficients (both
-  spins), molden export (s/p elements; a d shell is not representable in Molden's
-  `[STO]` primitive form and is refused).
+  HOMO/LUMO per spin and overall, molecular orbital energies, coefficients and AO labels
+  (both spins), molden export.
+
+  Molden writes `[GTO]` by default (0.2.6) — an STO-nG expansion of PM6's own Slater
+  functions, computed rather than tabulated, with the achieved overlap against the exact
+  Slater function reported (≥ 0.9995 at six primitives). This is what Jmol, Avogadro and VMD
+  read, where they ignore `[STO]` entirely, and it is the only form that can carry a **d
+  shell** (written with `[5D]` in Molden's ordering). `[STO]` remains available and still
+  refuses d, because a `[STO]` line is a single Cartesian monomial and two of the five real d
+  functions are sums of monomials.
+
+  The `[MO]` coefficients are transformed by `S^{−1/2}`, so they belong to the basis the file
+  declares: NDDO works in an implicitly orthogonalized basis and the two differ. `C^T S C = I`
+  to 1e-15, where the untransformed coefficients are off by 0.57.
 - **Uniform external electric field** (new in 0.2.1): energy, analytic gradient and
   analytic Hessian, RHF and UHF, dense and divide-and-conquer. `E = −µ·F`, field in
   V/Å. Molecular only — a periodic cell is refused, not ignored.
@@ -50,6 +61,14 @@ from the same release (`tools/extract_pm6_params.py`).
   electronic entropy term, the free energy and the `E₀` extrapolation.
 - **Analytic gradient** and **analytic stress** (all six Voigt components) at Γ
   and at k, including the strain derivative of the Ewald and charged-cell terms.
+- **Geometry relaxation** of a periodic system (new in 0.2.6): ions, lattice, or both, driven
+  by that stress. Ions move in fractional coordinates so they ride with the lattice; the
+  lattice moves through a symmetric strain, with a six-component Voigt mask so "relax the c
+  axis only" is expressible. Convergence is on the largest force **and** the largest stress
+  component. Polyethylene relaxes to `c = 2.5361 Å` from starting points of 2.45 and 2.65 Å
+  (5e-3 Å apart), against ASE's `FrechetCellFilter` at 2.529 and experiment at 2.53. ASE's
+  filters remain a perfectly good alternative; this exists so the stress the crate already
+  computes can be used without one.
 - **Analytic Hessian** at Γ (periodic CPHF) and at k (complex CPHF, `q = 0`).
 - **Charged cells** in every dimension, with `ChargedCellCorrection`:
   `Background` (neutralising jellium), `MakovPayne` (3D monopole + quadrupole),
@@ -140,8 +159,72 @@ from the same release (`tools/extract_pm6_params.py`).
 
 - Hamiltonians other than PM6.
 - Charge models and atom typing that are not part of PM6.
+- **The real→complex branch of SCF stability.** `pm6_rs::stability` covers three of the four
+  Seeger–Pople channels — singlet-real (RHF→RHF), triplet-real (RHF→UHF), and UHF internal. The
+  fourth needs `A − B` and is not implemented; the orbitals here are real throughout.
 
 ## Limitations — what is *not* there, stated plainly
+
+- **Perturbation-theory phonons are wrong on a cell containing a d shell.** Found in 0.2.6 and
+  not fixed there; it is what remains after four defects in the same area were fixed.
+  `bare_perturbation` — the derivative Fock the response is driven by — disagrees with a finite
+  difference of the SCF's own Fock builder by **90% of the term** on a Na p × Cl d(z²) element.
+  Same rocksalt structure, same mesh, only the shell moving:
+
+  | cell | d shell | `bare_perturbation` vs the FD Fock derivative | Γ spectrum vs `periodic_hessian` |
+  |---|---|---|---|
+  | NaF | no | 8.7e-8 of 1.25 eV/Bohr | 0.0000 cm⁻¹ split |
+  | NaCl | on Cl | 3.66e-1 of 4.09e-1 eV/Bohr | 1.30 cm⁻¹ |
+  | LiCl | on Cl | — | 1.80 cm⁻¹ |
+  | SrTiO₃ | on Ti | — | 44.8 cm⁻¹, every 3-fold degeneracy broken 1+2 |
+
+  Not a convergence artefact (unchanged over four decades of response tolerance and over meshes
+  of 6, 8 and 10) and not Born–von Kármán aliasing (unchanged as the integral cutoff's reach
+  goes from 5.5 to 2.2 lattice vectors at fixed mesh and geometry). Cells with no d shell are
+  exact: LiH rocksalt agrees to **3.9e-9 eV/Bohr²**, ZnS zinc blende to 0.0014 cm⁻¹, and
+  polyethylene and an H–F chain to ~1 cm⁻¹ of the analytic reference's own noise.
+
+  **The blast radius is bounded.** `tests/d_element_derivatives.rs` pins the *molecular*
+  analytic Hessian against finite differences of its own gradient — 4.0e-8 on H₂S, 1.4e-6 on
+  CH₃Cl, 1.0e-6 on ZnCl₂ — so the shared pair-derivative machinery is right and the molecular
+  path is unaffected. `periodic_hessian` is unaffected for the same reason: it differences the
+  Fock builder rather than differentiating it.
+
+  **For a periodic cell containing Si, P, S, Cl, Br, I, Zn, Cd, Hg or a transition metal, prefer
+  `periodic_hessian` at Γ and the supercell route elsewhere.** For everything else the
+  perturbation theory reproduces both its own supercell at `q = ½` (0.000 cm⁻¹, 9 of 9
+  symmetry-required degeneracies) and the analytic Hessian at Γ.
+
+- **The analytic k-point response needs integer occupations, and now says so.** `kpoint_hessian`,
+  the clamped-ion polarizability, `ε∞` and the Born charges all sort bands into occupied and
+  virtual **by index**, which is the coupled-perturbed problem for an insulator and a different
+  problem for a metal. A band crossing was already refused; a partially filled band that stays
+  the highest at every `k` was not, and the response came back looking ordinary. 0.2.6 checks
+  the occupations the SCF actually produced and refuses with the offending band and `k`-point
+  named. The test is on the *occupations*, not on whether smearing was requested — a smeared run
+  on a gapped cell fills integrally and is accepted. `phonons_dfpt` has no such restriction: its
+  occupation difference quotient carries the Fermi-surface terms and its derivative limit covers
+  the degenerate ones, so that is where a metal should go.
+
+- **The LO–TO term at `q = 0`** is the non-analytic term and has no value at the point; what
+  `D(0)` carries is the analytic (transverse) part, which is what the reciprocal sum's exclusion
+  of `G + q = 0` produces. For the directional limit use
+  `ForceConstants::frequencies_at_gamma_along`, which takes `q̂` explicitly and builds the term
+  from Born charges and `ε∞` rather than bare point charges.
+
+- **A periodic SCF can fail to converge, and says which way.** Three measured shapes, each
+  reported with numbers rather than a ratio-to-tolerance: silicon on a 6×6×6 mesh is *stiff*
+  (residual × 0.9937 per step, no charge sloshing, not metallic) and still misses tolerance at
+  4000 iterations because the decay is punctuated; zinc-blende ZnS is *level crossing* and a
+  0.2 eV smearing width takes it from 224 iterations to 25; rocksalt NaCl genuinely *sloshes*
+  (1.1 electrons, 12 eV of `µ`) and converges anyway. There is no Kerker-style preconditioner,
+  which is the standard answer to the first.
+
+- **Cell relaxation walks over the lattice-parameter discontinuity.** The integral sum runs to
+  a fixed radius, so the energy steps when a shell of images crosses it (0.517 eV on cubic
+  SrTiO₃). `relax_periodic` reports `cutoff_shell_crossed` rather than smoothing it; a stalled
+  relaxation with a large residual stress and a crossed shell has stalled on the step. The fix
+  is a tapered cutoff, which changes every periodic number in the library.
 
 - **A metallic cell has no independent validation.** The occupation machinery a metal
   needs is in place — the SCF's own chemical potential, the degenerate limit of the
@@ -205,6 +288,10 @@ from the same release (`tools/extract_pm6_params.py`).
 | H₂O, H₂CO | `∂µ/∂R` three ways (CPHF, FD-dipole, `∂g/∂F`) | ≤ 4.4e-8 e |
 | H₂O, H₂CO | APT charge sum rule `Σ_A APT_A = q·1` | ≤ 1e-6 e |
 | H₂O | `∂µ/∂Q` vs displacement along the normal mode | ≤ 1e-5 e·amu^−½ |
+| H₂O, H₂S, CH₃·, O(³P), H₂ | orbital Hessian `A[U]` vs FD of `E` under `C→C exp(tκ)` | ≤ 1e-6 relative; singlet, triplet **and** UHF |
+| H₄ (square) | stability: saddle → minimum by following the eigenvector | −4.636 → +4.628 eV, 0.580 eV lower |
+| H₂ at 2.4 Å | singlet vs triplet channel | +39.40 eV stable / −31.86 eV unstable; UHF switch 3.561 eV lower |
+| CH₃·, broken-symmetry H₂ | `⟨S²⟩` | 0.7541 vs exact 0.75; 0.9889 vs exact 0 |
 | H₂O | IR frequencies vs MOPAC `FORCE` | ≤ 0.12 cm⁻¹ |
 | CH₃· (UHF doublet) | ΔH_f | ≤ 1.4e-7 kcal/mol |
 | H₂O | analytic gradient | ≤ 0.003 kcal/mol/Å vs MOPAC; ≤ 1e-4 eV/Bohr vs FD |

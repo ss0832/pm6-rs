@@ -185,19 +185,128 @@ def optimize(
     multiplicity: int = 1,
     reference: str = "auto",
     method: str = "pm6",
+    max_iter: int = 200,
+    gtol: float = 1.0e-3,
+    history: int = 8,
     electric_field: Sequence[float] | None = None,
+    dc=None,
     scf: dict | None = None,
+    stability_every: int = 0,
 ) -> dict:
     """L-BFGS geometry optimization on the analytic PM6 gradient.
 
+    ``gtol`` is on the largest gradient component in eV/Bohr; ``history`` is the
+    L-BFGS memory depth. These were fixed at their defaults before 0.2.6.
+
+    ``dc={...}`` relaxes on the divide-and-conquer energy and its analytic gradient
+    instead of the dense ones — which a system large enough to want divide-and-conquer
+    is exactly a system one wants to relax. Before 0.2.6 the two could not be combined
+    at any level. The **same** L-BFGS runs either way; only the evaluation differs.
+
+    For a **periodic** system use :func:`relax_cell`, which also relaxes the lattice.
+
     Coordinates in **Ångström**. Returns ``positions_angstrom``,
-    ``energy_hartree``, ``heat_of_formation_kcal``, ``converged``, ``iterations``.
+    ``energy_hartree``, ``energy_ev``, ``heat_of_formation_kcal``,
+    ``max_gradient_ev_per_bohr``, ``converged``, ``iterations``, ``engine``.
+
+    ``stability_every=n`` runs an SCF stability analysis every ``n`` energy
+    evaluations (``0``, the default, runs none) and adds
+    ``stability_curvature_ev``, ``stability_stable``, ``stability_converged`` and
+    ``stability_unstable_checks``. It **reports**; it does not repair. Swapping to a
+    lower SCF solution part-way through moves the energy surface discontinuously
+    under the L-BFGS history and line search, so the repair belongs before the
+    optimization — see :func:`stability` with ``follow=True``.
     """
     n, p = _as_lists(numbers, positions)
     return _native.optimize(
         n, p, float(charge), int(multiplicity), str(reference), str(method),
+        int(max_iter), float(gtol), int(history),
+        electric_field=_as_field(electric_field),
+        dc=dc,
+        scf=scf,
+        stability_every=int(stability_every),
+    )
+
+
+def stability(
+    numbers: Sequence[int],
+    positions,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = "pm6",
+    electric_field: Sequence[float] | None = None,
+    scf: dict | None = None,
+    follow: bool = False,
+    external: bool = False,
+    max_follows: int = 4,
+    tolerance: float = 1.0e-6,
+    max_iterations: int = 60,
+    negative_threshold: float = 1.0e-4,
+) -> dict:
+    """SCF stability analysis: is the converged solution a minimum, or a saddle?
+
+    An SCF iteration finds a *stationary* point of the energy with respect to
+    occupied-virtual orbital rotations, and has no way to tell a minimum from a
+    saddle. Where several solutions lie within a few eV -- an open-shell transition
+    metal is the standard case -- which one it lands in is decided by the initial
+    guess and the mixer rather than by the physics.
+
+    This diagonalizes the **orbital Hessian**, the same operator the coupled-perturbed
+    solver inverts, and returns its lowest eigenvalue scaled to the energy: the
+    curvature ``d2E/dt2`` along the softest real occupied-virtual rotation. Positive
+    is a minimum; negative is a saddle.
+
+    ``follow=True`` does something about it: rotate the orbitals along the downhill
+    direction, re-converge, and repeat up to ``max_follows`` times. A follow is kept
+    only when it lands somewhere **lower**, so this can never return a worse solution
+    than the plain SCF.
+
+    Three channels of the Seeger-Pople classification are available:
+
+    ===================  ==========================  ===========================
+    channel              rotation                    operator
+    ===================  ==========================  ===========================
+    singlet, real        RHF -> RHF                  ``A + B``, full ``G``
+    triplet, real        RHF -> UHF (alpha = -beta)  ``A + B``, exchange only
+    UHF internal         UHF -> UHF                  ``A + B``, both spin blocks
+    ===================  ==========================  ===========================
+
+    The first and third are what this returns by default, chosen by the reference the
+    SCF used. ``external=True`` adds the second (closed-shell input only) as
+    ``triplet_curvature_ev`` / ``triplet_stable``, and with ``follow=True`` will
+    **switch to an unrestricted reference** when that finds a lower solution.
+
+    A negative triplet curvature is ordinary rather than exceptional -- every stretched
+    bond has one, and it is the textbook failure of restricted Hartree-Fock to
+    dissociate, not a defect in the solution the SCF found. That is why ``external`` is
+    off by default, and why taking the switch is recorded in ``warnings`` and
+    ``switched_to_uhf``: an unrestricted energy is not comparable with a restricted one,
+    and the spin density is no longer zero. Check ``spin_contamination``.
+
+    The real->complex branch (which needs ``A - B``) is not implemented.
+
+    Nothing else in the library runs any of this unless asked: it is off by default.
+
+    Coordinates in **Angstrom**. Returns ``curvature_ev``, ``stable``, ``converged``
+    (whether the eigenvalue itself converged), ``iterations``, ``follows``,
+    ``lowered_ev``, ``switched_to_uhf``, ``warnings``, ``energy_ev``,
+    ``heat_of_formation_kcal``, ``charges`` and ``unrestricted``; plus
+    ``triplet_curvature_ev`` / ``triplet_stable`` when the external test ran, and
+    ``spin_squared`` / ``spin_squared_exact`` / ``spin_contamination`` whenever the
+    returned solution is unrestricted.
+    """
+    n, p = _as_lists(numbers, positions)
+    return _native.stability(
+        n, p, float(charge), int(multiplicity), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
+        follow=bool(follow),
+        external=bool(external),
+        max_follows=int(max_follows),
+        tolerance=float(tolerance),
+        max_iterations=int(max_iterations),
+        negative_threshold=float(negative_threshold),
     )
 
 
@@ -430,6 +539,79 @@ def stress(
     )
 
 
+def relax_cell(
+    numbers: Sequence[int],
+    positions,
+    cell,
+    pbc=(True, True, True),
+    relax: str = "ions",
+    cell_mask=None,
+    charge: float = 0.0,
+    multiplicity: int = 1,
+    reference: str = "auto",
+    method: str = "pm6",
+    kpts=None,
+    smearing: str | None = None,
+    smearing_width_ev: float = 0.01,
+    charged_cell: str = "background",
+    allow_undersampled_cell: bool = False,
+    max_iter: int = 200,
+    fmax: float = 1.0e-3,
+    smax: float = 1.0e-5,
+    scf: dict | None = None,
+) -> dict:
+    """Relax a periodic system: ions, lattice, or both.
+
+    ``relax`` is ``"ions"`` (default; the lattice is held fixed), ``"cell"`` or
+    ``"all"``. ``cell_mask`` is six booleans in ASE's Voigt order
+    (``xx, yy, zz, yz, xz, xy``) selecting which strain components may move --
+    ``[0, 0, 1, 0, 0, 0]`` relaxes the c axis alone. A non-periodic axis is masked
+    off whatever the caller asks for.
+
+    Ions move in **fractional** coordinates, so relaxing the lattice carries them
+    with it. Convergence is on the largest force **and**, when the lattice moves,
+    the largest stress component.
+
+    Returns ``positions_angstrom``, ``cell_angstrom``, ``energy_ev``,
+    ``max_force_ev_per_angstrom``, ``max_stress_ev_per_angstrom3``,
+    ``stress_voigt_ev_per_angstrom3``, ``converged``, ``iterations``, and
+    ``cutoff_shell_crossed``.
+
+    That last one is not decoration. The periodic energy is discontinuous in the
+    lattice parameter -- the integral sum runs to a fixed radius, so the energy
+    steps when a shell of images crosses it (0.517 eV on cubic SrTiO3, measured in
+    0.2.5) -- and a cell relaxation walks into that. ``cutoff_shell_crossed`` says
+    whether it happened during this run, so a stalled relaxation with a large
+    residual stress can be told apart from a converged one.
+
+    ASE's ``FrechetCellFilter`` remains a perfectly good alternative and is what
+    the README's polyethylene example uses; this exists so the analytic stress the
+    crate already computes can be used without one.
+    """
+    n, p = _as_lists(numbers, positions)
+    return _native.relax_cell(
+        n,
+        p,
+        _cell_list(cell),
+        tuple(bool(x) for x in pbc),
+        str(relax),
+        None if cell_mask is None else [bool(v) for v in cell_mask],
+        float(charge),
+        int(multiplicity),
+        str(reference),
+        str(method),
+        None if kpts is None else [int(k) for k in kpts],
+        smearing,
+        float(smearing_width_ev),
+        str(charged_cell),
+        bool(allow_undersampled_cell),
+        int(max_iter),
+        float(fmax),
+        float(smax),
+        scf=scf,
+    )
+
+
 def phonons(
     numbers: Sequence[int],
     positions,
@@ -445,6 +627,7 @@ def phonons(
     displacement_bohr: float = 0.01,
     temperature_k: float = 298.15,
     allow_undersampled_cell: bool = False,
+    eigenvectors: bool = False,
     scf: dict | None = None,
 ) -> dict:
     """Phonon frequencies (cm^-1) at each requested ``q``, plus thermodynamics.
@@ -453,6 +636,12 @@ def phonons(
     almost nothing beyond the first. ``decay_ratio`` in the result says how far
     the force constants have decayed at the supercell boundary; the interpolation
     between commensurate ``q`` is trustworthy only when it is small.
+
+    ``eigenvectors=True`` adds ``eigenvectors_real`` and ``eigenvectors_imag`` —
+    the mass-weighted polarization vectors, one **column** per mode, indexed
+    ``[q][row][mode]``, the same convention :func:`phonons_dfpt` uses. Off by
+    default because they are ``3N x 3N`` per ``q``; before 0.2.6 this route could
+    not return them at all.
     """
     n, p = _as_lists(numbers, positions)
     return _native.phonons(
@@ -470,6 +659,7 @@ def phonons(
         float(displacement_bohr),
         float(temperature_k),
         bool(allow_undersampled_cell),
+        bool(eigenvectors),
         scf=scf,
     )
 
@@ -726,25 +916,33 @@ def molden(
     electric_field: Sequence[float] | None = None,
     vibrations: bool = False,
     step: float = 1.0e-3,
+    basis: str = "gto",
+    primitives: int = 6,
+    raw_coefficients: bool = False,
     scf: dict | None = None,
 ) -> str:
     """The wavefunction as a molden-format string.
 
-    ``vibrations=True`` appends ``[FREQ]`` and ``[FR-NORM-COORD]``, which costs an
-    analytic Hessian — hence opt-in.
+    Writes ``[Atoms] Angs``, a basis block, and ``[MO]``. ``vibrations=True`` appends
+    ``[FREQ]``, ``[FR-COORD]`` and ``[FR-NORM-COORD]``, which costs an analytic Hessian
+    and is therefore opt-in.
 
-    Writes ``[Atoms] Angs``, ``[STO]`` and ``[MO]``. The PM6 valence basis really is
-    Slater-type, so ``[STO]`` represents it exactly and no Gaussian expansion is invented.
+    ``basis`` selects the block:
 
-    **A d-block element raises.** A Molden ``[STO]`` line is a single Cartesian monomial,
-    and two of the five real d functions are *sums* of monomials, so they cannot be
-    written as one line each. Emitting the file anyway would leave it with fewer basis
-    functions than orbital coefficients.
+    * ``"gto"`` (default) writes ``[GTO]``: an STO-``primitives``G expansion of PM6's own
+      Slater functions, computed rather than taken from a table. This is what other
+      viewers read -- Jmol, Avogadro and VMD ignore ``[STO]`` and show the geometry with
+      no orbitals -- and it is the only one that can represent a d shell, which is
+      written with ``[5D]`` in Molden's ordering.
+    * ``"sto"`` writes ``[STO]``: the exact Slater primitives. **Raises for a d-block
+      element**, because a ``[STO]`` line is a single Cartesian monomial and two of the
+      five real d functions are sums of monomials. Kept for a reader that wants the
+      exact primitives.
 
-    NDDO also assumes an orthonormal AO basis, so the coefficients are in an implicitly
-    orthogonalized basis while ``[STO]`` describes the raw, non-orthogonal Slater
-    functions a viewer draws. Shapes, nodes and symmetry are faithful; amplitudes in the
-    bonding region are approximate. That note is written into the file as well.
+    NDDO assumes an orthonormal AO basis, so its converged coefficients are not in the
+    basis the file lists; the two differ by ``S^-1/2``. That transformation is applied by
+    default, so ``C^T S C = I`` for the functions actually declared. ``raw_coefficients=True``
+    writes NDDO's own instead, which is what releases before 0.2.6 did.
     """
     n, p = _as_lists(numbers, positions)
     return _native.molden(
@@ -752,6 +950,9 @@ def molden(
         electric_field=_as_field(electric_field),
         vibrations=bool(vibrations),
         step=float(step),
+        basis=str(basis),
+        primitives=int(primitives),
+        raw_coefficients=bool(raw_coefficients),
         scf=scf,
     )
 

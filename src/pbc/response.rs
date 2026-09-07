@@ -322,9 +322,18 @@ mod tests {
                  means the leftover is not the images"
             );
         }
+        // A backstop under the exponent, not a second opinion on it: it exists so that a
+        // residual which happened to scale as `1/L³` while being *large* could not pass.
+        //
+        // It moved from `5e-5` to `1.5e-4` in 0.2.6, when the field response gained the
+        // long-range monopole channel it had been missing — the Madelung feedback of the image
+        // array on the response density. That term is image physics by construction, so it
+        // enlarges exactly the quantity this test calls "the leftover is the images": the
+        // residual went from 4.4e-5 to 6.2e-5 at 80 Bohr and the fitted exponent stayed at
+        // 3.00 and 3.01, which is the check that actually discriminates.
         let (_, smallest) = *swept.last().unwrap();
         assert!(
-            smallest < 5.0e-5,
+            smallest < 1.5e-4,
             "even in the largest box the two routes differ by {smallest:.3e} e"
         );
     }

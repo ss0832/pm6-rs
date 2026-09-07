@@ -21,7 +21,7 @@ use pm6_rs::params::Pm6Parameters;
 use pm6_rs::pbc::dfpt::{dynamical_matrix_dfpt, DfptOptions};
 use pm6_rs::pbc::kpoints::KMesh;
 use pm6_rs::pbc::kscf::KpointOptions;
-use pm6_rs::pbc::phonon::{atomic_mass, eigenvalue_to_cm, PhononSampling};
+use pm6_rs::pbc::phonon::{eigenvalue_to_cm, PhononSampling};
 use pm6_rs::pbc::Cell;
 use pm6_rs::scf::Reference;
 use pm6_rs::system::Molecule;
@@ -92,7 +92,6 @@ fn the_open_shell_response_reproduces_an_open_shell_supercell() {
     let (re, _im) = fc.dynamical_matrix([0.0, 0.0, 0.0]);
     let (vals, _) = pm6_rs::linalg::symmetric_eigen(&re).unwrap();
     let mut from_supercell: Vec<f64> = vals.into_iter().map(eigenvalue_to_cm).collect();
-    let _ = atomic_mass(1);
 
     from_dfpt.sort_by(f64::total_cmp);
     from_supercell.sort_by(f64::total_cmp);

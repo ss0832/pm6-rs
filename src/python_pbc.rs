@@ -723,16 +723,159 @@ pub fn stress(
     Ok(d.into())
 }
 
+/// Relax a periodic system: ions, lattice, or both.
+///
+/// `relax` is `"ions"` (the default — the lattice is held fixed), `"cell"` or `"all"`.
+/// `cell_mask` selects which of the six Voigt strain components may move, in ASE's
+/// `xx yy zz yz xz xy` order; a non-periodic axis is masked off regardless.
+#[pyfunction]
+#[pyo3(signature = (
+    numbers, positions, cell, pbc=(true, true, true), relax="ions", cell_mask=None,
+    charge=0.0, multiplicity=1, reference="auto", method="pm6", kpts=None,
+    smearing=None, smearing_width_ev=0.01, charged_cell="background",
+    allow_undersampled_cell=false, max_iter=200, fmax=1.0e-3, smax=1.0e-5, scf=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn relax_cell(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    cell: Vec<Vec<f64>>,
+    pbc: (bool, bool, bool),
+    relax: &str,
+    cell_mask: Option<Vec<bool>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    kpts: Option<Vec<usize>>,
+    smearing: Option<&str>,
+    smearing_width_ev: f64,
+    charged_cell: &str,
+    allow_undersampled_cell: bool,
+    max_iter: usize,
+    fmax: f64,
+    smax: f64,
+    scf: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyObject> {
+    use crate::pbc::relax::{relax_periodic, RelaxMode, RelaxOptions};
+
+    let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(err)?;
+    let scf_opts = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
+    let c = parse_cell_required(cell, pbc)?;
+    let kopts = kpoint_options(
+        &c,
+        scf_opts,
+        kpts,
+        smearing,
+        smearing_width_ev,
+        charged_cell,
+        allow_undersampled_cell,
+    )?;
+    let mode = match relax.to_ascii_lowercase().as_str() {
+        "ions" | "atoms" | "positions" => RelaxMode::Ions,
+        "cell" | "lattice" => RelaxMode::Cell,
+        "all" | "both" => RelaxMode::All,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "relax must be 'ions', 'cell' or 'all', got {other:?}"
+            )))
+        }
+    };
+    let mut mask = [true; 6];
+    if let Some(m) = cell_mask {
+        if m.len() != 6 {
+            return Err(PyValueError::new_err(
+                "cell_mask takes six flags, in Voigt order xx yy zz yz xz xy",
+            ));
+        }
+        mask.copy_from_slice(&m);
+    }
+    let opts = RelaxOptions {
+        mode,
+        max_iter,
+        fmax,
+        smax,
+        history: 8,
+        cell_mask: mask,
+    };
+    let out = relax_periodic(&mol, &params, &c, &kopts, &opts).map_err(err)?;
+
+    let coords: Vec<[f64; 3]> = out
+        .molecule
+        .atoms
+        .iter()
+        .map(|a| {
+            let p = a.position * BOHR_TO_ANGSTROM;
+            [p.x, p.y, p.z]
+        })
+        .collect();
+    let v = out.cell.vectors;
+    let d = PyDict::new(py);
+    d.set_item("positions_angstrom", coords)?;
+    d.set_item(
+        "cell_angstrom",
+        [
+            [
+                v.col[0].x * BOHR_TO_ANGSTROM,
+                v.col[0].y * BOHR_TO_ANGSTROM,
+                v.col[0].z * BOHR_TO_ANGSTROM,
+            ],
+            [
+                v.col[1].x * BOHR_TO_ANGSTROM,
+                v.col[1].y * BOHR_TO_ANGSTROM,
+                v.col[1].z * BOHR_TO_ANGSTROM,
+            ],
+            [
+                v.col[2].x * BOHR_TO_ANGSTROM,
+                v.col[2].y * BOHR_TO_ANGSTROM,
+                v.col[2].z * BOHR_TO_ANGSTROM,
+            ],
+        ],
+    )?;
+    d.set_item("energy_ev", out.scf.total_ev)?;
+    d.set_item("energy_hartree", out.scf.total_ev * EV_TO_HARTREE)?;
+    d.set_item("energy_per_atom_ev", out.scf.energy_per_atom_ev)?;
+    d.set_item("converged", out.converged)?;
+    d.set_item("iterations", out.iterations)?;
+    // eV/Bohr and eV/Bohr³ internally; report the boundary units the rest of the API uses.
+    d.set_item(
+        "max_force_ev_per_angstrom",
+        out.max_force / BOHR_TO_ANGSTROM,
+    )?;
+    d.set_item("max_stress_ev_per_angstrom3", {
+        let f = BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM;
+        out.max_stress / f
+    })?;
+    d.set_item("stress_voigt_ev_per_angstrom3", {
+        let f = BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM;
+        out.stress_voigt.map(|s| s / f)
+    })?;
+    // Not a warning that can be ignored: the periodic energy has a step in it wherever a
+    // shell of images crosses the integral cutoff, and this says the relaxation walked over
+    // one. See `pm6_rs::pbc::relax`.
+    d.set_item("cutoff_shell_crossed", out.cutoff_shell_crossed)?;
+    Ok(d.into())
+}
+
 /// Phonons of a periodic system from supercell force constants.
 ///
 /// Returns frequencies at each requested `q` (fractional reciprocal
 /// coordinates), in cm⁻¹, plus the thermodynamic quantities that follow.
+///
+/// `eigenvectors=True` adds the mass-weighted polarization vectors — what each mode actually
+/// moves — as `eigenvectors_real` / `eigenvectors_imag`, one **column** per mode, matching the
+/// convention `phonons_dfpt` uses. They are off by default because they are `3N × 3N` per `q`
+/// and most callers want a spectrum; before 0.2.6 there was no way to ask for them at all on
+/// this route, so animating a supercell phonon meant going through `phonons_dfpt` or rebuilding
+/// the dynamical matrix by hand.
 #[pyfunction]
 #[pyo3(signature = (
     numbers, positions, cell, pbc=(true, true, true), supercell=(2, 2, 2),
     qpoints=None, charge=0.0, multiplicity=1, reference="auto", method="pm6",
     kpts=None, displacement_bohr=0.01, temperature_k=298.15,
-    allow_undersampled_cell=false, scf=None
+    allow_undersampled_cell=false, eigenvectors=false, scf=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn phonons(
@@ -751,6 +894,7 @@ pub fn phonons(
     displacement_bohr: f64,
     temperature_k: f64,
     allow_undersampled_cell: bool,
+    eigenvectors: bool,
     scf: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyObject> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
@@ -820,18 +964,36 @@ pub fn phonons(
 
     let qs = qpoints.unwrap_or_else(|| vec![vec![0.0, 0.0, 0.0]]);
     let mut freqs = Vec::with_capacity(qs.len());
+    let mut vecs_re: Vec<Vec<Vec<f64>>> = Vec::new();
+    let mut vecs_im: Vec<Vec<Vec<f64>>> = Vec::new();
     for q in &qs {
         if q.len() != 3 {
             return Err(PyValueError::new_err(
                 "each q point must have three fractional components",
             ));
         }
-        freqs.push(fc.frequencies_cm([q[0], q[1], q[2]]).map_err(err)?);
+        let modes = fc.modes([q[0], q[1], q[2]]).map_err(err)?;
+        freqs.push(modes.frequencies_cm);
+        if eigenvectors {
+            let (vre, vim) = modes.vectors;
+            let n = vre.rows;
+            let rows = |m: &crate::linalg::Matrix| -> Vec<Vec<f64>> {
+                (0..n)
+                    .map(|i| (0..n).map(|j| m[(i, j)]).collect())
+                    .collect()
+            };
+            vecs_re.push(rows(&vre));
+            vecs_im.push(rows(&vim));
+        }
     }
 
     let d = PyDict::new(py);
     d.set_item("qpoints", qs)?;
     d.set_item("frequencies_cm", freqs)?;
+    if eigenvectors {
+        d.set_item("eigenvectors_real", vecs_re)?;
+        d.set_item("eigenvectors_imag", vecs_im)?;
+    }
     d.set_item(
         "acoustic_residual_cm",
         crate::pbc::phonon::acoustic_residual_cm(&fc).map_err(err)?,

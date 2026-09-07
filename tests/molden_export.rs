@@ -10,7 +10,12 @@
 //! `atom kx ky kz kr alfa norm` primitive form — because a file whose basis-function count
 //! disagreed with its coefficient count would still parse.
 
-use pm6_rs::molden::to_molden;
+// Since 0.2.6 the default block is `[GTO]` and the coefficients are transformed by `S^{-1/2}`
+// so they belong to it. The round-trip tests below therefore ask for `raw_coefficients`: what
+// they check is that the writer preserves the numbers it was handed, and mixing that question
+// with the transformation's would test neither cleanly. The transformation has its own test in
+// `src/molden.rs`, which is where the overlap matrix it needs already is.
+use pm6_rs::molden::{to_molden, to_molden_with, MoldenBasis, MoldenOptions};
 use pm6_rs::params::Pm6Parameters;
 use pm6_rs::scf::{run_pm6, Pm6Options};
 use pm6_rs::system::Molecule;
@@ -62,6 +67,15 @@ fn parse_mos(text: &str) -> Vec<(f64, String, f64, Vec<f64>)> {
     out
 }
 
+/// The options that make a round trip a round trip: the writer's own numbers, in the block
+/// whose lines map one-to-one onto them.
+fn raw(basis: MoldenBasis) -> MoldenOptions {
+    MoldenOptions {
+        basis,
+        raw_coefficients: true,
+    }
+}
+
 fn coeff_max_delta(written: &[Vec<f64>], reference: &Matrix) -> f64 {
     let mut worst = 0.0f64;
     for (k, col) in written.iter().enumerate() {
@@ -78,11 +92,15 @@ fn a_closed_shell_wavefunction_round_trips() {
     let mol = Molecule::from_xyz_str(WATER, 0.0).unwrap();
     let params = Pm6Parameters::standard().unwrap();
     let scf = run_pm6(&mol, &params, &Pm6Options::default()).unwrap();
-    let text = to_molden(&mol, &params, &scf, None).unwrap();
+    let text = to_molden_with(&mol, &params, &scf, None, &raw(MoldenBasis::Sto)).unwrap();
 
     assert!(text.starts_with("[Molden Format]"));
     assert!(text.contains("[Atoms] Angs"));
     assert!(text.contains("[STO]"));
+    // ...and the default writes the other one, which is what a viewer will actually read.
+    let gto = to_molden(&mol, &params, &scf, None).unwrap();
+    assert!(gto.contains("[GTO]"), "the default block should be [GTO]");
+    assert!(!gto.contains("[STO]"), "both blocks would be ambiguous");
 
     let mos = parse_mos(&text);
     assert_eq!(mos.len(), scf.mo_energies.len(), "one record per orbital");
@@ -131,7 +149,7 @@ fn an_open_shell_wavefunction_carries_both_spins() {
     assert!(scf.unrestricted);
     let beta = scf.beta.as_ref().expect("UHF must report beta orbitals");
 
-    let text = to_molden(&mol, &params, &scf, None).unwrap();
+    let text = to_molden_with(&mol, &params, &scf, None, &raw(MoldenBasis::Sto)).unwrap();
     let mos = parse_mos(&text);
     let n_alpha = mos.iter().filter(|m| m.1 == "Alpha").count();
     let n_beta = mos.iter().filter(|m| m.1 == "Beta").count();
@@ -183,13 +201,24 @@ fn vibrations_are_written_when_supplied() {
         .take_while(|l| !l.starts_with('['))
         .filter_map(|l| l.trim().parse::<f64>().ok())
         .collect();
-    assert_eq!(freqs.len(), modes.frequencies_cm.len());
-    for (a, b) in freqs.iter().zip(&modes.frequencies_cm) {
+    // The **vibrations**, not all 3N. Writing the six translations and rotations at 0.0
+    // alongside the real modes gave a viewer's mode list six entries that animate as nothing.
+    let want = modes.vibrational_frequencies_cm();
+    assert_eq!(
+        freqs.len(),
+        want.len(),
+        "[FREQ] should carry the {} vibrations, not all {} modes",
+        want.len(),
+        modes.frequencies_cm.len()
+    );
+    for (a, b) in freqs.iter().zip(&want) {
         assert!((a - b).abs() < 1.0e-3, "frequency {a} vs {b} cm^-1");
     }
-    // One displacement block per mode, each with one line per atom.
+    // One displacement block per mode, each with one line per atom, and the two sections must
+    // describe the same set — a mismatch here is what pairs a frequency with another mode's
+    // displacement.
     let blocks = text.matches("vibration ").count();
-    assert_eq!(blocks, modes.mode_vectors.len());
+    assert_eq!(blocks, want.len());
 }
 
 /// One `[STO]` line per basis function, and each in the documented primitive form.
@@ -201,7 +230,7 @@ fn the_sto_block_describes_exactly_the_basis() {
     let mol = Molecule::from_xyz_str(WATER, 0.0).unwrap();
     let params = Pm6Parameters::standard().unwrap();
     let scf = run_pm6(&mol, &params, &Pm6Options::default()).unwrap();
-    let text = to_molden(&mol, &params, &scf, None).unwrap();
+    let text = to_molden_with(&mol, &params, &scf, None, &raw(MoldenBasis::Sto)).unwrap();
 
     let sto: Vec<&str> = text
         .lines()
@@ -232,19 +261,21 @@ fn the_sto_block_describes_exactly_the_basis() {
     }
 }
 
-/// A d-block element is refused, with the element named.
+/// A d-block element is refused **by `[STO]`** and written by the default `[GTO]`.
 ///
 /// Two of the five real d functions are sums of Cartesian monomials, and a `[STO]` line is one
-/// monomial. Emitting the file anyway would give it fewer basis functions than coefficients —
+/// monomial. Emitting that file anyway would give it fewer basis functions than coefficients —
 /// which is exactly what the structural test above would then catch, but only for someone who
-/// ran it.
+/// ran it. `[GTO]` has no such limitation, which is why it is the default: through 0.2.5 every
+/// transition metal, and S, P and Cl, could not be exported at all.
 #[test]
-fn a_d_block_element_is_refused_by_name() {
+fn a_d_block_element_is_refused_by_sto_and_written_by_gto() {
     const H2S: &str = "3\nh2s\nS 0.0 0.0 0.103\nH 0.0 0.974 -0.823\nH 0.0 -0.974 -0.823\n";
     let mol = Molecule::from_xyz_str(H2S, 0.0).unwrap();
     let params = Pm6Parameters::standard().unwrap();
     let scf = run_pm6(&mol, &params, &Pm6Options::default()).unwrap();
-    let err = to_molden(&mol, &params, &scf, None)
+
+    let err = to_molden_with(&mol, &params, &scf, None, &raw(MoldenBasis::Sto))
         .unwrap_err()
         .to_string();
     assert!(
@@ -254,5 +285,19 @@ fn a_d_block_element_is_refused_by_name() {
     assert!(
         err.contains("monomial"),
         "the error should say why, not just that: {err}"
+    );
+
+    let text = to_molden(&mol, &params, &scf, None).unwrap();
+    assert!(text.contains("[GTO]"));
+    assert!(
+        text.contains("[5D]"),
+        "a d shell must be declared spherical, or a reader will assume six Cartesian functions"
+    );
+    // One coefficient row per basis function, in every orbital record.
+    let mos = parse_mos(&text);
+    assert_eq!(mos.len(), scf.mo_energies.len());
+    assert!(
+        mos.iter().all(|m| m.3.len() == scf.mo_coeff.rows),
+        "a [MO] record has the wrong number of coefficient rows"
     );
 }

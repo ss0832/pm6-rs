@@ -134,6 +134,9 @@ pub struct IrSpectrum {
     pub mode_vectors: Vec<Vec<f64>>,
     /// Number of Eckart-projected translation/rotation modes (6, or 5 when linear).
     pub n_zero_modes: usize,
+    /// Which entries are genuine vibrations; see
+    /// [`crate::hessian::VibrationalModes::vibrational_indices`].
+    pub vibrational_indices: Vec<usize>,
     /// Eigenvalues of the mass-weighted Hessian, in the order of [`Self::frequencies_cm`].
     ///
     /// Carried so that this type is a strict **superset** of what
@@ -150,19 +153,16 @@ pub struct IrSpectrum {
 impl IrSpectrum {
     /// `(frequency, intensity)` for the genuine vibrations, translations/rotations dropped.
     ///
-    /// The zero modes carry no vibrational meaning, and their "intensities" are numerical dust;
-    /// reporting them next to real bands would invite reading them as weak absorptions.
+    /// The zero modes carry no vibrational meaning, and their "intensities" are the atomic
+    /// polar tensor's sum rules rather than absorptions; reporting them next to real bands
+    /// would invite reading them as weak ones. Selected by
+    /// [`Self::vibrational_indices`] — which mode is which is recorded when the spectrum is
+    /// built, not inferred afterwards from a frequency being zero.
     pub fn vibrational_bands(&self) -> Vec<(f64, f64)> {
-        let mut dropped = 0;
-        let mut out = Vec::new();
-        for (f, i) in self.frequencies_cm.iter().zip(&self.intensities_km_per_mol) {
-            if *f == 0.0 && dropped < self.n_zero_modes {
-                dropped += 1;
-                continue;
-            }
-            out.push((*f, *i));
-        }
-        out
+        self.vibrational_indices
+            .iter()
+            .map(|&i| (self.frequencies_cm[i], self.intensities_km_per_mol[i]))
+            .collect()
     }
 }
 
@@ -203,6 +203,7 @@ pub fn ir_spectrum(
         derivatives,
         mode_vectors: modes.mode_vectors,
         n_zero_modes: modes.n_zero_modes,
+        vibrational_indices: modes.vibrational_indices,
         eigenvalues: modes.eigenvalues,
         n_imaginary: modes.n_imaginary,
         is_transition_state,
@@ -287,7 +288,20 @@ pub fn nuclear_orbital_response(
     use rayon::prelude::*;
     let u: Vec<Matrix> = gov
         .par_iter()
-        .map(|g| cphf_ov(g, &denom, &cv, &co, molecule, params, &basis, &core, None))
+        .map(|g| {
+            cphf_ov(
+                g,
+                &denom,
+                &cv,
+                &co,
+                molecule,
+                params,
+                &basis,
+                &core,
+                None,
+                crate::hessian::CphfLimits::molecular(options),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(OrbitalResponse {
@@ -380,7 +394,19 @@ fn unrestricted_dipole_derivatives(
         let ga = project_ov(&h, &cva, &coa);
         let gb = project_ov(&h, &cvb, &cob);
         u_field.push(ucphf_ov(
-            &ga, &gb, &denom_a, &denom_b, &cva, &coa, &cvb, &cob, molecule, params, &basis, &core,
+            &ga,
+            &gb,
+            &denom_a,
+            &denom_b,
+            &cva,
+            &coa,
+            &cvb,
+            &cob,
+            molecule,
+            params,
+            &basis,
+            &core,
+            crate::hessian::CphfLimits::molecular(options),
         )?);
     }
 
@@ -473,7 +499,16 @@ pub fn dipole_derivatives(
         crate::dipole::add_field_to_core(&mut h, molecule, params, &basis, unit)?;
         let g_ov = project_ov(&h, &cv, &co);
         u_field.push(cphf_ov(
-            &g_ov, &denom, &cv, &co, molecule, params, &basis, &core, None,
+            &g_ov,
+            &denom,
+            &cv,
+            &co,
+            molecule,
+            params,
+            &basis,
+            &core,
+            None,
+            crate::hessian::CphfLimits::molecular(options),
         )?);
     }
 

@@ -50,7 +50,26 @@ fn h2_3d() -> (Molecule, Cell) {
     (mol, cell)
 }
 
+/// Options with the under-sampling guard **overridden**, which is what this file wants.
+///
+/// 0.2.6 made an explicit k-mesh that does not clear the integral cutoff an error rather than a
+/// quiet 28 eV difference. That is right for a user asking for an energy and wrong for the
+/// tests here, every one of which is about a *property of the method* — Hermiticity, conjugate
+/// symmetry, the smeared limit joining the unsmeared one — measured on the smallest and
+/// cheapest mesh that exercises it. The mesh being coarse is the point; the number it produces
+/// is never compared to a converged one.
+///
+/// This is the same override, for the same reason, that `tests/crystal_derivatives.rs` takes.
+/// `a_gamma_only_mesh_on_a_small_cell_is_refused` deliberately does **not** use this helper —
+/// it is the test of the guard itself.
 fn opts(cell: &Cell, grid: [usize; 3]) -> KpointOptions {
+    let mut o = KpointOptions::new(KMesh::monkhorst_pack(cell, grid, true));
+    o.allow_undersampled_cell = true;
+    o
+}
+
+/// Options with the guard left armed, for the one test that is about the guard.
+fn guarded_opts(cell: &Cell, grid: [usize; 3]) -> KpointOptions {
     KpointOptions::new(KMesh::monkhorst_pack(cell, grid, true))
 }
 
@@ -100,14 +119,21 @@ fn a_gamma_only_mesh_on_a_small_cell_is_refused() {
     let mol = Molecule::from_xyz_str("2\nfh\nF 0.0 0.0 0.0\nH 0.95 0.0 0.0\n", 0.0).unwrap();
     let cell = Cell::orthorhombic(3.0 * ANG, 3.0 * ANG, 3.0 * ANG);
 
-    let mut o = opts(&cell, [1, 1, 1]);
+    let mut o = guarded_opts(&cell, [1, 1, 1]);
     o.smearing = Smearing::FermiDirac { width_ev: 0.2 };
     let err = pm6_rs::pbc::kscf::run_pm6_kpoints(&mol, &params, &cell, &o).unwrap_err();
     let message = err.to_string();
-    assert!(
-        message.contains("Gamma-only"),
-        "expected the undersampling refusal, got: {message}"
-    );
+    // The wording moved in 0.2.6, when the Γ-only special case was generalised to any mesh
+    // whose Born–von Kármán supercell fails to clear the integral cutoff. What is asserted is
+    // the *content* that makes the message actionable — which mesh was refused, what it is
+    // equivalent to, and what to do instead — rather than a phrase that only the old special
+    // case would produce.
+    for needed in ["undersamples", "Born-von Karman", "integral cutoff", "kpts"] {
+        assert!(
+            message.contains(needed),
+            "the undersampling refusal does not mention {needed:?}: {message}"
+        );
+    }
 
     // The override still returns the (wrong) number, for anyone who wants it deliberately.
     o.allow_undersampled_cell = true;

@@ -60,8 +60,29 @@ def optimize(
     multiplicity: int = ...,
     reference: str = ...,
     method: str = ...,
+    max_iter: int = ...,
+    gtol: float = ...,
+    history: int = ...,
+    electric_field: _Vec3 | None = ...,
+    dc: _Dc = ...,
+    scf: dict[str, Any] | None = ...,
+    stability_every: int = ...,
+) -> _Result: ...
+def stability(
+    numbers: Sequence[int],
+    positions: _Positions,
+    charge: float = ...,
+    multiplicity: int = ...,
+    reference: str = ...,
+    method: str = ...,
     electric_field: _Vec3 | None = ...,
     scf: dict[str, Any] | None = ...,
+    follow: bool = ...,
+    external: bool = ...,
+    max_follows: int = ...,
+    tolerance: float = ...,
+    max_iterations: int = ...,
+    negative_threshold: float = ...,
 ) -> _Result: ...
 def frequencies(
     numbers: Sequence[int],
@@ -134,6 +155,27 @@ def stress(
     dc: _Dc = ...,
     scf: dict[str, Any] | None = ...,
 ) -> _Result: ...
+def relax_cell(
+    numbers: Sequence[int],
+    positions: _Positions,
+    cell: _Cell,
+    pbc: _Pbc = ...,
+    relax: str = ...,
+    cell_mask: Sequence[bool] | None = ...,
+    charge: float = ...,
+    multiplicity: int = ...,
+    reference: str = ...,
+    method: str = ...,
+    kpts: _Kpts = ...,
+    smearing: str | None = ...,
+    smearing_width_ev: float = ...,
+    charged_cell: str = ...,
+    allow_undersampled_cell: bool = ...,
+    max_iter: int = ...,
+    fmax: float = ...,
+    smax: float = ...,
+    scf: dict[str, Any] | None = ...,
+) -> _Result: ...
 def phonons(
     numbers: Sequence[int],
     positions: _Positions,
@@ -149,6 +191,7 @@ def phonons(
     displacement_bohr: float = ...,
     temperature_k: float = ...,
     allow_undersampled_cell: bool = ...,
+    eigenvectors: bool = ...,
     scf: dict[str, Any] | None = ...,
 ) -> _Result: ...
 def band_structure(
@@ -229,6 +272,9 @@ def molden(
     scf: dict[str, Any] | None = ...,
     vibrations: bool = ...,
     step: float = ...,
+    basis: str = ...,
+    primitives: int = ...,
+    raw_coefficients: bool = ...,
 ) -> str: ...
 def dipole_derivatives(
     numbers: Sequence[int],

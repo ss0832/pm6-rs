@@ -176,8 +176,70 @@ println!("converged in {} steps", res.iterations);
 println!("ΔHf = {} kcal/mol", res.scf.heat_of_formation_kcal);
 ```
 
-`OptOptions { max_iter, gtol /* eV/Bohr */, grad_step, history }`.
-`OptResult { molecule, scf, converged, iterations, trajectory }`.
+`OptOptions { max_iter, gtol /* eV/Bohr */, history, stability_every, stability }`.
+`OptResult { molecule, scf, converged, iterations, trajectory, stability,
+stability_unstable_checks }`, plus `OptResult::max_gradient()`. (`grad_step` was
+removed in 0.2.6: it was a finite-difference step for a gradient that has been
+analytic throughout, and nothing read it.)
+
+`stability_every: n` runs a stability analysis every `n` energy evaluations; `0`,
+the default, runs none. It **reports** rather than repairs — swapping to a lower SCF
+solution part-way through moves the energy surface discontinuously under the L-BFGS
+history and line search, so the repair belongs before the optimization. See
+`OptOptions::stability_every` for the full reasoning.
+
+## SCF stability analysis
+
+An SCF iteration finds a *stationary* point of the energy with respect to
+occupied–virtual orbital rotations, and cannot tell a minimum from a saddle. This
+diagonalizes the orbital Hessian — the same operator the coupled-perturbed solver
+inverts — and reports the lowest curvature `d²E/dt²` along a real rotation.
+
+```rust
+use pm6_rs::stability::{analyse, run_pm6_stable, FollowOptions, StabilityOptions};
+
+// Just the verdict, on a solution you already have.
+let scf = run_pm6(&mol, &params, &options)?;
+let s = analyse(&mol, &params, &options, &scf, &StabilityOptions::default())?;
+println!("curvature {:+.4} eV, stable {}", s.lowest_ev, s.stable);
+
+// Verdict and repair: follow the downhill direction and re-converge.
+let out = run_pm6_stable(&mol, &params, &options, &FollowOptions::default())?;
+println!("{} follow(s), lowered {:.4} eV, now stable {}",
+         out.follows, out.lowered_ev, out.stability.stable);
+```
+
+`Stability { lowest_ev, stable, direction, iterations, converged }` — `lowest_ev` is
+the curvature in eV, scaled so a closed-shell and an unrestricted number mean the
+same thing (`4λ` and `2λ` respectively, since the closed-shell density carries
+occupation 2). `StableScf { scf, stability, follows, lowered_ev }`; a follow is kept
+only when it reaches a **lower** solution, so this never returns a worse one than the
+plain SCF.
+
+Three channels of the Seeger–Pople classification are available:
+
+| channel | rotation | operator | entry point |
+|---|---|---|---|
+| singlet, real | RHF → RHF | `A + B`, full `G` | `analyse` on a closed shell |
+| triplet, real | RHF → UHF (`κ_α = −κ_β`) | `A + B`, **exchange only** | `analyse_triplet` |
+| UHF internal | UHF → UHF | `A + B`, both spin blocks | `analyse` on an open shell |
+| real → complex | — | `A − B` | not implemented |
+
+`analyse_triplet` is Seeger–Pople's *external* test. Only exchange appears because the
+rotation moves the spin channels oppositely, making the perturbation a pure spin density
+that the Coulomb term cannot see. It takes a closed-shell solution only; an unrestricted
+one has already broken that symmetry, and asking is an error rather than a number.
+
+`FollowOptions::external` (default `false`) runs that test and takes the UHF solution
+when it is lower, setting `StableScf::switched_to_uhf` and pushing a `sanity::Finding`
+onto `StableScf::warnings`. A negative triplet curvature is *ordinary* — every stretched
+bond has one — so this is opt-in rather than automatic.
+
+`Pm6Result::spin_squared` / `spin_squared_exact` carry `⟨S²⟩` and `S_z(S_z+1)` for an
+unrestricted solution (`None` for a closed shell, where `⟨S²⟩` is zero by construction).
+NDDO's orthonormal working basis makes the α/β MO overlap `Cᵀα Cβ` directly.
+
+`run_pm6` is unchanged by any of this, and nothing runs unless asked.
 
 ## Errors
 

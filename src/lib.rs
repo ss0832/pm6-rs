@@ -42,10 +42,12 @@ pub mod error;
 pub mod fock;
 pub mod frame;
 pub mod gradient;
+pub mod gto;
 pub mod hamiltonian;
 pub mod hessian;
 pub mod integrals;
 pub mod integrals_d;
+pub mod lbfgs;
 pub mod linalg;
 pub mod math;
 pub mod molden;
@@ -62,6 +64,7 @@ pub mod rotations;
 pub mod saddle;
 pub mod sanity;
 pub mod scf;
+pub mod stability;
 pub mod system;
 
 #[cfg(feature = "python")]

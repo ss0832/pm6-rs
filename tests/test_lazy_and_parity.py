@@ -316,8 +316,15 @@ def test_molden_is_reachable_from_both():
     atoms.calc = PM6()
     same = atoms.calc.get_molden(atoms)
     assert text == same
-    for section in ("[Atoms]", "[STO]", "[MO]"):
+    # `[GTO]`, not `[STO]`: 0.2.6 made the STO-nG expansion of PM6's own Slater functions the
+    # default block, because `[STO]` is read by Molden and ignored by Jmol and Avogadro, which
+    # then show the geometry and no orbitals. `[STO]` is still reachable as `basis="sto"` and
+    # is checked by `tests/molden_export.rs`.
+    for section in ("[Atoms]", "[GTO]", "[MO]"):
         assert section in same, f"molden output is missing {section}"
+    assert "[STO]" in native.molden(
+        [8, 1, 1], WATER.get_positions(), basis="sto"
+    ), "the compatibility basis is no longer reachable"
 
 
 def test_molden_with_vibrations_is_reachable_from_both():
@@ -384,7 +391,10 @@ def test_the_undersampling_override_is_reachable_from_both():
     """
     fh = Atoms("FH", positions=[(0, 0, 0), (0.95, 0, 0)], cell=[3.0, 3.0, 3.0], pbc=True)
 
-    with pytest.raises(ValueError, match="Gamma-only"):
+    # The wording generalised in 0.2.6: the Gamma-only special case became "any mesh whose
+    # Born-von Karman supercell fails to clear the integral cutoff", which is the same rule
+    # stated for every mesh rather than only the coarsest one.
+    with pytest.raises(ValueError, match="undersamples"):
         native.calculate(
             fh.get_atomic_numbers(),
             fh.get_positions(),
@@ -410,7 +420,10 @@ def test_the_undersampling_override_is_reachable_from_both():
     # And through ASE, where it is a constructor argument.
     a = fh.copy()
     a.calc = PM6(kpts=(1, 1, 1), smearing="fermi-dirac", smearing_width_ev=0.2)
-    with pytest.raises(ValueError, match="Gamma-only"):
+    # The wording generalised in 0.2.6: the Gamma-only special case became "any mesh whose
+    # Born-von Karman supercell fails to clear the integral cutoff", which is the same rule
+    # stated for every mesh rather than only the coarsest one.
+    with pytest.raises(ValueError, match="undersamples"):
         a.get_potential_energy()
 
     b = fh.copy()

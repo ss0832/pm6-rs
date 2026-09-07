@@ -1113,9 +1113,60 @@ pub(crate) fn prepare_kresponse(
         Some(&phi),
     )?;
 
-    // Electron count fixes how many bands are occupied. Sharp filling only: a
-    // fractionally occupied reference has no coupled-perturbed problem of this
-    // form, and saying so is better than solving a different one quietly.
+    // Sharp filling only, **checked against the occupations the SCF actually produced** rather
+    // than assumed.
+    //
+    // Everything below partitions the bands into occupied and virtual by *index*: the lowest
+    // `n_elec/2` at every `k` are taken as doubly occupied and the rest as empty. That is the
+    // coupled-perturbed problem for an insulator and a different problem for anything else. The
+    // gap guard further down catches a band crossing — an occupied band at or above a virtual
+    // one — but a partially filled band that stays the highest at every `k` passes it while
+    // being fractionally occupied, and the response would then be the response of a reference
+    // the SCF never produced, with no warning.
+    //
+    // The test is on the occupations, not on whether smearing was requested: a smeared run on a
+    // genuinely gapped cell comes out integral to machine precision and is allowed through,
+    // which is the common case and the one a blanket "no smearing here" rule would have broken.
+    //
+    // `pbc::dfpt` has no such restriction — its occupation difference quotient carries the
+    // Fermi-surface terms and its derivative limit covers the degenerate ones — so the message
+    // points there rather than merely refusing.
+    {
+        // `KpointResult::occupations` is per **spin orbital**: 0 or 1, not 0 or 2. The default
+        // smearing is Fermi–Dirac at 0.01 eV, which an insulator fills to 0 or 1 "to many
+        // digits" — its own words — so the bar below is what separates that from a real
+        // partial filling rather than from smearing being switched on.
+        const FULL: f64 = 1.0;
+        let mut worst = 0.0_f64;
+        let mut where_ = (0usize, 0usize);
+        for (ik, occ) in scf.occupations.iter().enumerate() {
+            for (n, f) in occ.iter().enumerate() {
+                let d = f.abs().min((FULL - f).abs());
+                if d > worst {
+                    worst = d;
+                    where_ = (ik, n);
+                }
+            }
+        }
+        // Loose enough that ordinary smearing on a gapped cell passes, tight enough that a
+        // genuinely partial band — which is O(0.1) or worse — cannot.
+        if worst > 1.0e-4 {
+            let (ik, n) = where_;
+            return Err(Pm6Error::InvalidInput(format!(
+                "{what} needs integer occupations, and this cell has a partially filled band: \
+                 band {n} at k-point {ik} holds {:.6} of an electron per spin, {worst:.3e} from \
+                 0 or 1. This route sorts bands into occupied and virtual by index, so it would \
+                 solve the coupled-perturbed equations for a differently-filled reference than \
+                 the one the SCF converged — a plausible answer to the wrong question. Use \
+                 `phonons_dfpt`, whose response carries the fractional-occupation terms, or \
+                 widen the gap. Smearing itself is not the problem: a smeared run on a gapped \
+                 cell fills integrally and is accepted here.",
+                scf.occupations[ik][n]
+            )));
+        }
+    }
+
+    // Electron count fixes how many bands are occupied.
     let mut z_total = 0.0;
     for atom in &molecule.atoms {
         z_total += params.element(atom.z)?.core_charge;
@@ -1472,7 +1523,7 @@ pub fn dielectric_tensor(
 
 /// The fixed-density second derivative, from central differences of the analytic
 /// k-point gradient evaluated at a frozen solution.
-fn frozen_density_hessian(
+pub(crate) fn frozen_density_hessian(
     molecule: &Molecule,
     params: &Pm6Parameters,
     cell: &Cell,
@@ -1519,7 +1570,7 @@ fn frozen_density_hessian(
 /// `∂F^T/∂R_c` for every degree of freedom, from central differences of the
 /// block Fock builder at a frozen density.
 #[allow(clippy::too_many_arguments)]
-fn frozen_density_fock_derivatives(
+pub(crate) fn frozen_density_fock_derivatives(
     molecule: &Molecule,
     params: &Pm6Parameters,
     basis: &Basis,
@@ -1646,8 +1697,13 @@ fn solve_cphf_k(
     // Returning an unconverged response would silently corrupt the Hessian, exactly as it would
     // in the molecular path — which errors. This loop used to run a fixed 60 iterations and hand
     // back whatever it had.
-    const MAX_ITERATIONS: usize = 200;
-    const TOLERANCE: f64 = 1.0e-10;
+    // Both were compile-time constants until 0.2.6. `TOLERANCE` is the k-point solver's own
+    // default because the residual it measures is not the molecular one — `‖r‖ < tol·‖g‖` over
+    // every `k`, against `‖r‖ ≤ tol·max(‖b‖,1)` on the occupied–virtual amplitudes — so one
+    // number would mean two things. `Pm6Options::cphf_tolerance` is `None` by default and
+    // overrides both when set.
+    let max_iterations = options.scf.cphf_max_iterations.max(1);
+    let tolerance = options.scf.cphf_tolerance.unwrap_or(1.0e-10);
 
     // `A[U] = (ε_a − ε_i) U + G_resp(U)`, the operator whose fixed point the iteration below
     // chases and whose linear system the conjugate gradient above solves outright.
@@ -1708,8 +1764,8 @@ fn solve_cphf_k(
         let mut z = uncoupled(&r);
         let mut p = z.clone();
         let mut rz = dot(&r, &z);
-        let target = TOLERANCE * dot(&neg_g, &neg_g).sqrt().max(1.0e-12);
-        for iteration in 0..MAX_ITERATIONS {
+        let target = tolerance * dot(&neg_g, &neg_g).sqrt().max(1.0e-12);
+        for iteration in 0..max_iterations {
             let resid = dot(&r, &r).sqrt();
             if resid < target {
                 if trace {
@@ -1766,7 +1822,7 @@ fn solve_cphf_k(
     };
     let mut last = f64::INFINITY;
     let mut settled = false;
-    for iteration in 0..MAX_ITERATIONS {
+    for iteration in 0..max_iterations {
         let resp = response_fock_k(
             &u, solved, molecule, params, basis, cell, pairs, core, options, coupling,
         )?;
@@ -1792,10 +1848,10 @@ fn solve_cphf_k(
             return Err(crate::error::Pm6Error::CphfNotConverged {
                 iterations: iteration + 1,
                 residual: last,
-                tolerance: TOLERANCE,
+                tolerance,
             });
         }
-        if last < TOLERANCE {
+        if last < tolerance {
             settled = true;
             if trace {
                 eprintln!(
@@ -1817,9 +1873,9 @@ fn solve_cphf_k(
     }
     if !settled {
         return Err(crate::error::Pm6Error::CphfNotConverged {
-            iterations: MAX_ITERATIONS,
+            iterations: max_iterations,
             residual: last,
-            tolerance: TOLERANCE,
+            tolerance,
         });
     }
     Ok(u)

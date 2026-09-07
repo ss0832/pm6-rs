@@ -28,10 +28,22 @@ use crate::system::Molecule;
 ///
 /// A zero or non-finite tolerance is treated as "not a criterion" rather than dividing by it,
 /// so a caller who disables one does not get an infinity for the other.
+///
+/// If **every** tolerance is disabled there is no criterion left, and the honest answer is
+/// that convergence cannot be established — so this returns infinity rather than zero. The
+/// four periodic and divide-and-conquer loops test `ratio < 1.0` and pass `p_tol` as a literal
+/// `0.0` because they have no density criterion; with `e_tol = 0.0` as well, the old zero made
+/// `ratio < 1.0` true on the first iteration and every one of them reported a converged SCF
+/// after a single pass. The molecular loop was immune only because it also tests
+/// `de < e_tol` directly.
 #[inline]
 pub(crate) fn tolerance_ratio(de: f64, e_tol: f64, dp: f64, p_tol: f64) -> f64 {
+    let active = |tol: f64| tol.is_finite() && tol > 0.0;
+    if !active(e_tol) && !active(p_tol) {
+        return f64::INFINITY;
+    }
     let one = |value: f64, tol: f64| -> f64 {
-        if tol.is_finite() && tol > 0.0 {
+        if active(tol) {
             value / tol
         } else {
             0.0
@@ -149,6 +161,22 @@ pub struct Pm6Options {
     /// Hessian before allocation if its resident occupied-virtual blocks alone
     /// exceed the limit. Set to `0` to disable the guard.
     pub hessian_memory_mb: usize,
+    /// Iteration cap for a coupled-perturbed (CPHF/UCPHF) response solve, molecular and
+    /// periodic alike. Exceeding it is
+    /// [`Pm6Error::CphfNotConverged`] rather than a silently wrong Hessian.
+    ///
+    /// Hard-coded at 200 in two separate places until 0.2.6, where a stiff reference — a small
+    /// gap, a stretched bond, a transition-state search — could run out of iterations with no
+    /// way to ask for more short of editing the source.
+    pub cphf_max_iterations: usize,
+    /// Convergence threshold on the CPHF residual, or `None` for each solver's own default.
+    ///
+    /// `None` rather than a number because the two solvers measure different residuals: the
+    /// molecular one tests `‖r‖ ≤ tol · max(‖b‖, 1)` on the occupied–virtual amplitudes and
+    /// defaults to `1e-9`, the k-point one tests `‖r‖ < tol · ‖g‖` over all `k` and defaults to
+    /// `1e-10`. One number would mean two things; `None` keeps each at the value its own
+    /// convergence history was measured with, and `Some` overrides both.
+    pub cphf_tolerance: Option<f64>,
 }
 
 impl Default for Pm6Options {
@@ -174,9 +202,17 @@ impl Default for Pm6Options {
             d_penalty_iters: 0,
             hessian_cutoff: None,
             hessian_memory_mb: 1024,
+            cphf_max_iterations: DEFAULT_CPHF_MAX_ITERATIONS,
+            cphf_tolerance: None,
         }
     }
 }
+
+/// Default iteration cap for every coupled-perturbed solve in the crate.
+///
+/// One constant rather than the two identical literals it replaced, so the molecular and
+/// periodic caps cannot drift apart silently.
+pub const DEFAULT_CPHF_MAX_ITERATIONS: usize = 200;
 
 impl Pm6Options {
     /// The correction settings implied by these options.
@@ -249,6 +285,21 @@ pub struct Pm6Result {
     pub converged: bool,
     /// True when the UHF (open-shell) path was used.
     pub unrestricted: bool,
+    /// `⟨S²⟩` for the unrestricted determinant; `None` for a closed shell, where it is exactly
+    /// zero by construction.
+    ///
+    /// A UHF determinant is not an eigenfunction of `S²`. How far it is from one — the *spin
+    /// contamination*, `⟨S²⟩ − S_z(S_z+1)` — is the standard measure of how much the answer
+    /// should be trusted as describing the spin state that was asked for. A doublet should give
+    /// `0.75`; `1.2` means the "doublet" is substantially quartet.
+    ///
+    /// It matters most exactly where a broken-symmetry solution has been taken deliberately (see
+    /// [`crate::stability::run_pm6_stable`] with `external`), because there the contamination is
+    /// the *point* rather than an accident, and reporting it is what keeps that visible.
+    pub spin_squared: Option<f64>,
+    /// The exact `S_z(S_z+1)` for the requested multiplicity, for comparison against
+    /// [`Self::spin_squared`]. `None` for a closed shell.
+    pub spin_squared_exact: Option<f64>,
 }
 
 pub struct Pm6Calculator {
@@ -316,10 +367,36 @@ fn enable_faer_parallelism() {
     });
 }
 
+/// Where the SCF starts from.
+///
+/// The default is [`ScfGuess::Sad`]. The other two exist so a caller can *re-converge from a
+/// density it chose* — which is what following a stability instability requires: rotate the
+/// converged orbitals along the downhill direction, and restart from there rather than from a
+/// guess that would lead straight back to the saddle.
+#[derive(Clone, Debug)]
+pub enum ScfGuess {
+    /// Superposition of atomic densities.
+    Sad,
+    /// A total density; the unrestricted loop splits it by the aufbau counts.
+    Restricted(Matrix),
+    /// Separate α and β densities.
+    Unrestricted(Matrix, Matrix),
+}
+
 pub fn run_pm6(
     molecule: &Molecule,
     params: &Pm6Parameters,
     options: &Pm6Options,
+) -> Result<Pm6Result> {
+    run_pm6_from(molecule, params, options, &ScfGuess::Sad)
+}
+
+/// [`run_pm6`] started from a caller-supplied density.
+pub fn run_pm6_from(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    options: &Pm6Options,
+    guess: &ScfGuess,
 ) -> Result<Pm6Result> {
     enable_faer_parallelism();
     let charge =
@@ -398,9 +475,11 @@ pub fn run_pm6(
         opts.d_penalty_start = d_pen;
         opts.d_penalty_iters = d_pen_iters;
         if use_uhf {
-            uhf_loop(molecule, &basis, params, &core, n_alpha, n_beta, &opts)
+            uhf_loop(
+                molecule, &basis, params, &core, n_alpha, n_beta, &opts, guess,
+            )
         } else {
-            rhf_loop(molecule, &basis, params, &core, n_alpha, &opts)
+            rhf_loop(molecule, &basis, params, &core, n_alpha, &opts, guess)
         }
     };
     // Open-shell transition-metal SCF collapses to an unphysical metal-anion
@@ -487,6 +566,21 @@ pub fn run_pm6(
     };
 
     let is_open = state.beta.is_some();
+    let (spin_sq, spin_sq_exact) = match &state.beta {
+        Some(b) => {
+            let sz = 0.5 * (state.n_occ as f64 - b.n_occ as f64);
+            (
+                Some(spin_squared(
+                    &state.mo_coeff,
+                    state.n_occ,
+                    &b.mo_coeff,
+                    b.n_occ,
+                )),
+                Some(sz * (sz + 1.0)),
+            )
+        }
+        None => (None, None),
+    };
     Ok(Pm6Result {
         density: state.density,
         spin_density: state.spin_density,
@@ -510,7 +604,37 @@ pub fn run_pm6(
         iterations: state.iterations,
         converged: state.converged,
         unrestricted: state.unrestricted,
+        spin_squared: spin_sq,
+        spin_squared_exact: spin_sq_exact,
     })
+}
+
+/// `⟨S²⟩` for a UHF determinant.
+///
+/// ```text
+/// ⟨S²⟩ = S_z(S_z + 1) + N_β − Σ_{i∈α occ} Σ_{j∈β occ} |⟨φ_i^α | φ_j^β⟩|²
+/// ```
+///
+/// The double sum is the only part that needs the orbitals, and in NDDO it is unusually simple:
+/// the working basis is **orthonormal** (that is what zero differential overlap means), so the
+/// MO overlap is `C_αᵀ C_β` with no `S` in the middle. The same assumption is why the molden
+/// writer has to put `S^{-1/2}` back in when it exports to a basis that is *not* orthonormal.
+///
+/// For a closed shell the two sets of orbitals are identical and the sum is exactly `N_β`,
+/// giving zero — which is why the restricted path reports `None` rather than computing it.
+fn spin_squared(alpha: &Matrix, n_alpha: usize, beta: &Matrix, n_beta: usize) -> f64 {
+    let sz = 0.5 * (n_alpha as f64 - n_beta as f64);
+    let mut overlap_sq = 0.0;
+    for i in 0..n_alpha {
+        for j in 0..n_beta {
+            let mut s = 0.0;
+            for mu in 0..alpha.rows {
+                s += alpha[(mu, i)] * beta[(mu, j)];
+            }
+            overlap_sq += s * s;
+        }
+    }
+    sz * (sz + 1.0) + n_beta as f64 - overlap_sq
 }
 
 /// **Superposition of Atomic Densities (SAD)** initial guess: a block-diagonal density built
@@ -625,9 +749,22 @@ fn rhf_loop(
     core: &CoreHamiltonian,
     n_occ: usize,
     options: &Pm6Options,
+    guess: &ScfGuess,
 ) -> Result<ScfState> {
     let nao = basis.nao;
-    let mut density = sad_density(molecule, basis, params)?; // SAD initial guess
+    let mut density = match guess {
+        ScfGuess::Sad => sad_density(molecule, basis, params)?,
+        ScfGuess::Restricted(p) => p.clone(),
+        // An unrestricted guess reaching the restricted loop: the total density is the part of
+        // it this loop can represent.
+        ScfGuess::Unrestricted(pa, pb) => {
+            let mut p = pa.clone();
+            for (dst, src) in p.as_mut_slice().iter_mut().zip(pb.as_slice()) {
+                *dst += *src;
+            }
+            p
+        }
+    };
     let mut e_old = 0.0;
     let mut mo_energies = vec![0.0; nao];
     let mut mo_coeff = Matrix::zeros(nao, nao);
@@ -690,12 +827,52 @@ fn rhf_loop(
                 }
             }
         };
+        // Level shift and damping. These were read only by `uhf_loop` until 0.2.6, so a
+        // closed-shell caller who set `level_shift_ev` or `damping` — from Rust, from Python's
+        // `scf={...}`, or from either command line — got no effect and no warning. Measured on
+        // water: the energy and the LUMO were bit-identical with `level_shift_ev = 5.0`,
+        // `damping = 0.5` and `use_diis = False`.
+        //
+        // (This also retires a supporting observation in the 0.2.5 changelog. The SrTiO₃
+        // investigation noted that "`level_shift_ev` and `damping` alter nothing, to five
+        // decimals" while ruling out a second SCF solution. They altered nothing because
+        // SrTiO₃ is closed-shell and the options were no-ops. The conclusion stands on its own
+        // evidence — a 0.517 eV step with identical slopes either side and an unchanged
+        // iteration count — but that sentence was measuring this bug.)
+        let shift = options.level_shift_ev;
+        let f_shifted = if shift != 0.0 {
+            // `level_shift` wants the spin projector (occupation 1); RHF's density carries 2.
+            let mut half = density.clone();
+            for v in half.as_mut_slice() {
+                *v *= 0.5;
+            }
+            level_shift(&f_use, &half, shift)
+        } else {
+            f_use
+        };
         let t1 = std::time::Instant::now();
-        let (eps, c) = symmetric_eigen(&f_use)?;
+        let (mut eps, c) = symmetric_eigen(&f_shifted)?;
         if timing {
             t_eigen += t1.elapsed().as_secs_f64();
         }
-        let p_new = density_from_coeff(&c, n_occ, 2.0);
+        // `F' = F + shift(I − P)` leaves the occupied eigenvalues alone and raises every
+        // virtual one by exactly `shift`, so undoing it is subtraction rather than a second
+        // diagonalization. Reporting the shifted values would make the LUMO — and the
+        // HOMO–LUMO gap, and the molden `Ene=` line — move with a convergence aid, which is
+        // precisely the defect `uhf_loop` had and this release also fixes.
+        if shift != 0.0 {
+            for e in eps.iter_mut().skip(n_occ) {
+                *e -= shift;
+            }
+        }
+        let mut p_new = density_from_coeff(&c, n_occ, 2.0);
+        if options.damping > 0.0 {
+            let lambda = options.damping;
+            let old = density.as_slice().to_vec();
+            for (new, prev) in p_new.as_mut_slice().iter_mut().zip(&old) {
+                *new = (1.0 - lambda) * *new + lambda * *prev;
+            }
+        }
         let dp = rms_diff(&p_new, &density);
         let de = (e_elec - e_old).abs();
 
@@ -751,6 +928,7 @@ fn uhf_loop(
     n_alpha: usize,
     n_beta: usize,
     options: &Pm6Options,
+    guess: &ScfGuess,
 ) -> Result<ScfState> {
     let nao = basis.nao;
     // Transition-metal d AOs to penalize during annealing (open-shell d collapse fix).
@@ -768,17 +946,38 @@ fn uhf_loop(
         Vec::new()
     };
     // SAD guess split by spin population; the different α/β aufbau counts break spin symmetry.
-    let sad = sad_density(molecule, basis, params)?;
-    let n_tot = (n_alpha + n_beta).max(1) as f64;
-    let (fa, fb) = (n_alpha as f64 / n_tot, n_beta as f64 / n_tot);
-    let mut pa = sad.clone();
-    for v in pa.as_mut_slice() {
-        *v *= fa;
-    }
-    let mut pb = sad;
-    for v in pb.as_mut_slice() {
-        *v *= fb;
-    }
+    let (mut pa, mut pb) = match guess {
+        ScfGuess::Unrestricted(a, b) => (a.clone(), b.clone()),
+        ScfGuess::Restricted(p) => {
+            // Halving a closed-shell density gives α = β, which is a stationary point of the
+            // unrestricted equations: the loop would never leave it. Splitting by the aufbau
+            // counts breaks that symmetry the same way the SAD guess does.
+            let n_tot = (n_alpha + n_beta).max(1) as f64;
+            let mut a = p.clone();
+            for v in a.as_mut_slice() {
+                *v *= n_alpha as f64 / n_tot;
+            }
+            let mut b = p.clone();
+            for v in b.as_mut_slice() {
+                *v *= n_beta as f64 / n_tot;
+            }
+            (a, b)
+        }
+        ScfGuess::Sad => {
+            let sad = sad_density(molecule, basis, params)?;
+            let n_tot = (n_alpha + n_beta).max(1) as f64;
+            let (fa, fb) = (n_alpha as f64 / n_tot, n_beta as f64 / n_tot);
+            let mut a = sad.clone();
+            for v in a.as_mut_slice() {
+                *v *= fa;
+            }
+            let mut b = sad;
+            for v in b.as_mut_slice() {
+                *v *= fb;
+            }
+            (a, b)
+        }
+    };
     let mut e_old = 0.0;
     let mut eps_a = vec![0.0; nao];
     let mut c_a = Matrix::zeros(nao, nao);
@@ -857,8 +1056,27 @@ fn uhf_loop(
                 }
             }
         }
-        let (ea_eps, ca) = symmetric_eigen(&fa_diag)?;
-        let (eb_eps, cb) = symmetric_eigen(&fb_diag)?;
+        let (mut ea_eps, ca) = symmetric_eigen(&fa_diag)?;
+        let (mut eb_eps, cb) = symmetric_eigen(&fb_diag)?;
+        // Undo the shift on the reported eigenvalues. `F' = F + shift(I − P)` raises every
+        // *virtual* eigenvalue by exactly `shift` and leaves the occupied ones alone, so these
+        // are the eigenvalues of the shifted Fock, not the orbital energies — and they were
+        // what `Pm6Result::mo_energies`, `lumo_ev`, `homo_lumo_gap_ev` and the molden `Ene=`
+        // line reported. Measured on the methyl radical: `level_shift_ev = 5.0` moved the
+        // reported LUMO from 0.787419 to 5.787419 eV, exactly the shift. The comment above
+        // was right that the fixed point is unchanged, and that is a different claim from the
+        // reported spectrum being unchanged.
+        //
+        // The d-block penalty is deliberately *not* undone the same way: it is annealed to
+        // zero before convergence, so by the last iteration there is nothing to undo.
+        if shift != 0.0 {
+            for e in ea_eps.iter_mut().skip(n_alpha) {
+                *e -= shift;
+            }
+            for e in eb_eps.iter_mut().skip(n_beta) {
+                *e -= shift;
+            }
+        }
         let mut pa_new = density_from_coeff(&ca, n_alpha, 1.0);
         let mut pb_new = density_from_coeff(&cb, n_beta, 1.0);
 

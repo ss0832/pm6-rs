@@ -250,10 +250,11 @@ pub fn run_pm6_periodic(
     let n_atoms = molecule.atoms.len().max(1) as f64;
 
     if !state.converged {
-        return Err(Pm6Error::ScfNotConverged {
-            iterations: state.iterations,
-            error: state.error,
-        });
+        return Err(Pm6Error::InvalidInput(format!(
+            "periodic SCF did not converge after {} iterations (worst criterion {:.3e}x its \
+             tolerance).\n{}",
+            state.iterations, state.error, state.diagnosis
+        )));
     }
 
     let homo_ev = (n_alpha > 0).then(|| state.mo_energies[n_alpha - 1]);
@@ -339,9 +340,52 @@ struct State {
     electronic_ev: f64,
     converged: bool,
     iterations: usize,
-    /// How far the energy criterion still was from e_tol, as a ratio. See
+    /// How far the worst criterion still was from its tolerance, as a ratio. See
     /// [crate::error::Pm6Error::ScfNotConverged].
     error: f64,
+    /// What the iteration was doing when it ran out — oscillating or stalling. Empty when it
+    /// converged.
+    diagnosis: String,
+}
+
+/// Name the failure mode of a non-converged Γ-point SCF from its own history.
+///
+/// The Γ loop has neither smearing nor fractional occupations, so it cannot suffer the
+/// level-crossing instability the k-point path does — it fills by aufbau and the occupations
+/// are integers. What it can do is oscillate (the density sloshing between two arrangements)
+/// or stall, and those have different answers. The sign pattern of `ΔE` separates them
+/// without a threshold on the size of anything.
+fn diagnose_gamma(history: &[(f64, f64)], damping: f64) -> String {
+    if history.len() < 6 {
+        return "Too few iterations to say what it was doing.".to_string();
+    }
+    let tail = &history[history.len().saturating_sub(20)..];
+    let deltas: Vec<f64> = tail.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    let sign_changes = deltas.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
+    let first = tail.first().map(|t| t.1).unwrap_or(0.0);
+    let last = tail.last().map(|t| t.1).unwrap_or(0.0);
+    let mut s = format!(
+        "Over the last {} iterations the density residual went {first:.2e} -> {last:.2e}. ",
+        tail.len()
+    );
+    if sign_changes * 2 > deltas.len() {
+        s.push_str(&format!(
+            "The energy changes sign on most steps, so the density is sloshing rather than \
+             settling. The damping is {damping}; raise it (scf={{'damping': 0.7}}) to take \
+             shorter steps. A cell with a small gap will do this at Gamma however long it \
+             runs, because the aufbau filling here has no fractional occupations to absorb a \
+             level crossing -- k-point sampling with smearing does, and is the right tool for \
+             a metal."
+        ));
+    } else {
+        s.push_str(
+            "The energy is not oscillating, so this is stalling rather than diverging: the \
+             fixed-point iteration has stopped making progress. Loosen e_tol/p_tol to what the \
+             arithmetic can reach, or use the k-point path, which has a Pulay mixer where this \
+             one has plain damping.",
+        );
+    }
+    s
 }
 
 /// The SCF iteration. Deliberately simple (damped fixed point) rather than
@@ -394,6 +438,9 @@ fn scf_loop(
     let mut iterations = 0;
     let mut electronic_ev = 0.0;
     let mut phi = vec![0.0; molecule.atoms.len()];
+    // `(energy, density residual)` per iteration, so a failure can say what it was doing.
+    let mut residual_history: Vec<(f64, f64)> = Vec::with_capacity(options.scf.max_scf);
+    let trace = std::env::var("PM6_SCF_TRACE").is_ok();
 
     for iter in 0..options.scf.max_scf {
         iterations = iter + 1;
@@ -466,17 +513,36 @@ fn scf_loop(
         mo_energies = eps_use;
         mo_coeff = c_use;
 
-        let mut new_tot = Matrix::zeros(nao, nao);
+        // The SCF residual, `‖P_out − P_in‖`, measured before the update. This is the quantity
+        // that is zero at a fixed point; the energy is not, and a density sloshing between two
+        // arrangements of nearly equal energy passes an energy-only test. This loop passed
+        // `p_tol` to `tolerance_ratio` as a literal `0.0` through 0.2.5, so it had no density
+        // criterion at all.
+        let mut dp = 0.0;
         for i in 0..nao {
             for j in 0..nao {
-                new_tot[(i, j)] = new_alpha[(i, j)] + new_beta[(i, j)];
+                let d = new_alpha[(i, j)] + new_beta[(i, j)] - p_tot[(i, j)];
+                dp += d * d;
             }
         }
+        dp = (dp / (nao * nao) as f64).sqrt();
+        residual_history.push((e_new, dp));
+        if trace {
+            eprintln!(
+                "[scf] gamma iter {:4}  E {:18.9}  dE {:11.3e}  dP {:11.3e}",
+                iterations,
+                e_new,
+                (e_new - energy_prev).abs(),
+                dp
+            );
+        }
+
         // Damped update.
         let lambda = damping;
         for i in 0..nao {
             for j in 0..nao {
-                p_tot[(i, j)] = (1.0 - lambda) * new_tot[(i, j)] + lambda * p_tot[(i, j)];
+                let tot = new_alpha[(i, j)] + new_beta[(i, j)];
+                p_tot[(i, j)] = (1.0 - lambda) * tot + lambda * p_tot[(i, j)];
                 p_alpha[(i, j)] = (1.0 - lambda) * new_alpha[(i, j)] + lambda * p_alpha[(i, j)];
                 p_beta[(i, j)] = (1.0 - lambda) * new_beta[(i, j)] + lambda * p_beta[(i, j)];
             }
@@ -484,9 +550,13 @@ fn scf_loop(
 
         electronic_ev = e_new;
         // Recorded before the comparison, so what survives the loop is the last measurement.
-        last_ratio =
-            crate::scf::tolerance_ratio((e_new - energy_prev).abs(), options.scf.e_tol, 0.0, 0.0);
-        if last_ratio < 1.0 {
+        last_ratio = crate::scf::tolerance_ratio(
+            (e_new - energy_prev).abs(),
+            options.scf.e_tol,
+            dp,
+            options.scf.p_tol,
+        );
+        if iterations > 1 && last_ratio < 1.0 {
             converged = true;
             break;
         }
@@ -513,6 +583,11 @@ fn scf_loop(
             converged,
             iterations,
             error: last_ratio,
+            diagnosis: if converged {
+                String::new()
+            } else {
+                diagnose_gamma(&residual_history, damping)
+            },
         },
         phi,
     ))

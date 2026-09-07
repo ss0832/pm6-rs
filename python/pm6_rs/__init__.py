@@ -12,11 +12,13 @@ single_point = native.single_point
 gradient = native.gradient
 forces = native.forces
 optimize = native.optimize
+stability = native.stability
 optimize_transition_state = native.optimize_transition_state
 frequencies = native.frequencies
 hessian = native.hessian
 calculate = native.calculate
 stress = native.stress
+relax_cell = native.relax_cell
 phonons = native.phonons
 band_structure = native.band_structure
 phonons_dfpt = native.phonons_dfpt
@@ -34,11 +36,13 @@ __all__ = [
     "gradient",
     "forces",
     "optimize",
+    "stability",
     "optimize_transition_state",
     "frequencies",
     "hessian",
     "calculate",
     "stress",
+    "relax_cell",
     "phonons",
     "band_structure",
     "phonons_dfpt",

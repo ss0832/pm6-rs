@@ -11,7 +11,7 @@
 use crate::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, EV_TO_HARTREE};
 use crate::corrections::Variant;
 use crate::gradient::closed_form_gradient;
-use crate::optimizer::{optimize as opt_geom, OptOptions};
+use crate::optimizer::OptOptions;
 use crate::params::Pm6Parameters;
 use crate::scf::{run_pm6, Pm6Options, Reference};
 use crate::system::{Atom, Molecule};
@@ -145,6 +145,13 @@ pub(crate) fn apply_scf_options(
             "damping" => o.damping = v.extract()?,
             "hessian_memory_mb" => o.hessian_memory_mb = v.extract()?,
             "hessian_cutoff" => o.hessian_cutoff = v.extract()?,
+            // The coupled-perturbed solver's budget, molecular and periodic alike. Both were
+            // compile-time constants in two separate files until 0.2.6, so a stiff reference
+            // that ran out of iterations could not be given more without editing the source.
+            "cphf_max_iterations" => o.cphf_max_iterations = v.extract()?,
+            // `None` means "each solver's own default" — they measure different residuals, so
+            // one number would mean two things. Passing `None` explicitly restores that.
+            "cphf_tolerance" => o.cphf_tolerance = v.extract()?,
             "h4_smoothing" => {
                 let s: String = v.extract()?;
                 o.h4_smoothing = match s.to_ascii_lowercase().as_str() {
@@ -163,7 +170,7 @@ pub(crate) fn apply_scf_options(
                 return Err(PyValueError::new_err(format!(
                     "unknown scf option {other:?}; expected one of max_scf, e_tol, p_tol, \
                      use_diis, level_shift_ev, damping, hessian_memory_mb, hessian_cutoff, \
-                     h4_smoothing"
+                     h4_smoothing, cphf_max_iterations, cphf_tolerance"
                 )))
             }
         }
@@ -303,7 +310,17 @@ fn single_point(
     d.set_item("homo_ev", r.homo_ev)?;
     d.set_item("lumo_ev", r.lumo_ev)?;
     d.set_item("converged", r.converged)?;
+    // `calculate` has always reported this and `single_point` never did, for no reason but
+    // oversight: the two describe the same run through different doors.
+    d.set_item("iterations", r.iterations)?;
     d.set_item("unrestricted", r.unrestricted)?;
+    // Only present for an unrestricted run: a closed shell has ⟨S²⟩ = 0 by construction, and a
+    // key that is always zero would invite reading it as a measurement.
+    if let (Some(s2), Some(exact)) = (r.spin_squared, r.spin_squared_exact) {
+        d.set_item("spin_squared", s2)?;
+        d.set_item("spin_squared_exact", exact)?;
+        d.set_item("spin_contamination", s2 - exact)?;
+    }
     Ok(d.into())
 }
 
@@ -435,11 +452,17 @@ fn forces(
     Ok(d.into())
 }
 
-/// L-BFGS geometry optimization. Returns optimized positions in Ångström.
+/// SCF stability analysis: is the converged solution a minimum, or a saddle?
+///
+/// Returns the lowest curvature of the energy under a real occupied–virtual orbital rotation
+/// (eV), whether that makes the solution stable, and — with `follow=True` — the result of
+/// rotating along the downhill direction and re-converging.
+///
+/// Off by default everywhere else: nothing in the library runs this unless asked.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, follow=false, external=false, max_follows=4, tolerance=1.0e-6, max_iterations=60, negative_threshold=1.0e-4))]
 #[allow(clippy::too_many_arguments)]
-fn optimize(
+fn stability(
     py: Python<'_>,
     numbers: Vec<u8>,
     positions: Vec<Vec<f64>>,
@@ -449,10 +472,120 @@ fn optimize(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
+    follow: bool,
+    external: bool,
+    max_follows: usize,
+    tolerance: f64,
+    max_iterations: usize,
+    negative_threshold: f64,
 ) -> PyResult<PyObject> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let res = opt_geom(
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let settings = crate::stability::StabilityOptions {
+        tolerance,
+        max_iterations,
+        negative_threshold,
+        ..crate::stability::StabilityOptions::default()
+    };
+
+    let d = PyDict::new(py);
+    let final_scf = if follow {
+        let follow_opts = crate::stability::FollowOptions {
+            stability: settings,
+            max_follows,
+            external,
+            ..crate::stability::FollowOptions::default()
+        };
+        let out = crate::stability::run_pm6_stable(&mol, &params, &opts, &follow_opts)
+            .map_err(to_py_err)?;
+        d.set_item("curvature_ev", out.stability.lowest_ev)?;
+        d.set_item("stable", out.stability.stable)?;
+        d.set_item("converged", out.stability.converged)?;
+        d.set_item("iterations", out.stability.iterations)?;
+        d.set_item("follows", out.follows)?;
+        d.set_item("lowered_ev", out.lowered_ev)?;
+        d.set_item("switched_to_uhf", out.switched_to_uhf)?;
+        if let Some(t) = &out.triplet {
+            d.set_item("triplet_curvature_ev", t.lowest_ev)?;
+            d.set_item("triplet_stable", t.stable)?;
+        }
+        let notes: Vec<String> = out.warnings.iter().map(|w| w.detail.clone()).collect();
+        d.set_item("warnings", notes)?;
+        out.scf
+    } else {
+        let result = crate::scf::run_pm6(&mol, &params, &opts).map_err(to_py_err)?;
+        let s = crate::stability::analyse(&mol, &params, &opts, &result, &settings)
+            .map_err(to_py_err)?;
+        d.set_item("curvature_ev", s.lowest_ev)?;
+        d.set_item("stable", s.stable)?;
+        d.set_item("converged", s.converged)?;
+        d.set_item("iterations", s.iterations)?;
+        d.set_item("follows", 0usize)?;
+        d.set_item("lowered_ev", 0.0f64)?;
+        d.set_item("switched_to_uhf", false)?;
+        // The external test is defined against a closed-shell reference only; asking for it on
+        // an unrestricted solution is an error rather than a number, so it is only run where it
+        // means something.
+        if external && result.beta.is_none() {
+            let t = crate::stability::analyse_triplet(&mol, &params, &opts, &result, &settings)
+                .map_err(to_py_err)?;
+            d.set_item("triplet_curvature_ev", t.lowest_ev)?;
+            d.set_item("triplet_stable", t.stable)?;
+        }
+        d.set_item("warnings", Vec::<String>::new())?;
+        result
+    };
+    d.set_item("energy_ev", final_scf.total_ev)?;
+    d.set_item("heat_of_formation_kcal", final_scf.heat_of_formation_kcal)?;
+    d.set_item("charges", final_scf.charges.clone())?;
+    d.set_item("unrestricted", final_scf.unrestricted)?;
+    if let (Some(s2), Some(exact)) = (final_scf.spin_squared, final_scf.spin_squared_exact) {
+        d.set_item("spin_squared", s2)?;
+        d.set_item("spin_squared_exact", exact)?;
+        d.set_item("spin_contamination", s2 - exact)?;
+    }
+    Ok(d.into())
+}
+
+/// L-BFGS geometry optimization. Returns optimized positions in Ångström.
+///
+/// `max_iter`, `gtol` (max gradient component, eV/Bohr) and `history` (L-BFGS memory depth)
+/// used to be hardcoded to their defaults here, so a caller who needed a tighter convergence
+/// had no way to ask for one — unlike `optimize_transition_state`, which has always exposed
+/// its own. The asymmetry had no reason behind it.
+#[pyfunction]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", max_iter=200, gtol=1.0e-3, history=8, electric_field=None, dc=None, scf=None, stability_every=0))]
+#[allow(clippy::too_many_arguments)]
+fn optimize(
+    py: Python<'_>,
+    numbers: Vec<u8>,
+    positions: Vec<Vec<f64>>,
+    charge: f64,
+    multiplicity: usize,
+    reference: &str,
+    method: &str,
+    max_iter: usize,
+    gtol: f64,
+    history: usize,
+    electric_field: Option<Vec<f64>>,
+    dc: Option<&Bound<'_, PyDict>>,
+    scf: Option<&Bound<'_, PyDict>>,
+    stability_every: usize,
+) -> PyResult<PyObject> {
+    let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
+    let params = Pm6Parameters::standard().map_err(to_py_err)?;
+    let dc_opts = crate::python_pbc::parse_dc(dc)?;
+    let res = crate::optimizer::optimize_with_dc(
         &mol,
         &params,
         &apply_scf_options(
@@ -465,7 +598,14 @@ fn optimize(
             ),
             scf,
         )?,
-        &OptOptions::default(),
+        &OptOptions {
+            max_iter,
+            gtol,
+            history,
+            stability_every,
+            ..OptOptions::default()
+        },
+        dc_opts.as_ref(),
     )
     .map_err(to_py_err)?;
     let coords: Vec<[f64; 3]> = res
@@ -479,10 +619,28 @@ fn optimize(
         .collect();
     let d = PyDict::new(py);
     d.set_item("positions_angstrom", coords)?;
-    d.set_item("energy_hartree", res.scf.total_ev * EV_TO_HARTREE)?;
-    d.set_item("heat_of_formation_kcal", res.scf.heat_of_formation_kcal)?;
+    d.set_item("energy_hartree", res.energy_ev * EV_TO_HARTREE)?;
+    // `energy_ev` was missing here and present on every neighbouring entry point, which is why
+    // `pm6-rs optimize` died with `KeyError: 'energy_ev'` after writing its output geometry.
+    d.set_item("energy_ev", res.energy_ev)?;
+    d.set_item("heat_of_formation_kcal", res.heat_of_formation_kcal)?;
+    d.set_item("max_gradient_ev_per_bohr", res.max_gradient())?;
     d.set_item("converged", res.converged)?;
     d.set_item("iterations", res.iterations)?;
+    if let Some(s) = &res.stability {
+        d.set_item("stability_curvature_ev", s.lowest_ev)?;
+        d.set_item("stability_stable", s.stable)?;
+        d.set_item("stability_converged", s.converged)?;
+        d.set_item("stability_unstable_checks", res.stability_unstable_checks)?;
+    }
+    d.set_item(
+        "engine",
+        if dc_opts.is_some() {
+            "divide-and-conquer"
+        } else {
+            "molecular"
+        },
+    )?;
     Ok(d.into())
 }
 
@@ -527,6 +685,10 @@ fn frequencies(
     d.set_item("n_imaginary", vib.n_imaginary)?;
     d.set_item("n_zero_modes", vib.n_zero_modes)?;
     d.set_item("is_transition_state", vib.is_transition_state())?;
+    // Which entries of the full `3N` list are vibrations, as recorded when the spectrum was
+    // built. A caller who wants to line the vibrations up with `mode_vectors` no longer has
+    // to reconstruct that from "the entries that happen to be zero".
+    d.set_item("vibrational_indices", vib.vibrational_indices.clone())?;
     d.set_item("frequencies_cm", vib.frequencies_cm)?;
     d.set_item("eigenvalues", vib.eigenvalues)?;
     Ok(d.into())
@@ -792,9 +954,46 @@ fn orbitals(
             _ => None,
         },
     )?;
+    // Per-spin frontier orbitals. `homo_ev`/`lumo_ev` above are over **both** spins, which is
+    // the right answer to "what is the gap" and the wrong one to "where is the beta HOMO".
+    d.set_item("homo_alpha_ev", r.homo_alpha_ev)?;
+    d.set_item("lumo_alpha_ev", r.lumo_alpha_ev)?;
+    d.set_item("homo_beta_ev", r.homo_beta_ev)?;
+    d.set_item("lumo_beta_ev", r.lumo_beta_ev)?;
+    // What each row of `mo_coefficients` is. A comment in this file has referred to "the order
+    // `ao_labels` reports" since the function was written, and no such thing existed.
+    d.set_item("ao_labels", ao_labels(&mol, &params)?)?;
     d.set_item("unrestricted", r.unrestricted)?;
     d.set_item("converged", r.converged)?;
     Ok(d.into())
+}
+
+/// A name per atomic orbital, in the order the coefficient rows are: `"1 O 2px"`.
+///
+/// The principal quantum number comes from the parameter set rather than from the shell
+/// index, so a `3d` shell is labelled `3d` and not `1d`.
+fn ao_labels(mol: &crate::system::Molecule, params: &Pm6Parameters) -> PyResult<Vec<String>> {
+    let basis = crate::basis::Basis::build(mol, params).map_err(to_py_err)?;
+    let names = ["s", "px", "py", "pz", "dx2-y2", "dxz", "dz2", "dyz", "dxy"];
+    basis
+        .aos
+        .iter()
+        .map(|ao| {
+            let e = params.element(ao.z).map_err(to_py_err)?;
+            let n = match ao.orb {
+                0 => e.n_s,
+                1..=3 => e.n_p,
+                _ => e.n_d,
+            };
+            Ok(format!(
+                "{} {} {}{}",
+                ao.atom + 1,
+                crate::system::z_to_symbol(ao.z).unwrap_or("X"),
+                n,
+                names.get(ao.orb as usize).copied().unwrap_or("?")
+            ))
+        })
+        .collect()
 }
 
 /// One spin channel's orbital data, under an optional key prefix.
@@ -820,8 +1019,12 @@ fn fill_spin(
 }
 
 /// The wavefunction as a molden-format string.
+///
+/// `basis` is `"gto"` (default) or `"sto"`; `primitives` is the STO-nG order for the former.
+/// `raw_coefficients=True` writes NDDO's own coefficients instead of `S^{-1/2} C`, which is
+/// what 0.2.5 did and is wrong for the basis the file declares.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, vibrations=false, step=1.0e-3))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, vibrations=false, step=1.0e-3, basis="gto", primitives=6, raw_coefficients=false))]
 #[allow(clippy::too_many_arguments)]
 fn molden(
     numbers: Vec<u8>,
@@ -834,6 +1037,9 @@ fn molden(
     scf: Option<&Bound<'_, PyDict>>,
     vibrations: bool,
     step: f64,
+    basis: &str,
+    primitives: usize,
+    raw_coefficients: bool,
 ) -> PyResult<String> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
@@ -854,7 +1060,33 @@ fn molden(
     } else {
         None
     };
-    crate::molden::to_molden(&mol, &params, &r, modes.as_ref()).map_err(to_py_err)
+    let molden_basis = match basis.to_ascii_lowercase().as_str() {
+        "gto" | "gaussian" => {
+            if !(1..=12).contains(&primitives) {
+                return Err(PyValueError::new_err(format!(
+                    "primitives must be between 1 and 12, got {primitives}"
+                )));
+            }
+            crate::molden::MoldenBasis::Gto { primitives }
+        }
+        "sto" | "slater" => crate::molden::MoldenBasis::Sto,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "basis must be 'gto' or 'sto', got {other:?}"
+            )))
+        }
+    };
+    crate::molden::to_molden_with(
+        &mol,
+        &params,
+        &r,
+        modes.as_ref(),
+        &crate::molden::MoldenOptions {
+            basis: molden_basis,
+            raw_coefficients,
+        },
+    )
+    .map_err(to_py_err)
 }
 
 /// Dipole derivatives: the dense `3N x 3` atomic polar tensor.
@@ -948,6 +1180,7 @@ fn ir_spectrum(
     )?;
     d.set_item("mode_vectors", ir.mode_vectors.clone())?;
     d.set_item("n_zero_modes", ir.n_zero_modes)?;
+    d.set_item("vibrational_indices", ir.vibrational_indices.clone())?;
     d.set_item(
         "vibrational_frequencies_cm",
         bands.iter().map(|b| b.0).collect::<Vec<_>>(),
@@ -1019,12 +1252,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::python_pbc::periodic_hessian, m)?)?;
     m.add_function(wrap_pyfunction!(gradient, m)?)?;
     m.add_function(wrap_pyfunction!(forces, m)?)?;
+    m.add_function(wrap_pyfunction!(stability, m)?)?;
     m.add_function(wrap_pyfunction!(optimize, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_transition_state, m)?)?;
     m.add_function(wrap_pyfunction!(frequencies, m)?)?;
     m.add_function(wrap_pyfunction!(hessian, m)?)?;
     m.add_function(wrap_pyfunction!(calculate, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_pbc::stress, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::python_pbc::relax_cell, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_pbc::phonons, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_pbc::band_structure, m)?)?;
     m.add_function(wrap_pyfunction!(crate::python_pbc::phonons_dfpt, m)?)?;

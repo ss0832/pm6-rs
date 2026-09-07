@@ -379,6 +379,7 @@ pub fn ewald(
             p.recip_cutoff,
             &mut energy,
             &mut gradient,
+            &mut potential,
         )?,
         _ => return None,
     }
@@ -753,6 +754,21 @@ fn slab_frame(cell: &Cell) -> Option<(usize, usize, usize, Vec3)> {
 /// with `s_ij` the in-plane separation, `z_ij` the separation along the normal
 /// and `A` the cell area. The `G = 0` term is what a 3D code cannot supply; it
 /// carries the slab's dipole physics.
+///
+/// # Site potentials
+///
+/// `potential` was **not** an argument here until 0.2.6, so a slab's site potentials carried the
+/// real-space half and the self term and nothing else — no reciprocal sum and no `G = 0` term.
+/// The *energy* was right, and `slab_2d_agrees_with_vacuum_padded_3d` pinned it; nothing pinned
+/// the potentials, because `site_potentials_reproduce_the_energy` ran on a 3-D cubic cell alone.
+///
+/// It is not a small omission. On a neutral water molecule with hand-set charges in a 6 Å cell
+/// the missing part is **8.1 eV**, and `pbc::fock::long_range_potential` puts this array on the
+/// Fock diagonal of every 2-D cell — so it reached slab SCF energies, forces, and anything built
+/// on them.
+///
+/// Both terms are written as full `(i, j)` double sums with no ½, the same convention
+/// [`recip_3d`] uses, so `φ_i = ∂E/∂q_i` carries a factor of two.
 #[allow(clippy::too_many_arguments)]
 fn recip_2d(
     positions: &[Vec3],
@@ -762,6 +778,7 @@ fn recip_2d(
     g_max: f64,
     energy: &mut f64,
     gradient: &mut [Vec3],
+    potential: &mut [f64],
 ) -> Option<()> {
     let (ia, ib, _free, normal) = slab_frame(cell)?;
     let b = cell.reciprocal()?;
@@ -813,6 +830,7 @@ fn recip_2d(
                     let f = tp + tm;
                     let qq = charges[i] * charges[j];
                     *energy += pref * qq * cp * f;
+                    potential[i] += 2.0 * pref * charges[j] * cp * f;
                     // The exponential parts of df/dz cancel exactly, leaving
                     // df/dz = G[e^{Gz}erfc(u+) − e^{−Gz}erfc(u−)].
                     let dfdz = gn * (tp - tm);
@@ -838,6 +856,7 @@ fn recip_2d(
             // right normalisation with no extra ½.
             let e0 = z * erf(alpha * z) + (-alpha * alpha * z * z).exp() / (alpha * sqrt_pi);
             *energy -= PI / area * qq * e0;
+            potential[i] -= 2.0 * PI / area * charges[j] * e0;
             // g'(z) = erf(αz) exactly — the Gaussian pieces cancel. Factor 2 for
             // the same reason as the reciprocal term above.
             gradient[i] += normal * (2.0 * PI / area * qq * erf(alpha * z));
@@ -1294,33 +1313,45 @@ mod tests {
 
     /// `E = ½ Σ q_i φ_i` plus the background must reproduce the energy, which
     /// checks the site potentials against the energy expression.
+    ///
+    /// **In every dimensionality.** This ran on a 3-D cubic cell alone until 0.2.6, which left
+    /// the slab and wire site potentials with no test at all: `slab_2d_agrees_with_vacuum_padded_3d`
+    /// pins the slab *energy*, and nothing pinned the array of per-site potentials that
+    /// `pbc::fock::long_range_potential` — and so the Fock diagonal of every 2-D cell — is built
+    /// from. An energy can be right while the potentials it is not actually computed from are
+    /// wrong, and that is exactly what had happened.
     #[test]
     fn site_potentials_reproduce_the_energy() {
-        let cell = Cell::cubic(6.0);
         let pos = vec![
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(3.0, 3.0, 3.0),
             Vec3::new(1.0, 4.0, 2.0),
         ];
         let q = vec![1.0, -0.6, -0.4];
-        let r = ewald(
-            &pos,
-            &q,
-            &cell,
-            &EwaldParams::default(),
-            ChargedCellCorrection::Background,
-        )
-        .unwrap();
-        let from_phi: f64 = 0.5
-            * q.iter()
-                .zip(&r.potential)
-                .map(|(qi, phi)| qi * phi)
-                .sum::<f64>();
-        assert!(
-            (from_phi - (r.energy - r.background_energy)).abs() < 1.0e-9,
-            "1/2 sum q phi = {from_phi}, energy without background = {}",
-            r.energy - r.background_energy
-        );
+        for (label, cell) in [
+            ("3-D ", Cell::cubic(6.0)),
+            ("slab", Cell::cubic(6.0).with_pbc([true, true, false])),
+            ("wire", Cell::cubic(6.0).with_pbc([true, false, false])),
+        ] {
+            let r = ewald(
+                &pos,
+                &q,
+                &cell,
+                &EwaldParams::default(),
+                ChargedCellCorrection::Background,
+            )
+            .unwrap();
+            let from_phi: f64 = 0.5
+                * q.iter()
+                    .zip(&r.potential)
+                    .map(|(qi, phi)| qi * phi)
+                    .sum::<f64>();
+            let want = r.energy - r.background_energy;
+            assert!(
+                (from_phi - want).abs() < 1.0e-9,
+                "{label}: 1/2 sum q phi = {from_phi}, energy without background = {want}"
+            );
+        }
     }
 
     /// A charged cell must be finite, must carry a background term, and must

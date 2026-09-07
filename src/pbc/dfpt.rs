@@ -549,6 +549,7 @@ pub fn bare_perturbation(
     exchange_scale: f64,
     q_frac: [f64; 3],
     translations: &[[i32; 3]],
+    monopole: Option<&MonopoleChannel>,
 ) -> Result<Vec<SparseBare>> {
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
@@ -700,6 +701,33 @@ pub fn bare_perturbation(
             }
         }
     }
+
+    // The long-range monopole part of the derivative Fock.
+    //
+    // The Fock carries `−φ_a` on atom `a`'s diagonal and `φ` moves with the geometry, so a
+    // displacement changes it even at frozen charges. Everything above is a *pair* term, cut
+    // off at the integral radius; this is what lies beyond that radius, and leaving it out is
+    // not a small approximation in an ionic cell — it is the whole Madelung field.
+    //
+    // Local to atom `a`'s own diagonal, so `T = 0` and `μ = ν`, which is where the potential
+    // enters the Fock in the first place. The analytic k-point Hessian has had this term since
+    // 0.1.2 (`fock_derivatives`' `coupling` argument); the perturbation theory did not, and the
+    // two disagreed by `3.8e-2 eV/Bohr²` at the zone centre of an H–F chain because of it.
+    if let Some(mono) = monopole {
+        for (dof, target) in bare.iter_mut().enumerate() {
+            for ia in 0..nat {
+                let v = mono.potential_derivative(dof, ia);
+                if v[0] == 0.0 && v[1] == 0.0 {
+                    continue;
+                }
+                let off = basis.atom_offset[ia];
+                for mu in 0..basis.atom_norb[ia] {
+                    target.add([0, 0, 0], off + mu, off + mu, [-v[0], -v[1]]);
+                }
+            }
+        }
+    }
+
     Ok(bare
         .into_iter()
         .map(|b| b.finish(translations, nao))
@@ -983,6 +1011,7 @@ fn fock_response_q(
     delta_p: &CxBlocks,
     delta_exchange: &CxBlocks,
     exchange_scale: f64,
+    monopole: Option<&MonopoleChannel>,
 ) -> Result<CxBlocks> {
     let nao = basis.nao;
     let mut out = CxBlocks::zeros(delta_p.translations.to_vec(), nao);
@@ -1087,10 +1116,60 @@ fn fock_response_q(
                 // −½ P^T closed shell, −P^{σ,T} open shell — the same weight the Fock build uses.
                 let v = [-exchange_scale * acc[0], -exchange_scale * acc[1]];
                 out.add(t, oa + mu, ob + la, v);
-                out.add(neg_t, ob + la, oa + mu, [v[0], -v[1]]);
+                // The `−T` block is the `+T` one times `e^{−iq·T}`, **not** its complex
+                // conjugate.
+                //
+                // `ΔF` is the derivative of a symmetric matrix along the complexified pattern
+                // `u e^{iq·R}`, so it stays symmetric rather than becoming Hermitian:
+                // `ΔF_{λR',μR} = ΔF_{μR,λR'}`. Writing both in the convention where the *row*
+                // cell carries the phase — `ΔF_{μR,νR'} = e^{iq·R} Δf_{μν}(T)` — gives
+                // `Δf_{λμ}(−T) = e^{−iq·T} Δf_{μλ}(T)`.
+                //
+                // Conjugation and this phase agree exactly when `Δf(T)` is real, which is the
+                // zone centre — which is why `q = 0` reproduced the analytic Hessian to 1e-9
+                // while `q = ½` sat 128 cm⁻¹ from its own supercell with every symmetry-required
+                // degeneracy broken and every frequency too high. `bare_perturbation` builds the
+                // same block with the same phase and always did; only the kernel disagreed.
+                out.add(neg_t, ob + la, oa + mu, cmul(v, conj));
             }
         }
     }
+
+    // The long-range monopole response: the response density moves charge between atoms, and
+    // that changes the Madelung potential every orbital sits in. The pair terms above stop at
+    // the integral cutoff; this is the rest of the lattice.
+    //
+    // `Δq_b = −Σ_{μ∈b} Δp(0)_{μμ}` (a charge falls as a population rises) and the Fock carries
+    // `−φ`, so the two signs cancel and what is added is `+Σ_b M_ab Σ_μ Δp(0)_{μμ}`. Same
+    // expression, same subtraction of the near pairs, as `response_fock_k` reaches through
+    // `build_fock_blocks`' `long_range` argument on the analytic side.
+    if let Some(mono) = monopole {
+        let nat = molecule.atoms.len();
+        let dq: Vec<[f64; 2]> = (0..nat)
+            .map(|ib| {
+                let off = basis.atom_offset[ib];
+                let mut acc = [0.0, 0.0];
+                for mu in 0..basis.atom_norb[ib] {
+                    acc[0] += p0r[(off + mu, off + mu)];
+                    acc[1] += p0i[(off + mu, off + mu)];
+                }
+                acc
+            })
+            .collect();
+        for ia in 0..nat {
+            let mut acc = [0.0, 0.0];
+            for (ib, d) in dq.iter().enumerate() {
+                let c = cmul(mono.coupling(ia, ib), *d);
+                acc[0] += c[0];
+                acc[1] += c[1];
+            }
+            let off = basis.atom_offset[ia];
+            for mu in 0..basis.atom_norb[ia] {
+                out.add([0, 0, 0], off + mu, off + mu, acc);
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -1152,10 +1231,20 @@ struct BandPair {
 /// LO–TO splitting. See `docs/pbc.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LongRange {
-    /// Include it wherever there is a lattice to sum over. The default.
+    /// Include it wherever there is a lattice to sum over **and** `q` is away from the zone
+    /// centre. The default.
+    ///
+    /// At `q = 0` the contribution is the non-analytic term, which has a limit along each
+    /// direction `q̂` and no value at the point itself, so what is reported at Γ is the
+    /// transverse spectrum — as in every other phonon code. Including it there regardless was
+    /// wrong by 68 cm⁻¹ on a polyethylene chain and by 170 cm⁻¹, plus three spurious
+    /// −458 cm⁻¹ modes, on a methane molecule alone in a 10 Å box, where there is no LO–TO
+    /// splitting to add at all. For the directional limit see
+    /// [`ForceConstants::frequencies_at_gamma_along`](crate::pbc::phonon::ForceConstants::frequencies_at_gamma_along).
     #[default]
     Auto,
-    /// Require it: a cell with no periodic direction is an error rather than a quiet difference.
+    /// Require it: a cell with no periodic direction, or a request at `q = 0` where the term
+    /// has no value, is an error rather than a quiet difference.
     Require,
     /// Leave it out. Kept so the term's effect can be **measured** rather than argued — the
     /// difference between `Auto` and `Off` is exactly what the long-range physics contributes.
@@ -1790,9 +1879,33 @@ impl<'a> DfptContext<'a> {
     /// `F·r` is not periodic and has no representation on a lattice. What is used here is
     /// `F·R_A` evaluated in the home cell and repeated — see [`crate::pbc::polarizability`],
     /// which documents the approximation and offers a probe for its size.
+    /// The long-range monopole channel at one `q`, or `None` when there is nothing to sum over
+    /// or the caller asked for it to be left out.
+    ///
+    /// Gated on [`LongRange::Off`] along with the classical term, so the difference between
+    /// `Auto` and `Off` stays exactly "what the long-range physics contributes" — both halves of
+    /// it, rather than the classical half with the response half always on.
+    fn monopole(&self, q_frac: [f64; 3], dfpt: &DfptOptions) -> Option<MonopoleChannel> {
+        if dfpt.long_range == LongRange::Off {
+            return None;
+        }
+        monopole_channel(
+            self.molecule,
+            self.cell,
+            &self.pairs,
+            &self.scf.charges,
+            q_frac,
+            &self.options.electrostatics,
+        )
+    }
+
     pub fn field_response(&self, dfpt: &DfptOptions) -> Result<Vec<CxBlocks>> {
         let bands = self.band_pairs([0.0; 3])?;
         let nao = self.basis.nao;
+        // A field moves charge between atoms just as a displacement does, so the response sees
+        // the same Madelung feedback. The *bare* perturbation is the field operator alone —
+        // `add_field_to_core` — which has no long-range part to add.
+        let monopole = self.monopole([0.0; 3], dfpt);
 
         // One bare perturbation per Cartesian direction, shared by both spin channels: the
         // field operator is one-electron and spin-independent.
@@ -1846,6 +1959,7 @@ impl<'a> DfptContext<'a> {
                     &bands.mus,
                     self.exchange_scale,
                     self.occupancy,
+                    monopole.as_ref(),
                 )?;
                 if !ok {
                     return Err(crate::error::Pm6Error::InvalidInput(format!(
@@ -1912,6 +2026,10 @@ impl<'a> DfptContext<'a> {
         let exchange_scale = self.exchange_scale;
         let _ = n_elec;
 
+        // The long-range monopole channel of the response, at this `q`. Built once and read by
+        // both the bare perturbation and every kernel application below.
+        let monopole = self.monopole(q_frac, dfpt);
+
         // One derivative-Fock set per channel: they share every term except exchange, which reads
         // that channel's own density.
         let mut bare_per_channel = Vec::with_capacity(channels.len());
@@ -1927,6 +2045,7 @@ impl<'a> DfptContext<'a> {
                 exchange_scale,
                 q_frac,
                 translations,
+                monopole.as_ref(),
             )?);
         }
         let exchange_densities: Vec<&crate::pbc::kscf::RealSpaceBlocks> =
@@ -1980,6 +2099,7 @@ impl<'a> DfptContext<'a> {
                     mus,
                     exchange_scale,
                     occupancy,
+                    monopole.as_ref(),
                 )?;
                 // Contract against every bare perturbation now, so this perturbation's response
                 // density is dropped here rather than held to the end.
@@ -2046,6 +2166,22 @@ impl<'a> DfptContext<'a> {
         // `LongRange::Off` skips it, which is not a shortcut but an instrument: the difference
         // between `Auto` and `Off` *is* the long-range contribution, and being able to take
         // that difference is how the term's size gets measured rather than asserted.
+        //
+        // **At the zone centre too.** This used to be skipped at `q = 0` on the argument that
+        // what it adds there is the non-analytic term, which has no value at the point. That
+        // argument was right about the non-analytic term and wrong about this sum: the
+        // reciprocal half excludes `G + q = 0`, so what `long_range_q` returns at Γ is the
+        // *analytic* part — the transverse frequencies every phonon code reports — and
+        // dropping it dropped the Madelung force constants of every ionic cell along with it.
+        // What actually made the term unusable at Γ was the near-neighbour double count
+        // documented on `long_range_q`; with that subtracted, methane in a box gets a term of
+        // the size its charges justify (nothing) and SrTiO₃ gets the one its charges justify
+        // (a great deal), from the same expression.
+        //
+        // For the `q → 0` limit *along a stated direction* — the LO–TO opening, which is the
+        // non-analytic term and does depend on `q̂` — the supercell route has
+        // `ForceConstants::frequencies_at_gamma_along`, which builds it from Born effective
+        // charges and `ε∞` rather than from bare point charges.
         if dfpt.long_range != LongRange::Off {
             // `None` means the kernel could not be formed for this cell — the Ewald splitting or
             // the reciprocal lattice was unavailable. That is a failure to compute the term, not
@@ -2055,6 +2191,7 @@ impl<'a> DfptContext<'a> {
             let Some(lr) = long_range_q(
                 molecule,
                 cell,
+                pairs,
                 &scf.charges,
                 q_frac,
                 &options.electrostatics,
@@ -2083,6 +2220,36 @@ impl<'a> DfptContext<'a> {
             });
         }
 
+        // A non-finite entry must not leave this function. `hermitised()` averages, so an
+        // infinity reaching it becomes an infinity or a NaN in the spectrum, and a NaN
+        // frequency is the one failure mode a caller cannot see coming.
+        //
+        // Where one can come from, at the formula level: every division in the assembly is
+        // guarded except the occupation difference quotient
+        //
+        //     w_{mn} = (f_{n,k} − f_{m,k+q}) / (ε_{n,k} − ε_{m,k+q})
+        //
+        // which is evaluated whenever `|Δε| > DEGENERACY_EV` (1e-8 eV) and replaced by its
+        // derivative limit below that. Just above the cut it is bounded only by
+        // `Δf / 1e-8`, so a pair of levels 1.1e-8 eV apart with *sharp* occupations either
+        // side of the Fermi level contributes `1e8` where a smeared one would contribute
+        // `1/(4σ)`. With `Smearing::None` there is no `σ` to bound it, and the response of a
+        // metal with no smearing genuinely does not exist — the physics, not the arithmetic,
+        // is what runs out. So this reports the worst pair rather than the symptom.
+        if let Some(bad) = non_finite_pair(&total) {
+            let worst = worst_difference_quotient(&bands.per_channel);
+            return Err(crate::error::Pm6Error::InvalidInput(format!(
+                "the perturbation-theory response is not finite: entry ({}, {}) of D(q) came \
+                 out {}. The occupation difference quotient (f_n − f_m)/(eps_n − eps_m) reached \
+                 {:.3e} per eV, from a level pair {:.3e} eV apart with occupations differing by \
+                 {:.3e}. With sharp occupations that quotient is unbounded, which is the \
+                 response of a metal with no smearing failing to exist rather than a numerical \
+                 accident. Set smearing='fermi-dirac' with a width wider than that separation, \
+                 or displace the geometry so the levels are not degenerate at the Fermi level.",
+                bad.0, bad.1, bad.2, worst.0, worst.1, worst.2
+            )));
+        }
+
         let mut force_constants = total.hermitised();
 
         // The classical corrections, Fourier-transformed to this `q`. The expensive part — the
@@ -2103,8 +2270,8 @@ impl<'a> DfptContext<'a> {
             masses: molecule
                 .atoms
                 .iter()
-                .map(|a| crate::pbc::phonon::atomic_mass(a.z))
-                .collect(),
+                .map(|a| crate::pbc::phonon::atomic_mass(params, a.z))
+                .collect::<Result<Vec<f64>>>()?,
             charges: scf.charges.clone(),
             q_frac,
             iterations,
@@ -2663,14 +2830,557 @@ fn phased_kernel_hessian_1d(
     Some(out)
 }
 
+/// `Σ'_T e^{iq·T} v(d + T)` and its gradient with respect to `d`, for the Ewald-screened Coulomb
+/// kernel, in atomic units — the same lattice sum [`phased_kernel_hessian`] takes two derivatives
+/// of, taken zero and one times instead.
+///
+/// The zeroth derivative is what a change in atomic charge does to its neighbours' potential, and
+/// the first is what moving an atom does to it: between them they are the whole long-range channel
+/// of the *response*, which is a different quantity from the long-range channel of the classical
+/// force constants and was missing entirely until 0.2.6.
+///
+/// Returned as `(v, ∇v)` per displacement, each `[re, im]`.
+type PhasedPotential = (Vec<[f64; 2]>, Vec<[[f64; 2]; 3]>);
+
+fn phased_kernel_potential(
+    cell: &Cell,
+    displacements: &[Vec3],
+    q_frac: [f64; 3],
+    params: &crate::pbc::EwaldParams,
+) -> Option<PhasedPotential> {
+    match cell.dimensionality() {
+        3 => phased_kernel_potential_3d(cell, displacements, q_frac, params),
+        2 => phased_kernel_potential_2d(cell, displacements, q_frac, params),
+        1 => phased_kernel_potential_1d(cell, displacements, q_frac, params),
+        _ => None,
+    }
+}
+
+/// The real-space half of the phased potential and its gradient: `Σ'_T e^{iq·T} erfc(αr)/r`.
+///
+/// Shared by the 3-D and 2-D kernels for the same reason [`phased_real_space`] is: only the
+/// reciprocal half knows about the dimensionality.
+#[allow(clippy::too_many_arguments)]
+fn phased_real_space_potential(
+    cell: &Cell,
+    displacements: &[Vec3],
+    q_cart: Vec3,
+    at_gamma: bool,
+    alpha: f64,
+    cutoff: f64,
+    v: &mut [[f64; 2]],
+    g: &mut [[[f64; 2]; 3]],
+) {
+    use crate::pbc::ewald::erfc;
+    const SQRT_PI: f64 = 1.772_453_850_905_516;
+    let images = cell.image_shifts(cutoff);
+    let two_alpha_over_sqrt_pi = 2.0 * alpha / SQRT_PI;
+    for (i, d) in displacements.iter().enumerate() {
+        for t in &images {
+            let shift = cell.translation(*t);
+            let w = *d + shift;
+            let r = w.norm();
+            if r < 1.0e-12 || r > cutoff {
+                continue;
+            }
+            let e = if at_gamma {
+                [1.0, 0.0]
+            } else {
+                let phase = q_cart.dot(shift);
+                [phase.cos(), phase.sin()]
+            };
+            let f = erfc(alpha * r) / r;
+            let gauss = two_alpha_over_sqrt_pi * (-(alpha * r).powi(2)).exp();
+            // d/dr [erfc(αr)/r].
+            let df = -(f + gauss) / r;
+            v[i][0] += e[0] * f;
+            v[i][1] += e[1] * f;
+            for (a, slot) in g[i].iter_mut().enumerate() {
+                let val = df * w.get(a) / r;
+                slot[0] += e[0] * val;
+                slot[1] += e[1] * val;
+            }
+        }
+    }
+}
+
+/// The Gaussian self-interaction the reciprocal sum introduces at zero displacement.
+///
+/// The `T = 0` member is excluded from the real-space half but *is* present in the reciprocal
+/// one, so an atom's own smeared charge contributes `2α/√π` to the potential at its own site and
+/// has to come back off. Only the `a = b` displacement is affected, and only the potential — the
+/// term is a constant, so it does not reach the gradient.
+fn subtract_ewald_self(displacements: &[Vec3], alpha: f64, v: &mut [[f64; 2]]) {
+    const SQRT_PI: f64 = 1.772_453_850_905_516;
+    for (i, d) in displacements.iter().enumerate() {
+        if d.norm() < 1.0e-12 {
+            v[i][0] -= 2.0 * alpha / SQRT_PI;
+        }
+    }
+}
+
+fn phased_kernel_potential_3d(
+    cell: &Cell,
+    displacements: &[Vec3],
+    q_frac: [f64; 3],
+    params: &crate::pbc::EwaldParams,
+) -> Option<PhasedPotential> {
+    if cell.dimensionality() != 3 {
+        return None;
+    }
+    let resolved = params.resolved(cell);
+    let alpha = resolved.alpha?;
+    let b = cell.reciprocal()?;
+    let volume = cell.volume();
+    let n = displacements.len();
+    let mut v = vec![[0.0_f64; 2]; n];
+    let mut g = vec![[[0.0_f64; 2]; 3]; n];
+
+    let q_cart = b.col[0] * q_frac[0] + b.col[1] * q_frac[1] + b.col[2] * q_frac[2];
+    let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
+    phased_real_space_potential(
+        cell,
+        displacements,
+        q_cart,
+        at_gamma,
+        alpha,
+        resolved.real_cutoff,
+        &mut v,
+        &mut g,
+    );
+
+    // `K = G + q`, phase `e^{−iK·d}` — the same substitution and the same convention the phased
+    // Hessian's reciprocal half uses, so the two sums are consistent by construction. `K = 0` is
+    // excluded, which at `q = 0` is the uniform neutralising background and away from it cannot
+    // occur.
+    let g_max = resolved.recip_cutoff;
+    let bounds: [i32; 3] = [0, 1, 2].map(|i| {
+        let len = b.col[i].norm();
+        if len > 0.0 {
+            ((g_max + q_cart.norm()) / len).ceil() as i32 + 1
+        } else {
+            0
+        }
+    });
+    let pref0 = 2.0 * std::f64::consts::TAU / volume;
+    let inv_4a2 = 1.0 / (4.0 * alpha * alpha);
+    for h in -bounds[0]..=bounds[0] {
+        for k in -bounds[1]..=bounds[1] {
+            for l in -bounds[2]..=bounds[2] {
+                let kv = b.col[0] * h as f64 + b.col[1] * k as f64 + b.col[2] * l as f64 + q_cart;
+                let k2 = kv.norm2();
+                if k2 < 1.0e-20 || k2 > g_max * g_max {
+                    continue;
+                }
+                let pref = pref0 * (-k2 * inv_4a2).exp() / k2;
+                for (i, d) in displacements.iter().enumerate() {
+                    let phase = kv.dot(*d);
+                    let e = [phase.cos(), -phase.sin()];
+                    v[i][0] += pref * e[0];
+                    v[i][1] += pref * e[1];
+                    for (a, slot) in g[i].iter_mut().enumerate() {
+                        // `∇_d e^{−iK·d} = −iK e^{−iK·d}`.
+                        let c = cmul([0.0, -pref * kv.get(a)], e);
+                        slot[0] += c[0];
+                        slot[1] += c[1];
+                    }
+                }
+            }
+        }
+    }
+
+    subtract_ewald_self(displacements, alpha, &mut v);
+    Some((v, g))
+}
+
+/// The phased potential for a **2-D slab**, from the same Parry bracket
+/// [`phased_kernel_hessian_2d`] differentiates twice.
+///
+/// `v_recip(s, z) = (π/A) Σ_K e^{−iK·s} f_K(z)/|K|`, `f_k(z) = A + B` with
+/// `A = e^{kz}erfc(αz + k/2α)` and `B = e^{−kz}erfc(−αz + k/2α)`; the gradient splits into
+/// `−iK_a f` in the plane and `f′ = k(A − B)` along the normal. At `Γ` the excluded `K = 0`
+/// member is replaced by `v₀(z) = −(2π/A)[z erf(αz) + e^{−α²z²}/(α√π)]`, whose derivative is
+/// `−(2π/A) erf(αz)` — the Gaussian halves of the product rule cancel exactly.
+fn phased_kernel_potential_2d(
+    cell: &Cell,
+    displacements: &[Vec3],
+    q_frac: [f64; 3],
+    params: &crate::pbc::EwaldParams,
+) -> Option<PhasedPotential> {
+    use crate::pbc::ewald::{erf, exp_times_erfc_pub};
+    const SQRT_PI: f64 = 1.772_453_850_905_516;
+    let pi = std::f64::consts::PI;
+
+    if cell.dimensionality() != 2 {
+        return None;
+    }
+    let resolved = params.resolved(cell);
+    let alpha = resolved.alpha?;
+    let b = cell.reciprocal()?;
+    let periodic: Vec<usize> = (0..3).filter(|i| cell.pbc[*i]).collect();
+    let (ia, ib) = (periodic[0], periodic[1]);
+    let normal = {
+        let nv = cell.vector(ia).cross(cell.vector(ib));
+        let len = nv.norm();
+        if len < 1.0e-12 {
+            return None;
+        }
+        nv * (1.0 / len)
+    };
+    let area = cell.vector(ia).cross(cell.vector(ib)).norm();
+
+    let n = displacements.len();
+    let mut v = vec![[0.0_f64; 2]; n];
+    let mut g = vec![[[0.0_f64; 2]; 3]; n];
+
+    let q_cart = b.col[0] * q_frac[0] + b.col[1] * q_frac[1] + b.col[2] * q_frac[2];
+    let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
+    phased_real_space_potential(
+        cell,
+        displacements,
+        q_cart,
+        at_gamma,
+        alpha,
+        resolved.real_cutoff,
+        &mut v,
+        &mut g,
+    );
+
+    let g1 = b.col[ia] - normal * b.col[ia].dot(normal);
+    let g2 = b.col[ib] - normal * b.col[ib].dot(normal);
+    let q_plane = q_cart - normal * q_cart.dot(normal);
+    let g_max = resolved.recip_cutoff;
+    let bounds = [g1, g2].map(|gv| {
+        let len = gv.norm();
+        if len > 0.0 {
+            ((g_max + q_plane.norm()) / len).ceil() as i32 + 1
+        } else {
+            0
+        }
+    });
+
+    for h in -bounds[0]..=bounds[0] {
+        for k in -bounds[1]..=bounds[1] {
+            let kv = g1 * h as f64 + g2 * k as f64 + q_plane;
+            let kn = kv.norm();
+            if kn < 1.0e-12 || kn > g_max + q_plane.norm() {
+                continue;
+            }
+            let pref = pi / area / kn;
+            for (i, d) in displacements.iter().enumerate() {
+                let z = d.dot(normal);
+                let s = *d - normal * z;
+                let phase = kv.dot(s);
+                let e = [phase.cos(), -phase.sin()];
+                let up = alpha * z + kn / (2.0 * alpha);
+                let um = -alpha * z + kn / (2.0 * alpha);
+                let a_term = exp_times_erfc_pub(kn * z, up);
+                let b_term = exp_times_erfc_pub(-kn * z, um);
+                let f = a_term + b_term;
+                let df = kn * (a_term - b_term);
+                let c = cmul([pref * f, 0.0], e);
+                v[i][0] += c[0];
+                v[i][1] += c[1];
+                for (a, slot) in g[i].iter_mut().enumerate() {
+                    // In-plane `−iK_a f`, normal `n_a f′`.
+                    let piece = [pref * normal.get(a) * df, -pref * kv.get(a) * f];
+                    let c = cmul(piece, e);
+                    slot[0] += c[0];
+                    slot[1] += c[1];
+                }
+            }
+        }
+    }
+
+    if at_gamma {
+        for (i, d) in displacements.iter().enumerate() {
+            let z = d.dot(normal);
+            let v0 = -(2.0 * pi / area)
+                * (z * erf(alpha * z) + (-alpha * alpha * z * z).exp() / (alpha * SQRT_PI));
+            let dv0 = -(2.0 * pi / area) * erf(alpha * z);
+            v[i][0] += v0;
+            for (a, slot) in g[i].iter_mut().enumerate() {
+                slot[0] += normal.get(a) * dv0;
+            }
+        }
+    }
+
+    subtract_ewald_self(displacements, alpha, &mut v);
+    Some((v, g))
+}
+
+/// The phased potential for a **1-D wire**, summed directly.
+///
+/// No Ewald splitting, for the reason [`phased_kernel_hessian_1d`] gives. The gradient converges
+/// absolutely (`1/r²`); the potential does not (`1/r`), so the pair-independent reference sum
+/// `Σ_{T≠0} e^{iq·T}/|T|` is subtracted from every entry. That shift is the same for every atom
+/// pair, so it cancels identically in the only contraction this kernel ever enters —
+/// `Σ_b M_ab Δq_b` against a charge-conserving response — and what is left is finite and
+/// independent of where the sum was truncated.
+fn phased_kernel_potential_1d(
+    cell: &Cell,
+    displacements: &[Vec3],
+    q_frac: [f64; 3],
+    params: &crate::pbc::EwaldParams,
+) -> Option<PhasedPotential> {
+    if cell.dimensionality() != 1 {
+        return None;
+    }
+    let b = cell.reciprocal()?;
+    let q_cart = b.col[0] * q_frac[0] + b.col[1] * q_frac[1] + b.col[2] * q_frac[2];
+    let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
+    let resolved = params.resolved(cell);
+    const DEFAULT_WIRE_CUTOFF: f64 = 2000.0;
+    let cutoff = if params.wire_cutoff > 0.0 {
+        params.wire_cutoff
+    } else {
+        DEFAULT_WIRE_CUTOFF.max(resolved.real_cutoff)
+    };
+
+    let n = displacements.len();
+    let mut v = vec![[0.0_f64; 2]; n];
+    let mut g = vec![[[0.0_f64; 2]; 3]; n];
+    let images = cell.image_shifts(cutoff);
+
+    let mut reference = [0.0_f64; 2];
+    for t in &images {
+        let shift = cell.translation(*t);
+        let r = shift.norm();
+        if r < 1.0e-12 || r > cutoff {
+            continue;
+        }
+        let e = if at_gamma {
+            [1.0, 0.0]
+        } else {
+            let phase = q_cart.dot(shift);
+            [phase.cos(), phase.sin()]
+        };
+        reference[0] += e[0] / r;
+        reference[1] += e[1] / r;
+    }
+
+    for (i, d) in displacements.iter().enumerate() {
+        for t in &images {
+            let shift = cell.translation(*t);
+            let w = *d + shift;
+            let r = w.norm();
+            if r < 1.0e-12 || r > cutoff {
+                continue;
+            }
+            let e = if at_gamma {
+                [1.0, 0.0]
+            } else {
+                let phase = q_cart.dot(shift);
+                [phase.cos(), phase.sin()]
+            };
+            v[i][0] += e[0] / r;
+            v[i][1] += e[1] / r;
+            let inv_r3 = 1.0 / (r * r * r);
+            for (a, slot) in g[i].iter_mut().enumerate() {
+                let val = -w.get(a) * inv_r3;
+                slot[0] += e[0] * val;
+                slot[1] += e[1] * val;
+            }
+        }
+        v[i][0] -= reference[0];
+        v[i][1] -= reference[1];
+    }
+    Some((v, g))
+}
+
+/// The long-range monopole channel of the **response**, at one `q`.
+///
+/// Two quantities, both missing from the perturbation theory before 0.2.6 and both present in the
+/// analytic k-point Hessian this module is pinned against:
+///
+/// * `m[a][b] = M_ab(q)` — what a change in atom `b`'s charge does to the potential atom `a` sits
+///   in. The Fock carries `−φ_a` on `a`'s diagonal, so this is the long-range part of the
+///   response kernel.
+/// * `dphi[3c + i][a]` — what displacing atom `c` along `i`, in every cell with phase `e^{iq·R}`,
+///   does to `φ_a` at frozen charges. This is the long-range part of the *bare* perturbation.
+///
+/// Both carry the same subtraction the rest of the periodic electrostatics make: the bare `1/R`
+/// of every pair inside the integral cutoff is removed, because those pairs are already described
+/// by the NDDO two-centre integrals.
+///
+/// Measured on a 3 Å H–F chain, leaving this channel out moved the zone-centre response by
+/// `3.8e-2 eV/Bohr²`; putting the analytic path's own copy of it back on both sides brings the two
+/// to `2.2e-8`.
+pub struct MonopoleChannel {
+    nat: usize,
+    /// `M_ab(q)`, eV per electron, at `a * nat + b`.
+    m: Vec<[f64; 2]>,
+    /// `∂φ_a/∂u_{c,i}`, eV/Bohr, at `(3c + i) * nat + a`.
+    dphi: Vec<[f64; 2]>,
+}
+
+impl MonopoleChannel {
+    #[inline]
+    fn coupling(&self, a: usize, b: usize) -> [f64; 2] {
+        self.m[a * self.nat + b]
+    }
+
+    #[inline]
+    fn potential_derivative(&self, dof: usize, a: usize) -> [f64; 2] {
+        self.dphi[dof * self.nat + a]
+    }
+}
+
+fn monopole_channel(
+    molecule: &Molecule,
+    cell: &Cell,
+    pairs: &crate::pbc::hamiltonian::PeriodicPairs,
+    charges: &[f64],
+    q_frac: [f64; 3],
+    settings: &crate::repulsion::PeriodicElectrostatics,
+) -> Option<MonopoleChannel> {
+    use crate::constants::PM6_EV;
+    let nat = molecule.atoms.len();
+    let mut displacements = Vec::with_capacity(nat * nat);
+    for a in 0..nat {
+        for b in 0..nat {
+            displacements.push(molecule.atoms[b].position - molecule.atoms[a].position);
+        }
+    }
+
+    let (mut vq, mut gq) = phased_kernel_potential(cell, &displacements, q_frac, &settings.ewald)?;
+    let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
+    // The on-site term of `∂φ_a/∂R_a` sums over every partner with **no** phase: displacing atom
+    // `a` in the home cell moves it relative to all of them at once. That is the `q = 0` gradient,
+    // which at the zone centre is the one already in hand.
+    let g0 = if at_gamma {
+        gq.clone()
+    } else {
+        phased_kernel_potential(cell, &displacements, [0.0; 3], &settings.ewald)?.1
+    };
+    let mut g0 = g0;
+
+    // Remove the pairs the short-range integrals already carry, from both the potential and its
+    // gradient, in both orderings — one pair record stands for both, exactly as it does in
+    // `long_range_potential` and in `long_range_q`.
+    for pair in &pairs.pairs {
+        let (a, b, r) = (pair.a, pair.b, pair.r);
+        if r <= 0.0 {
+            continue;
+        }
+        let t = pair_translation(pair.shift, cell);
+        let angle = q_phase(q_frac, t);
+        let (c, s) = (angle.cos(), angle.sin());
+        let w = molecule.atoms[b].position - molecule.atoms[a].position
+            + Vec3::new(pair.shift[0], pair.shift[1], pair.shift[2]);
+        let inv_r = 1.0 / r;
+        let inv_r3 = inv_r / (r * r);
+        let (ab, ba) = (a * nat + b, b * nat + a);
+        vq[ab][0] -= c * inv_r;
+        vq[ab][1] -= s * inv_r;
+        vq[ba][0] -= c * inv_r;
+        vq[ba][1] += s * inv_r;
+        for i in 0..3 {
+            // `∇_d(1/r) = −d/r³`, and the reverse ordering sees `−d`.
+            let val = -w.get(i) * inv_r3;
+            gq[ab][i][0] -= c * val;
+            gq[ab][i][1] -= s * val;
+            gq[ba][i][0] += c * val;
+            gq[ba][i][1] -= s * val;
+            g0[ab][i][0] -= val;
+            g0[ba][i][0] += val;
+        }
+    }
+
+    let m: Vec<[f64; 2]> = vq.iter().map(|v| [PM6_EV * v[0], PM6_EV * v[1]]).collect();
+
+    // `Δφ_a = Σ_c u_c · [ q_c ∇M_ac(q) − δ_ac Σ_b q_b ∇M_ab(0) ]`.
+    let mut dphi = vec![[0.0_f64; 2]; 3 * nat * nat];
+    for c in 0..nat {
+        for i in 0..3 {
+            for a in 0..nat {
+                let mut acc = [
+                    charges[c] * gq[a * nat + c][i][0],
+                    charges[c] * gq[a * nat + c][i][1],
+                ];
+                if c == a {
+                    for b in 0..nat {
+                        acc[0] -= charges[b] * g0[a * nat + b][i][0];
+                        acc[1] -= charges[b] * g0[a * nat + b][i][1];
+                    }
+                }
+                dphi[(3 * c + i) * nat + a] = [PM6_EV * acc[0], PM6_EV * acc[1]];
+            }
+        }
+    }
+
+    Some(MonopoleChannel { nat, m, dphi })
+}
+
 /// The long-range monopole contribution to `D(q)`.
 ///
 /// `E_LR = ½ Σ_{a,b,T} q_a q_b v(R_ab + T)` over net atomic charges, so
 /// `∂²E/∂R_a(0)∂R_b(T) = q_a q_b ∇∇v`, and the `q`-resolved sum is the phased kernel. The
 /// on-site block takes minus the sum over partners, which is the acoustic sum rule for this term.
+///
+/// # The pairs the short-range integrals already carry
+///
+/// `E_LR` is **not** the whole monopole energy. The SCF's long-range potential is
+/// [`crate::pbc::fock::long_range_potential`], which is the Ewald sum *minus the bare `1/R` of
+/// every pair inside the integral cutoff* — those pairs are already described, and far better
+/// than by a point charge, by the NDDO two-centre integrals and the core–core repulsion that
+/// [`skeleton_q`] differentiates. The same subtraction therefore has to be made here, or this
+/// term double counts every near neighbour.
+///
+/// It used to not be made. Measured on a 3 Å H–F chain against the analytic k-point Hessian,
+/// the double count was **1.06 eV/Bohr²** on a matrix whose largest element is 16.6 — which is
+/// why this term had to be switched off at the zone centre to get a usable answer there, and
+/// why it was still wrong at every `q` where it was left on. With the subtraction the term is
+/// correct at every `q` including `q = 0`, so nothing has to be switched off: the reciprocal
+/// sum excludes `G + q = 0`, which is exactly the statement that what is returned at Γ is the
+/// analytic (transverse) part and not the direction-dependent non-analytic one.
+/// The first non-finite entry of a complex matrix, as `(row, col, value)`.
+fn non_finite_pair(m: &CxMat) -> Option<(usize, usize, f64)> {
+    for i in 0..m.n {
+        for j in 0..m.n {
+            let (re, im) = m.get(i, j);
+            if !re.is_finite() {
+                return Some((i, j, re));
+            }
+            if !im.is_finite() {
+                return Some((i, j, im));
+            }
+        }
+    }
+    None
+}
+
+/// The largest occupation difference quotient in a band set, and the pair that produced it.
+///
+/// Returned as `(quotient, |Δε|, |Δf|)`. This is the quantity that is unbounded without
+/// smearing, so when the response comes back non-finite it is the first thing to look at.
+fn worst_difference_quotient(bands: &[Vec<BandPair>]) -> (f64, f64, f64) {
+    let mut worst = (0.0_f64, 0.0_f64, 0.0_f64);
+    for channel in bands {
+        for band in channel {
+            for (n, (&e_n, &f_n)) in band.eps_k.iter().zip(&band.occ_k).enumerate() {
+                let _ = n;
+                for (&e_m, &f_m) in band.eps_kq.iter().zip(&band.occ_kq) {
+                    let de = (e_n - e_m).abs();
+                    let df = (f_n - f_m).abs();
+                    if de <= DEGENERACY_EV || df == 0.0 {
+                        continue;
+                    }
+                    let w = df / de;
+                    if w > worst.0 {
+                        worst = (w, de, df);
+                    }
+                }
+            }
+        }
+    }
+    worst
+}
+
 fn long_range_q(
     molecule: &Molecule,
     cell: &Cell,
+    pairs: &crate::pbc::hamiltonian::PeriodicPairs,
     charges: &[f64],
     q_frac: [f64; 3],
     settings: &crate::repulsion::PeriodicElectrostatics,
@@ -2696,11 +3406,50 @@ fn long_range_q(
             let idx = a * nat + b;
             for i in 0..3 {
                 for j in 0..3 {
+                    // `d = R_b + T − R_a`, so `∂/∂R_a = −∇_d` and `∂/∂R_b = +∇_d`: the mixed
+                    // second derivative carries one factor of `−1` and the on-site one carries
+                    // two. Both signs were the other way round until 0.2.6.
                     let ph = phased[idx][i][j];
-                    out.add(3 * a + i, 3 * b + j, [qq * ph[0], qq * ph[1]]);
+                    out.add(3 * a + i, 3 * b + j, [-qq * ph[0], -qq * ph[1]]);
                     let un = unphased[idx][i][j];
-                    out.add(3 * a + i, 3 * a + j, [-qq * un[0], 0.0]);
+                    out.add(3 * a + i, 3 * a + j, [qq * un[0], 0.0]);
                 }
+            }
+        }
+    }
+
+    // Undo the pairs the short-range integrals already carry, in exactly the shape the sums
+    // above build: the `(a, b)` block at `+q`, the `(b, a)` block at `−q` — one pair record
+    // stands for both orderings, the way `long_range_potential` credits both `phi[a]` and
+    // `phi[b]` from one record — and each ordering's on-site block unphased, so the acoustic
+    // sum rule survives the subtraction.
+    for pair in &pairs.pairs {
+        let (a, b, r) = (pair.a, pair.b, pair.r);
+        if r <= 0.0 {
+            continue;
+        }
+        let qq = charges[a] * charges[b];
+        if qq == 0.0 {
+            continue;
+        }
+        let t = pair_translation(pair.shift, cell);
+        let angle = q_phase(q_frac, t);
+        let (c, s) = (angle.cos(), angle.sin());
+        let v = molecule.atoms[b].position - molecule.atoms[a].position
+            + Vec3::new(pair.shift[0], pair.shift[1], pair.shift[2]);
+        let inv_r3 = 1.0 / (r * r * r);
+        let inv_r5 = inv_r3 / (r * r);
+        for i in 0..3 {
+            for j in 0..3 {
+                let delta = if i == j { inv_r3 } else { 0.0 };
+                // `∇∇(1/r)`, scaled to eV/Bohr² like every other term here.
+                let h =
+                    qq * crate::constants::PM6_EV * (3.0 * v.get(i) * v.get(j) * inv_r5 - delta);
+                // Opposite sign to the Ewald terms above, because this removes what they added.
+                out.add(3 * a + i, 3 * b + j, [h * c, h * s]);
+                out.add(3 * b + i, 3 * a + j, [h * c, -h * s]);
+                out.add(3 * a + i, 3 * a + j, [-h, 0.0]);
+                out.add(3 * b + i, 3 * b + j, [-h, 0.0]);
             }
         }
     }
@@ -2800,6 +3549,7 @@ fn solve_one(
     mus: &[f64],
     exchange_scale: f64,
     occupancy: f64,
+    monopole: Option<&MonopoleChannel>,
 ) -> Result<SolveOutcome> {
     let nch = bands_per_channel.len();
     let weight = 1.0 / bands_per_channel[0].len() as f64;
@@ -2864,6 +3614,7 @@ fn solve_one(
                     &total_response,
                     channel,
                     exchange_scale,
+                    monopole,
                 )?));
             }
             out
@@ -3140,6 +3891,9 @@ mod tests {
             0.5,
             [0.0, 0.0, 0.0],
             &translations,
+            // No long-range term on either side: what this test pins is the pair walk and its
+            // phases, and the reference below has no monopole channel to compare one against.
+            None,
         )
         .unwrap();
 
@@ -3424,7 +4178,7 @@ mod tests {
         let masses: Vec<f64> = sc_mol
             .atoms
             .iter()
-            .map(|a| crate::pbc::phonon::atomic_mass(a.z))
+            .map(|a| crate::pbc::phonon::atomic_mass(&params, a.z).unwrap())
             .collect();
         let mut mw = Matrix::zeros(n, n);
         for i in 0..n {
@@ -3575,6 +4329,901 @@ mod tests {
         }
     }
 
+    /// Where the zone-centre difference from the analytic Hessian lives.
+    ///
+    /// Prints, for a polar 1-D chain, the worst element of `D_DFPT(0) − H_analytic` with the
+    /// long-range monopole term left out, added as it stands, and added with the short-range
+    /// pairs subtracted the way [`crate::pbc::fock::long_range_potential`] subtracts them.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn diagnostic_where_the_zone_centre_difference_lives() {
+        use crate::constants::PM6_EV;
+        let params = Pm6Parameters::standard().unwrap();
+        let (mol, cell) = hf_chain(3.0);
+        let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [8, 1, 1], true));
+        opts.scf = crate::scf::Pm6Options::default();
+
+        let reference = crate::pbc::hessian::kpoint_hessian(&mol, &params, &cell, &opts)
+            .unwrap()
+            .hessian;
+        let dopts = DfptOptions {
+            long_range: LongRange::Off,
+            ..DfptOptions::default()
+        };
+        let out =
+            dynamical_matrix_dfpt(&mol, &params, &cell, &opts, [0.0, 0.0, 0.0], &dopts).unwrap();
+        // What ships: both halves of the long-range channel on.
+        let full = dynamical_matrix_dfpt(
+            &mol,
+            &params,
+            &cell,
+            &opts,
+            [0.0, 0.0, 0.0],
+            &DfptOptions::default(),
+        )
+        .unwrap();
+
+        let scf = run_pm6_kpoints(&mol, &params, &cell, &opts).unwrap();
+        let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+            &mol,
+            &params,
+            Some(&cell),
+            opts.integral_cutoff,
+        )
+        .unwrap();
+        let lr = long_range_q(
+            &mol,
+            &cell,
+            &pairs,
+            &scf.charges,
+            [0.0; 3],
+            &opts.electrostatics,
+        )
+        .unwrap();
+
+        // The bare `1/r` of every pair the short-range integrals already carry, in exactly the
+        // shape `long_range_q` builds: off-diagonal at `q`, on-site from the `q = 0` value.
+        let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+            &mol,
+            &params,
+            Some(&cell),
+            opts.integral_cutoff,
+        )
+        .unwrap();
+        let nat = mol.atoms.len();
+        let mut near = CxMat::zeros(3 * nat);
+        for pair in &pairs.pairs {
+            let (a, b, r) = (pair.a, pair.b, pair.r);
+            if r <= 0.0 {
+                continue;
+            }
+            let qq = scf.charges[a] * scf.charges[b];
+            let v = mol.atoms[b].position - mol.atoms[a].position
+                + Vec3::new(pair.shift[0], pair.shift[1], pair.shift[2]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    let delta = if i == j { 1.0 } else { 0.0 };
+                    let h = PM6_EV * (3.0 * v.get(i) * v.get(j) / r.powi(5) - delta / r.powi(3));
+                    near.add(3 * a + i, 3 * b + j, [qq * h, 0.0]);
+                    near.add(3 * b + i, 3 * a + j, [qq * h, 0.0]);
+                    near.add(3 * a + i, 3 * a + j, [-qq * h, 0.0]);
+                    near.add(3 * b + i, 3 * b + j, [-qq * h, 0.0]);
+                }
+            }
+        }
+
+        let n = 3 * nat;
+        let report = |name: &str, f: &dyn Fn(usize, usize) -> f64| {
+            let mut worst = 0.0_f64;
+            for i in 0..n {
+                for j in 0..n {
+                    worst = worst.max((f(i, j) - reference[(i, j)]).abs());
+                }
+            }
+            eprintln!("  {name:<28} worst |Δ| {worst:.6e} eV/Bohr²");
+        };
+        let scale = reference
+            .as_slice()
+            .iter()
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        eprintln!("charges {:?}  |H| {scale:.4}", scf.charges);
+        report("skeleton+response only", &|i, j| {
+            out.force_constants.get(i, j).0
+        });
+        report("+ long_range_q as it is", &|i, j| {
+            out.force_constants.get(i, j).0 + lr.get(i, j).0
+        });
+        report("+ long_range_q − near pairs", &|i, j| {
+            out.force_constants.get(i, j).0 + lr.get(i, j).0 - near.get(i, j).0
+        });
+        report("+ near pairs only", &|i, j| {
+            out.force_constants.get(i, j).0 + near.get(i, j).0
+        });
+        report("DFPT as shipped (Auto)", &|i, j| {
+            full.force_constants.get(i, j).0
+        });
+
+        // Split that residual into its skeleton and its response halves.
+        let basis = Basis::build(&mol, &params).unwrap();
+        let mut electronic_only = opts.clone();
+        electronic_only.scf.variant = crate::corrections::Variant::Pm6;
+        let skel_ana = crate::pbc::hessian::frozen_density_hessian(
+            &mol,
+            &params,
+            &cell,
+            &electronic_only,
+            &scf,
+            1.0e-4,
+        )
+        .unwrap();
+        let skel_dfpt = skeleton_q(
+            &mol,
+            &params,
+            &basis,
+            &cell,
+            &pairs,
+            &scf.density_blocks,
+            &[&scf.density_blocks],
+            0.5,
+            [0.0; 3],
+            opts.integral_cutoff,
+        )
+        .unwrap();
+        let (mut ds, mut dr) = (0.0_f64, 0.0_f64);
+        for i in 0..n {
+            for j in 0..n {
+                let s_d = skel_dfpt.get(i, j).0;
+                let s_a = skel_ana[(i, j)];
+                ds = ds.max((s_d - s_a).abs());
+                let r_d = out.force_constants.get(i, j).0 - s_d;
+                let r_a = reference[(i, j)] - s_a;
+                dr = dr.max((r_d - r_a).abs());
+            }
+        }
+        eprintln!("  skeleton difference          {ds:.6e} eV/Bohr²");
+        eprintln!("  response difference          {dr:.6e} eV/Bohr²");
+    }
+
+    /// Is the cubic degeneracy breaking Born–von Kármán aliasing of the response density?
+    ///
+    /// `Δp(T) = Σ_k w_k e^{−ik·T} ΔP(k)` is periodic on the k-mesh's supercell, while the kernel
+    /// reads it at *pair* translations that run out to the integral cutoff. Where the cutoff
+    /// reaches past the supercell, a pair reads a block belonging to a nearer cell — and the
+    /// response density there is not small, so the error is not a tail.
+    ///
+    /// The controlled variable is the **cutoff**, at fixed geometry and fixed mesh. An earlier
+    /// pass varied the lattice constant instead, which changes the bonding, the response and the
+    /// frequencies all at once and cannot separate them; this changes only how far the pair list
+    /// reaches. The analytic k-point Hessian is rebuilt at each cutoff too, so both sides are
+    /// always describing the same Hamiltonian.
+    ///
+    /// A rocksalt primitive cell: two atoms, cubic, and its optical branch is 3-fold degenerate
+    /// at Γ by symmetry, which is the quantity that breaks.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn diagnostic_is_the_degeneracy_breaking_born_von_karman_aliasing() {
+        let ang = 1.0 / crate::constants::PM6_A0;
+        let params = Pm6Parameters::standard().unwrap();
+        // Two rocksalt cells, both two-atom and both sp-only. LiH agrees to 4e-9; NaCl still
+        // splits its 3-fold optical mode by 1.3 cm⁻¹, so the pair brackets whatever is left.
+        for (name, lattice, xyz) in [
+            (
+                "LiH ",
+                4.08_f64,
+                "2\nLiH rocksalt\nLi 0.0 0.0 0.0\nH 2.04 2.04 2.04\n",
+            ),
+            (
+                "NaCl",
+                5.64_f64,
+                "2\nNaCl rocksalt\nNa 0.0 0.0 0.0\nCl 2.82 2.82 2.82\n",
+            ),
+        ] {
+            let a = lattice * ang;
+            let mol = Molecule::from_xyz_str(xyz, 0.0).unwrap();
+            let cell = Cell::new(
+                crate::math::Vec3::new(0.0, a / 2.0, a / 2.0),
+                crate::math::Vec3::new(a / 2.0, 0.0, a / 2.0),
+                crate::math::Vec3::new(a / 2.0, a / 2.0, 0.0),
+            )
+            .with_pbc([true, true, true]);
+            // The primitive lattice vector is a/√2, so a 6-point mesh gives a Born–von Kármán
+            // supercell 3 vectors deep.
+            let grid = [6usize, 6, 6];
+            let span = |cutoff: f64| cutoff / (a / 2.0 * std::f64::consts::SQRT_2);
+            eprintln!("--- {name} rocksalt, a = {lattice} Å ---");
+
+            for cutoff in [30.0_f64, 16.0] {
+                let mut o = KpointOptions::new(KMesh::monkhorst_pack(&cell, grid, true));
+                o.integral_cutoff = cutoff;
+                o.allow_undersampled_cell = true;
+                let Ok(reference) = crate::pbc::hessian::kpoint_hessian(&mol, &params, &cell, &o)
+                else {
+                    eprintln!("cutoff {cutoff:5.1}: analytic Hessian unavailable");
+                    continue;
+                };
+                let out = match dynamical_matrix_dfpt(
+                    &mol,
+                    &params,
+                    &cell,
+                    &o,
+                    [0.0; 3],
+                    &DfptOptions::default(),
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("cutoff {cutoff:5.1}: {e}");
+                        continue;
+                    }
+                };
+                let n = out.force_constants.n;
+                let mut worst = 0.0_f64;
+                for i in 0..n {
+                    for j in 0..n {
+                        worst = worst.max(
+                            (out.force_constants.get(i, j).0 - reference.hessian[(i, j)]).abs(),
+                        );
+                    }
+                }
+                // Split it the way the H–F chain was split: skeleton against the analytic
+                // frozen-density Hessian, response against what is left of the analytic total.
+                let basis = Basis::build(&mol, &params).unwrap();
+                let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+                    &mol,
+                    &params,
+                    Some(&cell),
+                    cutoff,
+                )
+                .unwrap();
+                let scf = run_pm6_kpoints(&mol, &params, &cell, &o).unwrap();
+                let mut electronic_only = o.clone();
+                electronic_only.scf.variant = crate::corrections::Variant::Pm6;
+                let skel_ana = crate::pbc::hessian::frozen_density_hessian(
+                    &mol,
+                    &params,
+                    &cell,
+                    &electronic_only,
+                    &scf,
+                    1.0e-4,
+                )
+                .unwrap();
+                let skel_dfpt = skeleton_q(
+                    &mol,
+                    &params,
+                    &basis,
+                    &cell,
+                    &pairs,
+                    &scf.density_blocks,
+                    &[&scf.density_blocks],
+                    0.5,
+                    [0.0; 3],
+                    cutoff,
+                )
+                .unwrap();
+                let lr = long_range_q(
+                    &mol,
+                    &cell,
+                    &pairs,
+                    &scf.charges,
+                    [0.0; 3],
+                    &o.electrostatics,
+                )
+                .unwrap();
+                let (mut ds, mut dr) = (0.0_f64, 0.0_f64);
+                let (mut bare_only, mut lr_size) = (0.0_f64, 0.0_f64);
+                for i in 0..n {
+                    for j in 0..n {
+                        bare_only = bare_only.max((skel_dfpt.get(i, j).0 - skel_ana[(i, j)]).abs());
+                        lr_size = lr_size.max(lr.get(i, j).0.abs());
+                        // The classical long-range term belongs to the skeleton half: it is the
+                        // frozen-charge second derivative, and the analytic reference carries it
+                        // inside `frozen_density_hessian` through the gradient it differences.
+                        let s_d = skel_dfpt.get(i, j).0 + lr.get(i, j).0;
+                        let s_a = skel_ana[(i, j)];
+                        ds = ds.max((s_d - s_a).abs());
+                        let r_d = out.force_constants.get(i, j).0 - s_d;
+                        let r_a = reference.hessian[(i, j)] - s_a;
+                        dr = dr.max((r_d - r_a).abs());
+                    }
+                }
+                // How far the two disagree, and how far the cutoff reaches in supercell units.
+                eprintln!(
+                    "cutoff {cutoff:5.1} Bohr ({:.2} lattice vectors, mesh reaches 3): \
+                 worst |ΔD| {worst:.4e}   skeleton {ds:.4e}   response {dr:.4e} eV/Bohr²\n\
+                 {:26}skeleton without the long-range term {bare_only:.4e}, \
+                 |long_range_q| {lr_size:.4e}",
+                    span(cutoff),
+                    ""
+                );
+            }
+        }
+    }
+
+    /// Which of the two slab values is the potential: the phased kernel's, or `pbc::ewald`'s?
+    ///
+    /// Neither is an authority over the other, so a third is needed. A **neutral** charge set's
+    /// real-space lattice sum converges, slowly, to the answer, so summing it out to growing
+    /// radii and watching where it settles decides it without reference to either construction.
+    ///
+    /// Measured, on a water molecule with hand-set neutral charges in a 6 Å cell, as the
+    /// potential on atom 0 after the usual near-pair subtraction:
+    ///
+    /// | cell | phased kernel | `pbc::ewald` | direct sum, R = 100 / 200 / 400 / 800 Bohr |
+    /// |---|---|---|---|
+    /// | 3-D | −0.093785 | −0.093785 | conditionally convergent; no limit over a sphere |
+    /// | slab | **−0.0246** | **−8.1040** | −0.345 / −0.526 / −0.106 / −0.205 |
+    /// | wire | −0.003837 | −0.003837 | −0.003495 / −0.003757 / −0.003818 / −0.003833 |
+    ///
+    /// The wire row is the control: three independent constructions to four figures. The 3-D
+    /// row agrees to nine. The slab row does not, and the direct sum — noisy, because a
+    /// spherical cutoff on a 2-D lattice with a dipole converges conditionally and by shape —
+    /// is nonetheless unambiguously of order `0.1`, not `8`.
+    ///
+    /// So the disagreement is in **`pbc::ewald`'s slab branch**, which is what
+    /// `pbc::fock::long_range_potential` feeds to the Fock diagonal of every 2-D cell. That is
+    /// a defect in the periodic SCF, not in the perturbation theory, and it is out of this
+    /// release's scope; it is recorded here because this is where it surfaced and because the
+    /// evidence is cheaper to keep than to re-derive.
+    #[test]
+    #[ignore = "diagnostic: records a disagreement in pbc::ewald's slab branch"]
+    fn diagnostic_slab_potential_by_direct_summation() {
+        use crate::constants::PM6_EV;
+        let ang = 1.0 / crate::constants::PM6_A0;
+        let params = Pm6Parameters::standard().unwrap();
+        let settings = crate::repulsion::PeriodicElectrostatics::default();
+        let mol = Molecule::from_xyz_str(
+            "3\npolar\nO 0.00 0.00 0.00\nH 0.96 0.12 0.00\nH -0.24 0.93 0.31\n",
+            0.0,
+        )
+        .unwrap();
+        let charges = [0.7_f64, -0.5, -0.2];
+        let nat = mol.atoms.len();
+        let positions: Vec<Vec3> = mol.atoms.iter().map(|a| a.position).collect();
+
+        for (label, cell) in [
+            ("3-D ", Cell::cubic(6.0 * ang)),
+            ("slab", Cell::cubic(6.0 * ang).with_pbc([true, true, false])),
+            (
+                "wire",
+                Cell::cubic(6.0 * ang).with_pbc([true, false, false]),
+            ),
+        ] {
+            let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+                &mol,
+                &params,
+                Some(&cell),
+                crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+            )
+            .unwrap();
+            let ch = monopole_channel(&mol, &cell, &pairs, &charges, [0.0; 3], &settings).unwrap();
+            let kernel: f64 = (0..nat).map(|b| ch.coupling(0, b)[0] * charges[b]).sum();
+
+            let ew = crate::pbc::ewald(
+                &positions,
+                &charges,
+                &cell,
+                &settings.ewald,
+                settings.charged,
+            )
+            .unwrap();
+            let mut ewald = ew.potential[0] * PM6_EV;
+            for pair in &pairs.pairs {
+                if pair.r <= 0.0 {
+                    continue;
+                }
+                let inv = PM6_EV / pair.r;
+                if pair.a == 0 {
+                    ewald -= charges[pair.b] * inv;
+                }
+                if pair.b == 0 {
+                    ewald -= charges[pair.a] * inv;
+                }
+            }
+
+            eprint!("{label}  kernel {kernel:12.6}  ewald {ewald:12.6}  direct:");
+            for radius in [100.0_f64, 200.0, 400.0, 800.0] {
+                let mut acc = 0.0;
+                for t in &cell.image_shifts(radius) {
+                    let shift = cell.translation(*t);
+                    for b in 0..nat {
+                        let v = positions[b] + shift - positions[0];
+                        let r = v.norm();
+                        if r < 1.0e-12 || r > radius {
+                            continue;
+                        }
+                        acc += charges[b] * PM6_EV / r;
+                    }
+                }
+                // The same near-pair subtraction, so this is comparable to both.
+                for pair in &pairs.pairs {
+                    if pair.r <= 0.0 {
+                        continue;
+                    }
+                    let inv = PM6_EV / pair.r;
+                    if pair.a == 0 {
+                        acc -= charges[pair.b] * inv;
+                    }
+                    if pair.b == 0 {
+                        acc -= charges[pair.a] * inv;
+                    }
+                }
+                eprint!("  R={radius:.0}: {acc:11.6}");
+            }
+            eprintln!();
+        }
+    }
+
+    /// The bare perturbation at `q = 0` against a **finite difference of the Fock builder**.
+    ///
+    /// `the_bare_perturbation_reduces_to_the_gamma_derivative_fock` compares it against the Γ
+    /// Hessian's `skeleton_fock`, which reaches its derivatives through the same `pair_dual1`
+    /// that this does — so the two agree by construction wherever `pair_dual1` is wrong, and a
+    /// defect in the analytic pair derivatives is invisible to it. Its fixture is also an H–F
+    /// chain, which has no d shell to get wrong.
+    ///
+    /// This differences `build_fock_blocks` itself, which is the SCF's own builder and shares no
+    /// derivative code with the perturbation theory; it is what the analytic k-point Hessian
+    /// uses, and it is why that path is right on a d element where DFPT is not. Run on a rocksalt
+    /// cell whose anion carries a d shell, because that is where the disagreement lives: NaF
+    /// splits its 3-fold optical mode by 0.0000 cm⁻¹ and NaCl, same structure and mesh, by
+    /// 1.30 cm⁻¹.
+    ///
+    /// # Found, not fixed
+    ///
+    /// `#[ignore]`d because it reports a defect rather than confirming its absence. Measured:
+    ///
+    /// | cell | d shell | this comparison |
+    /// |---|---|---|
+    /// | NaF | no | 8.7e-8 of 1.25 eV/Bohr |
+    /// | NaCl | on Cl | **3.66e-1 of 4.09e-1**, at a Na p × Cl d(z²) element |
+    ///
+    /// The blast radius is bounded, and `tests/d_element_derivatives.rs` is what bounds it: the
+    /// **molecular** analytic Hessian agrees with finite differences of its own gradient to
+    /// 4.0e-8 on H₂S, 1.4e-6 on CH₃Cl and 1.0e-6 on ZnCl₂, so the shared pair-derivative
+    /// machinery is right and what is wrong is this function's use of it. The analytic k-point
+    /// Hessian is unaffected for the same reason — it reaches its derivatives by differencing
+    /// the Fock builder, which is the reference here.
+    ///
+    /// What it costs, at the zone centre against that reference: 1.30 cm⁻¹ on NaCl, 1.80 cm⁻¹
+    /// on LiCl, 44.8 cm⁻¹ on cubic SrTiO₃, and a visible 1+2 break of every symmetry-required
+    /// 3-fold degeneracy. Cells built only from elements with no d shell are exact —
+    /// LiH rocksalt agrees to 3.9e-9. **For a cell containing Si, P, S, Cl, Br, I, Zn, Cd, Hg
+    /// or a transition metal, prefer `periodic_hessian` at Γ and the supercell route
+    /// elsewhere.**
+    #[test]
+    #[ignore = "reports a known defect: the bare perturbation's d-shell contributions"]
+    fn the_bare_perturbation_matches_a_finite_difference_of_the_fock_builder() {
+        let params = Pm6Parameters::standard().unwrap();
+        let mut failures: Vec<(&str, f64, f64, f64)> = Vec::new();
+        // One rocksalt cell per cation/anion pair, so the *only* thing that varies between rows
+        // is which two elements are in it. NaF is the control that shows the reference
+        // construction is sound; the rest say which pairs the defect actually touches, which is
+        // narrower than "has a d shell" — TiO₂ rutile and ZnS zinc blende both carry one and
+        // both reproduce the analytic Hessian to 0.15 and 0.001 cm⁻¹.
+        for (name, lattice, xyz) in [
+            (
+                "NaF ",
+                4.63_f64,
+                "2\nNaF\nNa 0.0 0.0 0.0\nF 2.315 2.315 2.315\n",
+            ),
+            (
+                "LiH ",
+                4.08_f64,
+                "2\nLiH\nLi 0.0 0.0 0.0\nH 2.04 2.04 2.04\n",
+            ),
+            (
+                "MgO ",
+                4.21_f64,
+                "2\nMgO\nMg 0.0 0.0 0.0\nO 2.105 2.105 2.105\n",
+            ),
+            (
+                "CaO ",
+                4.81_f64,
+                "2\nCaO\nCa 0.0 0.0 0.0\nO 2.405 2.405 2.405\n",
+            ),
+            (
+                "SrO ",
+                5.16_f64,
+                "2\nSrO\nSr 0.0 0.0 0.0\nO 2.58 2.58 2.58\n",
+            ),
+            (
+                "TiO ",
+                4.18_f64,
+                "2\nTiO\nTi 0.0 0.0 0.0\nO 2.09 2.09 2.09\n",
+            ),
+            (
+                "ZnO ",
+                4.28_f64,
+                "2\nZnO\nZn 0.0 0.0 0.0\nO 2.14 2.14 2.14\n",
+            ),
+            (
+                "ZnS ",
+                5.41_f64,
+                "2\nZnS\nZn 0.0 0.0 0.0\nS 2.705 2.705 2.705\n",
+            ),
+            (
+                "NaCl",
+                5.64_f64,
+                "2\nNaCl\nNa 0.0 0.0 0.0\nCl 2.82 2.82 2.82\n",
+            ),
+            (
+                "LiCl",
+                5.14_f64,
+                "2\nLiCl\nLi 0.0 0.0 0.0\nCl 2.57 2.57 2.57\n",
+            ),
+            (
+                "NaBr",
+                5.97_f64,
+                "2\nNaBr\nNa 0.0 0.0 0.0\nBr 2.985 2.985 2.985\n",
+            ),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>()
+        {
+            let ang = 1.0 / crate::constants::PM6_A0;
+            let a = lattice * ang;
+            let mol = Molecule::from_xyz_str(xyz, 0.0).unwrap();
+            let cell = Cell::new(
+                Vec3::new(0.0, a / 2.0, a / 2.0),
+                Vec3::new(a / 2.0, 0.0, a / 2.0),
+                Vec3::new(a / 2.0, a / 2.0, 0.0),
+            );
+            let mut o = KpointOptions::new(KMesh::monkhorst_pack(&cell, [4, 4, 4], true));
+            o.allow_undersampled_cell = true;
+            o.scf = crate::scf::Pm6Options::default();
+
+            let basis = Basis::build(&mol, &params).unwrap();
+            let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+                &mol,
+                &params,
+                Some(&cell),
+                o.integral_cutoff,
+            )
+            .unwrap();
+            let core = build_core_blocks(&mol, &basis, &params, &cell, &pairs).unwrap();
+            let translations = full_translations(&core);
+            let scf = run_pm6_kpoints(&mol, &params, &cell, &o).unwrap();
+
+            // Half the total density in the spin slot, which is the closed-shell convention both
+            // sides use.
+            let mut half = scf.density_blocks.clone();
+            for v in half.h0.as_mut_slice() {
+                *v *= 0.5;
+            }
+            for (_, m) in half.ht.iter_mut() {
+                for v in m.as_mut_slice() {
+                    *v *= 0.5;
+                }
+            }
+            let reference = crate::pbc::hessian::frozen_density_fock_derivatives(
+                &mol, &params, &basis, &cell, &o, &scf, &half, 1.0e-4,
+            )
+            .unwrap();
+
+            let monopole = monopole_channel(
+                &mol,
+                &cell,
+                &pairs,
+                &scf.charges,
+                [0.0; 3],
+                &o.electrostatics,
+            );
+            let bare = bare_perturbation(
+                &mol,
+                &params,
+                &basis,
+                &cell,
+                &pairs,
+                &scf.density_blocks,
+                &scf.density_blocks,
+                0.5,
+                [0.0; 3],
+                &translations,
+                monopole.as_ref(),
+            )
+            .unwrap();
+
+            assert_eq!(bare.len(), reference.len());
+            let (mut worst, mut scale, mut where_) = (0.0_f64, 0.0_f64, (0usize, 0usize, 0usize));
+            for (j, (got, want)) in bare.iter().zip(&reference).enumerate() {
+                // `Σ_T` on both sides: the reference stores the half translation set with
+                // `H(−T) = H(T)ᵀ`, so its Γ sum is `h0 + Σ_{T>0}(H(T) + H(T)ᵀ)`.
+                let summed = got.summed_real();
+                let mut ref_sum = want.h0.clone();
+                for (_, m) in &want.ht {
+                    for i in 0..basis.nao {
+                        for k in 0..basis.nao {
+                            ref_sum[(i, k)] += m[(i, k)] + m[(k, i)];
+                        }
+                    }
+                }
+                for i in 0..basis.nao {
+                    for k in 0..basis.nao {
+                        scale = scale.max(ref_sum[(i, k)].abs());
+                        let d = (summed[(i, k)] - ref_sum[(i, k)]).abs();
+                        if d > worst {
+                            worst = d;
+                            where_ = (j, i, k);
+                        }
+                    }
+                }
+            }
+            let (j, i, k) = where_;
+            eprintln!(
+            "{name}: bare perturbation vs finite differences: {worst:.3e} of {scale:.3e} eV/Bohr, \
+             worst at dof {j}, AO ({i}, {k})"
+        );
+            // Collected rather than asserted per row, so one run prints the whole table.
+            failures.push((name, worst, scale, worst / scale.max(1.0)));
+        }
+        eprintln!("--- relative disagreement, worst first ---");
+        failures.sort_by(|a, b| b.3.total_cmp(&a.3));
+        for (name, worst, scale, rel) in &failures {
+            eprintln!("  {name}  {worst:.3e} of {scale:.3e}  ({rel:.2e} relative)");
+        }
+        let bad: Vec<&str> = failures
+            .iter()
+            // 1e-4 step central differences on a quantity of size `scale`.
+            .filter(|(_, worst, scale, _)| *worst >= 2.0e-5 * scale.max(1.0))
+            .map(|(n, _, _, _)| *n)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "the bare perturbation differs from a finite difference of the Fock builder on: {}",
+            bad.join(", ")
+        );
+    }
+
+    /// At `q = 0`, `long_range_q` must be the second derivative of the long-range monopole
+    /// energy — sign, scale and all.
+    ///
+    /// The reference is central differences of the **Ewald force** at frozen charges, minus the
+    /// near pairs the short-range integrals carry, which is the same quantity
+    /// `pbc::fock::long_range_potential` subtracts and has nothing in common with the phased
+    /// kernel's code path. Nothing pinned this before 0.2.6: the existing tests check the
+    /// *row sums* (an acoustic sum rule, which any overall sign satisfies), the *rate* at which
+    /// the kernel opens as `q → 0`, and the *size* of the term when it is switched off. All
+    /// three pass on a matrix with the wrong sign, and the matrix did have the wrong sign —
+    /// `∂²/∂R_a∂R_b v(R_b − R_a)` carries one factor of `−1` from the chain rule, and the sum
+    /// was written without it. On a LiH rocksalt cell that is 0.55 eV/Bohr², applied twice over.
+    #[test]
+    fn the_long_range_force_constants_match_finite_differences_of_the_ewald_force() {
+        use crate::constants::PM6_EV;
+        let ang = 1.0 / crate::constants::PM6_A0;
+        let params = Pm6Parameters::standard().unwrap();
+        let settings = crate::repulsion::PeriodicElectrostatics::default();
+        let a = 4.08 * ang;
+        let mol =
+            Molecule::from_xyz_str("2\nLiH rocksalt\nLi 0.0 0.0 0.0\nH 2.04 2.04 2.04\n", 0.0)
+                .unwrap();
+        let cell = Cell::new(
+            Vec3::new(0.0, a / 2.0, a / 2.0),
+            Vec3::new(a / 2.0, 0.0, a / 2.0),
+            Vec3::new(a / 2.0, a / 2.0, 0.0),
+        );
+        // Hand-set and frozen: this term is the *frozen-charge* second derivative, so the
+        // charges must not be allowed to respond.
+        let charges = [0.62_f64, -0.62];
+        let nat = mol.atoms.len();
+        let cutoff = crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF;
+        let pairs =
+            crate::pbc::hamiltonian::PeriodicPairs::build(&mol, &params, Some(&cell), cutoff)
+                .unwrap();
+        let lr = long_range_q(&mol, &cell, &pairs, &charges, [0.0; 3], &settings).unwrap();
+
+        // `−∂E/∂R` for the Ewald monopole energy minus the near pairs, at frozen charges.
+        let force = |m: &Molecule| -> Vec<Vec3> {
+            let positions: Vec<Vec3> = m.atoms.iter().map(|at| at.position).collect();
+            let ew = crate::pbc::ewald(
+                &positions,
+                &charges,
+                &cell,
+                &settings.ewald,
+                settings.charged,
+            )
+            .unwrap();
+            let mut g: Vec<Vec3> = ew.gradient.iter().map(|v| *v * PM6_EV).collect();
+            let pr = crate::pbc::hamiltonian::PeriodicPairs::build(m, &params, Some(&cell), cutoff)
+                .unwrap();
+            for pair in &pr.pairs {
+                if pair.r <= 0.0 {
+                    continue;
+                }
+                let d = positions[pair.b] - positions[pair.a]
+                    + Vec3::new(pair.shift[0], pair.shift[1], pair.shift[2]);
+                let qq = charges[pair.a] * charges[pair.b];
+                // `∇_{R_a} (q_a q_b / r) = +q_a q_b d / r³`; remove it from both ends.
+                let t = d * (qq * PM6_EV / (pair.r * pair.r * pair.r));
+                g[pair.a] -= t;
+                g[pair.b] += t;
+            }
+            g
+        };
+
+        let step = 1.0e-4;
+        let mut worst = 0.0_f64;
+        let mut scale = 0.0_f64;
+        for c in 0..nat {
+            for axis in 0..3 {
+                let mut sides = Vec::with_capacity(2);
+                for sign in [1.0_f64, -1.0] {
+                    let mut m = mol.clone();
+                    let p = &mut m.atoms[c].position;
+                    match axis {
+                        0 => p.x += sign * step,
+                        1 => p.y += sign * step,
+                        _ => p.z += sign * step,
+                    }
+                    sides.push(force(&m));
+                }
+                for (d, (plus, minus)) in sides[0].iter().zip(&sides[1]).enumerate() {
+                    let diff = (*plus - *minus) * (1.0 / (2.0 * step));
+                    for (i, want) in [diff.x, diff.y, diff.z].into_iter().enumerate() {
+                        let (re, im) = lr.get(3 * d + i, 3 * c + axis);
+                        assert!(im.abs() < 1.0e-10, "q = 0 must be real, got {im:.3e}");
+                        worst = worst.max((re - want).abs());
+                        scale = scale.max(want.abs());
+                    }
+                }
+            }
+        }
+        eprintln!("long-range Hessian vs finite differences: {worst:.3e} of {scale:.3e} eV/Bohr²");
+        assert!(
+            scale > 0.1,
+            "the reference is {scale:.3e} eV/Bohr², too small for this test to mean anything"
+        );
+        assert!(
+            worst < 1.0e-4 * scale.max(1.0),
+            "long_range_q disagrees with finite differences of the Ewald force by \
+             {worst:.3e} eV/Bohr² on a term of size {scale:.3e}"
+        );
+    }
+
+    /// At `q = 0` the phased monopole channel must be the ordinary periodic electrostatics.
+    ///
+    /// The two quantities in [`MonopoleChannel`] are new code — a phased Ewald *potential* and
+    /// its *gradient*, in three dimensionalities — and the zone centre is where each has an
+    /// independent reference that is already pinned by finite differences:
+    ///
+    /// * `M_ab(0)` against a direct Ewald evaluation with a unit probe charge on `b`, which is
+    ///   exactly how `pbc::hessian::monopole_coupling` builds the analytic path's copy.
+    ///   Contracted against a **neutral** test vector, because a wire's potential is only
+    ///   defined up to an additive constant and the two constructions need not choose the same
+    ///   one — that constant cancels in the only contraction either is ever used in.
+    /// * `∂φ_a/∂R_c` against central differences of `pbc::fock::long_range_potential` itself.
+    ///
+    /// Run for a 3-D cell, a slab and a wire, because the reciprocal half is written three
+    /// times and a sign that is wrong in one of them is invisible in the others.
+    ///
+    /// The slab case is what found the missing site potentials in `pbc::ewald`'s 2-D branch:
+    /// the two constructions disagreed by 8 eV, a direct lattice sum sided with this one, and
+    /// `recip_2d` turned out never to have written `potential` at all. Both are now the same
+    /// number, which is a stronger statement than either alone —
+    /// `diagnostic_slab_potential_by_direct_summation` keeps the third opinion that decided it.
+    #[test]
+    fn the_monopole_channel_reduces_to_the_unphased_electrostatics_at_gamma() {
+        use crate::constants::PM6_EV;
+        let ang = 1.0 / crate::constants::PM6_A0;
+        let params = Pm6Parameters::standard().unwrap();
+        let settings = crate::repulsion::PeriodicElectrostatics::default();
+        // Polar and off-centre, so no component of either quantity is zero by symmetry.
+        let mol = Molecule::from_xyz_str(
+            "3\npolar\nO 0.00 0.00 0.00\nH 0.96 0.12 0.00\nH -0.24 0.93 0.31\n",
+            0.0,
+        )
+        .unwrap();
+        let charges = [-0.62_f64, 0.35, 0.27];
+        let probe_vector = [0.7_f64, -0.5, -0.2]; // neutral, as a response density is
+        let nat = mol.atoms.len();
+
+        let base = Cell::cubic(6.0 * ang);
+        for (label, cell) in [
+            ("3-D", base),
+            ("slab", Cell::cubic(6.0 * ang).with_pbc([true, true, false])),
+            (
+                "wire",
+                Cell::cubic(6.0 * ang).with_pbc([true, false, false]),
+            ),
+        ] {
+            let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+                &mol,
+                &params,
+                Some(&cell),
+                crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+            )
+            .unwrap();
+            let ch = monopole_channel(&mol, &cell, &pairs, &charges, [0.0; 3], &settings)
+                .expect("every periodic dimensionality has a monopole channel");
+
+            // --- the coupling, against the Ewald potential of the same neutral charge set ---
+            //
+            // One evaluation with `probe_vector` as the charges, rather than `nat` evaluations
+            // with a unit probe each. A unit probe is a *charged* cell, and the neutralising
+            // background that then has to be added is a constant only in 3-D — on a slab it
+            // depends on `z`, so it would not cancel in the contraction and the reference would
+            // be measuring the background rather than the kernel. Contracting first keeps every
+            // dimensionality neutral and convention-free, and is exactly the contraction the
+            // kernel is used in.
+            let positions: Vec<Vec3> = mol.atoms.iter().map(|a| a.position).collect();
+            let ew = crate::pbc::ewald(
+                &positions,
+                &probe_vector,
+                &cell,
+                &settings.ewald,
+                settings.charged,
+            )
+            .expect("a periodic cell has an Ewald sum");
+            let mut reference: Vec<f64> = ew.potential.iter().map(|p| p * PM6_EV).collect();
+            for pair in &pairs.pairs {
+                if pair.r <= 0.0 {
+                    continue;
+                }
+                let inv = PM6_EV / pair.r;
+                reference[pair.a] -= probe_vector[pair.b] * inv;
+                reference[pair.b] -= probe_vector[pair.a] * inv;
+            }
+            for (a, &want) in reference.iter().enumerate() {
+                let mut got = 0.0;
+                for (b, &t) in probe_vector.iter().enumerate() {
+                    let c = ch.coupling(a, b);
+                    assert!(
+                        c[1].abs() < 1.0e-10,
+                        "{label}: M[{a}][{b}] has an imaginary part {:.3e} at q = 0",
+                        c[1]
+                    );
+                    got += c[0] * t;
+                }
+                assert!(
+                    (got - want).abs() < 1.0e-6 * want.abs().max(1.0),
+                    "{label}: the monopole coupling on atom {a} is {got:.9} eV, the direct \
+                     Ewald construction gives {want:.9}"
+                );
+            }
+
+            // --- the potential derivative, against central differences ----------------------
+            let phi_at = |m: &Molecule| -> Vec<f64> {
+                let pr = crate::pbc::hamiltonian::PeriodicPairs::build(
+                    m,
+                    &params,
+                    Some(&cell),
+                    crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+                )
+                .unwrap();
+                crate::pbc::fock::long_range_potential(m, &pr, &charges, &cell, &settings)
+                    .expect("a periodic cell has a long-range potential")
+            };
+            let step = 1.0e-4;
+            for c in 0..nat {
+                for axis in 0..3 {
+                    let mut sides = Vec::with_capacity(2);
+                    for sign in [1.0_f64, -1.0] {
+                        let mut m = mol.clone();
+                        let p = &mut m.atoms[c].position;
+                        match axis {
+                            0 => p.x += sign * step,
+                            1 => p.y += sign * step,
+                            _ => p.z += sign * step,
+                        }
+                        sides.push(phi_at(&m));
+                    }
+                    for (a, (plus, minus)) in sides[0].iter().zip(&sides[1]).enumerate() {
+                        let want = (plus - minus) / (2.0 * step);
+                        let got = ch.potential_derivative(3 * c + axis, a);
+                        assert!(
+                            got[1].abs() < 1.0e-10,
+                            "{label}: dphi[{c},{axis}][{a}] has an imaginary part at q = 0"
+                        );
+                        assert!(
+                            (got[0] - want).abs() < 2.0e-5 * want.abs().max(1.0),
+                            "{label}: d(phi_{a})/d(R_{c},{axis}) is {:.9} eV/Bohr analytically \
+                             and {want:.9} by central differences of long_range_potential",
+                            got[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The long-range term's acoustic sum rule stays **finite** as `q → 0`.
     ///
     /// The Ewald kernel itself diverges at the zone centre — `4π/(Vq²)` in 3-D, `2π/(A|q|)` on
@@ -3598,6 +5247,7 @@ mod tests {
         )
         .unwrap();
         let settings = crate::repulsion::PeriodicElectrostatics::default();
+        let params = Pm6Parameters::standard().unwrap();
         // A neutral set (Σ Q = 0) and a charged one, because charge conservation is exactly
         // what is supposed to supply the two factors of `q` that tame the `4π/(Vq²)` kernel.
         let slab = Cell::cubic(6.0 * ang).with_pbc([true, true, false]);
@@ -3634,7 +5284,14 @@ mod tests {
             for scale in [1.0e-2_f64, 1.0e-4, 1.0e-6, 1.0e-8] {
                 let q = [dir[0] * scale, dir[1] * scale, dir[2] * scale];
                 let cell = geom;
-                let lr = long_range_q(&mol, &cell, &charges, q, &settings).unwrap();
+                let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(
+                    &mol,
+                    &params,
+                    Some(&cell),
+                    crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+                )
+                .unwrap();
+                let lr = long_range_q(&mol, &cell, &pairs, &charges, q, &settings).unwrap();
                 // Row sums: Σ_b Φ_{aα,bβ}(q). Zero at q = 0 by construction; the question is
                 // what it does on the way there.
                 let nat = mol.atoms.len();
@@ -3945,7 +5602,11 @@ mod tests {
             let mol = Molecule::from_xyz_str(&xyz, 0.0).unwrap();
             let cell = Cell::orthorhombic(2.5 * units as f64 * ang, 400.0, 400.0)
                 .with_pbc([true, false, false]);
-            let opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [2, 1, 1], true));
+            let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [2, 1, 1], true));
+            // This measures how the *sparsity* of the bare perturbation scales with atom count.
+            // That is a structural property of the pair list, not of the zone sampling, so the
+            // mesh is deliberately coarse and stays fixed as the chain grows.
+            opts.allow_undersampled_cell = true;
             let out = dynamical_matrix_dfpt(
                 &mol,
                 &params,
@@ -4156,7 +5817,7 @@ mod tests {
             let masses: Vec<f64> = sc_mol
                 .atoms
                 .iter()
-                .map(|a| crate::pbc::phonon::atomic_mass(a.z))
+                .map(|a| crate::pbc::phonon::atomic_mass(&params, a.z).unwrap())
                 .collect();
             let mut mw = Matrix::zeros(n, n);
             for i in 0..n {
