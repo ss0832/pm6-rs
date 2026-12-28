@@ -207,7 +207,7 @@ def test_the_entropy_crosses_the_binding_boundary():
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
         cell=[[2.0, 0.0, 0.0], [0.0, 18.0, 0.0], [0.0, 0.0, 18.0]],
         pbc=(True, False, False),
-        kpts=[8, 1, 1],
+        kpts=[12, 1, 1],
         smearing="fermi-dirac",
         smearing_width_ev=0.2,
     )
@@ -236,7 +236,7 @@ def test_the_entropy_is_linear_in_the_smearing_width():
             [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
             cell=[[2.0, 0.0, 0.0], [0.0, 18.0, 0.0], [0.0, 0.0, 18.0]],
             pbc=(True, False, False),
-            kpts=[8, 1, 1],
+            kpts=[12, 1, 1],
             smearing="fermi-dirac",
             smearing_width_ev=w,
         )
@@ -252,7 +252,7 @@ def test_ase_free_energy_is_not_the_total_energy_under_smearing():
     gradient. Reporting `E` there hands them a potential inconsistent with its own
     forces; the error is the whole `-TS`, which is not small for a metal."""
     atoms = _metallic_chain()
-    atoms.calc = PM6(kpts=[8, 1, 1], smearing="fermi-dirac", smearing_width_ev=0.2)
+    atoms.calc = PM6(kpts=[12, 1, 1], smearing="fermi-dirac", smearing_width_ev=0.2)
     energy = atoms.get_potential_energy()
     free_energy = atoms.calc.results["free_energy"]
     assert free_energy < energy, (
@@ -305,7 +305,7 @@ def test_the_electronic_and_vibrational_free_energies_are_distinct_quantities():
         positions,
         cell=cell,
         pbc=(True, False, False),
-        kpts=[8, 1, 1],
+        kpts=[12, 1, 1],
         smearing="fermi-dirac",
         smearing_width_ev=0.2,
     )
@@ -318,11 +318,11 @@ def test_the_electronic_and_vibrational_free_energies_are_distinct_quantities():
         positions,
         cell=cell,
         pbc=(True, False, False),
-        # [8,1,1], not [4,1,1]: the supercell route divides the mesh by the supercell factor,
+        # [12,1,1], not [4,1,1]: the supercell route divides the mesh by the supercell factor,
         # so [4,1,1] on a 2x cell samples the 4 A repeat with [2,1,1] -- a Born-von Karman
         # supercell of 15.1 Bohr, inside the 30 Bohr integral cutoff, which 0.2.6 refuses.
-        # [8,1,1] halves to [4,1,1] on that repeat and clears it.
-        kpts=[8, 1, 1],
+        # [12,1,1] halves to [6,1,1] on that repeat and clears it.
+        kpts=[12, 1, 1],
         supercell=(2, 1, 1),
         temperature_k=300.0,
     )

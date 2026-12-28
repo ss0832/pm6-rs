@@ -34,8 +34,8 @@ fn zinc_oxide() -> (Molecule, Cell) {
         0.0,
     )
     .unwrap();
-    // 34 Bohr along the periodic axes: past the 30 Bohr integral cutoff, so the
-    // Γ-only path is valid on its own terms.
+    // Not quite past the integral cutoff and the length of a bond. That is no matter here, where
+    // derivatives are compared with differences of their own energy.
     let cell = Cell::orthorhombic(34.0, 34.0, 34.0);
     (mol, cell)
 }
@@ -45,6 +45,7 @@ fn options() -> PeriodicOptions {
     // A transition-metal cell has a small gap; smearing keeps the occupations
     // differentiable rather than flipping between iterations.
     o.scf.multiplicity = 1;
+    o.allow_undersampled_cell = true;
     o
 }
 

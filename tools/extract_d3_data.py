@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Extract Grimme D3 reference data from MOPAC v23.2.5 dftd3 sources into CSVs.
 
-Usage: python extract_d3_data.py <copyc6.F90> <dftd3_bits.F90>
+Usage: python extract_d3_data.py <copyc6.F90> <dftd3_bits.F90> <dftd3.F90>
 
 Emits under src/data/:
   d3_c6_reference.csv  — pars tuples (iat, jat, c6, cn_a, cn_b)  [Grimme C6 refs]

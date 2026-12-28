@@ -1,6 +1,6 @@
 [package]
 name = "pm6-rs"
-version = "0.2.7"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["ss0832"]
@@ -23,6 +23,10 @@ crate-type = ["rlib", "cdylib"]
 name = "pm6_rs_cli"
 path = "src/bin/pm6_rs.rs"
 
+[lints.rust]
+# `src/proofs.rs` is for `cargo kani` alone, which sets this.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -31,7 +35,7 @@ codegen-units = 1
 [dependencies]
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.10"
-pyo3 = { version = "0.23.5", optional = true, features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.30.1", optional = true, features = ["extension-module", "abi3-py39"] }
 
 [features]
 default = []

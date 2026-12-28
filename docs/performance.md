@@ -21,6 +21,8 @@ Alkane chains, cost per SCF iteration, best of several runs. Run it with:
 cargo test --release --test dc divide_and_conquer_scales -- --ignored --nocapture
 ```
 
+Measured with 0.2.0; dc.md has the present figures, with the crossover at about 98 atoms.
+
 | atoms | DC | dense | DC advantage |
 |---:|---:|---:|---:|
 | 98 | 70 ms | 29 ms | 0.4× |
@@ -282,10 +284,8 @@ So keeping the *complete* neighbourhoods of just the atoms that survive in the
 dispersion list is exact — and bit-identical, since `coordination_numbers_g` is a plain
 accumulation and a subsequence filter preserves both the terms and their order.
 
-`tests/correction_hessian_filtering.rs` gates this against the unfiltered
-automatic-differentiation path on a water chain long enough to turn the filtering on,
-and separately pins that the chain *is* long enough, so the test cannot quietly stop
-testing anything. Every computed element agrees to `0.0`.
+The filtered and the unfiltered path were compared on a water chain long enough to turn the
+filtering on: every computed element agrees to `0.0`.
 
 The same test states the screen's own approximation as a number rather than asserting it
 away: blocks beyond the 40 Bohr coordination screen are left at zero, and the largest

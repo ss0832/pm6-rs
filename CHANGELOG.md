@@ -1,6 +1,122 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## 1.0.0
+
+pm6-rs is feature-complete as of this version. No further features will be added. Every number
+that was compared, was compared with MOPAC 23.2.5.
+
+**pm6-rs corresponds to MOPAC with the keyword `NOMM`.** MOPAC otherwise adds a
+molecular-mechanics term to every CO–NH bond, so results for amides and peptides can differ from
+a MOPAC run without `NOMM`. The new option `mm_correction` (off by default; `--mm-correction` on
+the command lines) adds that term to the energy and all of its derivatives.
+
+### Results that change
+
+Molecules:
+
+* The attraction between the core of an atom with d orbitals and the electrons of another left
+  out a term, which moved compounds of Sc, Fe, Ni, Y, La, Lu and others by up to several eV.
+* The heats of formation of molecules with C≡C bonds, and of those with a planar or nearly planar
+  nitrogen, now include the terms that MOPAC adds.
+* Lanthanide sparkles, noble gases and Tl now agree with MOPAC. The halogen parameters of
+  PM6-D3H4X were corrected.
+* The SCF leaves a solution that is a saddle point, and tries other occupations where the gap is
+  small or the shell open. Symmetric molecules (C2F4, thiophene, CH3) and many compounds of
+  transition metals come out lower than before. `scf={"check_stability": False}` turns it off.
+* Open shells converge with DIIS, and an unconverged result is no longer reported as converged.
+* The dipole of an ion is taken about its centre of mass, as in MOPAC.
+* Molecules that are linear but for rounding have 3N−5 vibrations.
+* d elements whose bond lies along the z axis no longer lose a part of their derivatives. This
+  was the cause of the wrong perturbation-theory phonons of NaCl or SrTiO3.
+* Compounds of N with Li, Na, Mg, K, Ca, Rb, Sr, Cs and Ba do not count these metals as neighbours
+  in the term for planar nitrogen, and compounds of Tl start from its occupied s shell, as in MOPAC.
+* IR intensities and dipole derivatives of open shells without β electrons, or with a full α shell
+  (LiH⁺, triplet HF), include the response of the other spin. They were off by up to 30 times.
+* The Hessian of an open shell with d elements stays on one electronic state; it could hop between
+  two of the same energy.
+* A nitrogen between two exactly opposite ligands no longer gives results that are not numbers.
+* Divide-and-conquer of a molecule that fits into one region finds the ground state of the full
+  SCF. Every larger one carries the remark `divided_state` that a lower state may exist. A level that is left
+  partly filled is an error: it was up to several eV wrong. `homo_ev`, `lumo_ev` and `band_gap_ev`
+  are `None` there.
+* Elements 90, 98 and 102, which are not elements in MOPAC's table, are refused.
+
+Crystals, chains and slabs:
+
+* The energy, forces and stress no longer depend on which image of an atom is given, on the
+  basis chosen for the lattice, or on a third lattice vector that is not used.
+* The automatic k-mesh, and the check of a given one, leave room for the length of a bond. A
+  coarser mesh had bonded atoms interact twice. `allow_undersampled_cell` overrides it. Where no mesh
+  is named and atoms share electrons over a longer distance, as in a metal, a denser one is taken.
+* The Hessian and the response properties of a metal whose bands cross the Fermi level between the
+  k-points are refused. They were those of an insulator that is not there.
+* `charged_cell="none"` accepts a neutral crystal whose charges cancel but for rounding.
+* `ε∞`, the polarizability and the Born charges use the position operator of the crystal. They
+  were wrong for any crystal that is bonded across the boundary of its cell.
+* Charged chains and slabs, the Makov–Payne correction, the entropy of Gaussian smearing, the
+  gap of open-shell cells and of metals, and the charge and multiplicity of phonon supercells
+  were wrong and are fixed. The smearing width asked for is the one used.
+* The H4 correction counted hydrogen bonds of crystals twice wherever a sum of two lattice vectors
+  was rounded differently from the direct one: 0.1 eV per cell for most urea cells.
+* Periodic divide-and-conquer has the right forces and stress for open shells, and refuses levels
+  that are partly filled, gaps below 2.5 eV, and Gaussian smearing. Its results carry `divided_state`.
+* Response properties of a metal are refused, where some meshes gave a number.
+* Phonons of charged or polar chains at q ≠ 0 have the closed form of the long-range potential.
+* Supercell phonons keep the pairs in range during a displacement: one that crossed the cutoff
+  could shift a frequency by tens of cm⁻¹.
+* The energy of a charged chain is measured against the cross-section of its cell, not the lengths
+  of the vacuum vectors; for vacuum vectors perpendicular to the chain and to each other nothing changes.
+* Radicals and atoms that lie in the cell as separate molecules have whole electrons in the same
+  orbitals at every k-point, and the state of the molecules alone is tried too. They were 1 to 5 eV
+  too high, depending on the mesh.
+* A lower state that such a run finds and does not converge is an error where it is more than 0.1 eV
+  lower. Molecules in closed shells that share a level are remarked as `shared_level` in `sanity`.
+* Atoms that share electrons over more than the length of a bond, as in a stretched bond, are looked
+  for after the SCF, and a mesh or box that lets them meet their own images is refused. H₂ at 1.2 Å in
+  a box of 17 Å was 0.46 eV too low, C₁₀H₂ in one of 20 Å 0.1 eV. The automatic mesh has room for them.
+* A cell exactly as long as the integral cutoff, or a mesh that repeats after exactly that length,
+  counts as too short. Argon in a box of 30 Bohr was 16 eV too low.
+* `fermi_ev` of an insulator is the middle of the gap. It was any level in the gap.
+* The relaxation of ions in polar and molecular crystals no longer stops where a pair of atoms passes
+  the cutoff.
+* The vibrational free energy of supercells with one repeat along an axis does not count rounding
+  errors as acoustic vibrations.
+* The relaxation of a cell follows its strain correctly far from the start, takes no step that
+  flattens the cell, and measures the stress of a chain or slab without the vacuum. Soft chains
+  passed for relaxed in a wide box. A cell that shrinks past what its k-mesh can sample ends the run. `max_stress` is reported for `relax="ions"` too.
+* The relaxation of a cell with smearing follows the free energy, `relax="cell"` converges, and
+  `cell_mask` means Cartesian Voigt components for every orientation of the cell.
+
+### Interfaces
+
+* The ASE calculator uses the cell in all of its methods and passes the `scf` settings on; the
+  command lines do too, and read `pbc=` from an extended XYZ file.
+* Wrongly shaped positions, truncated XYZ files, too many electrons, atoms on top of each other
+  or on their own image, a field on a crystal and divide-and-conquer settings that cannot work
+  are errors with a message.
+* Rust: a charge and a multiplicity set on `Molecule` hold in every calculation. Divide-and-conquer,
+  the periodic code and the unrestricted Hessian ignored them. `PeriodicOptions` and `KpointOptions`
+  have a new field `pairs_as_at`, and `OrbitalResponse` has `mo_coeff`.
+* `orbital_response` returns the orbitals it refers to, `phonons` the number of imaginary modes that
+  its energies leave out, and `calculate` `spin_squared` for unrestricted molecules.
+* Calculations release the interpreter, stop on Ctrl-C, and work in forked processes. A panic is a
+  `RuntimeError`.
+* Options that a command or a method cannot honour are errors: `--relax` or `--cell-mask` for a
+  molecule, `kpts`, `smearing` or `charged_cell` without a lattice, a smearing width without a
+  smearing, `pbc="FFT"` where three flags are due, masses set on ASE atoms for vibrations,
+  `--dc-buffer` without `--dc`, `--supercell` for `energy` (both command lines), `--cell-mask`
+  without a relaxing cell, a count such as `max_iter=2.9`.
+* Optimizing an ion in an electric field is an error: it has no minimum.
+* Two atoms in one place and a coordinate that is not a number are named in every calculation.
+* What the checks notice (`sanity`) is a Python warning of the ASE calculator, and a note of
+  `pm6_rs_cli` on stderr. `PM6.optimize` leaves the cell alone where only the ions move.
+* `cphf_max_iterations` and `cphf_tolerance` reach the response of crystals, and `damping` reaches
+  the divide-and-conquer SCF of molecules.
+* Rust: `analytic_gradient` left out the corrections, and mixed the spins of open shells. It includes
+  the former and refuses the latter; `closed_form_gradient` was right. `pbc::kscf::denser_mesh` is new.
+* pyo3 0.30.
+
 ## 0.2.7
 
 ### Added — SCF stability analysis, and the repair that follows from it

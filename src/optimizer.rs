@@ -10,7 +10,7 @@
 //! supplies fractional coordinates and strain to the same routine, so the two cannot drift.
 
 use crate::error::Result;
-use crate::gradient::closed_form_gradient;
+use crate::gradient::closed_form_gradient_from;
 use crate::lbfgs::{self, Evaluation, LbfgsOptions};
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
@@ -161,59 +161,104 @@ pub fn optimize_with_dc(
     opt: &OptOptions,
     dc: Option<&crate::dc::DcOptions>,
 ) -> Result<OptResult> {
+    crate::scf::refuse_field_on_ion(molecule, scf_options)?;
+    if dc.is_some() && opt.stability_every > 0 {
+        return Err(crate::error::Pm6Error::InvalidInput(
+            "stability_every has no divide-and-conquer form: the check needs the orbitals of the \
+             whole molecule"
+                .to_string(),
+        ));
+    }
     let mut mol = molecule.clone();
-    let x0 = flatten(&mol);
 
     // One SCF per trial point, and the accepted trial's gradient is the one L-BFGS updates
     // with. This used to run `run_pm6` for the line search and then `closed_form_gradient` —
     // which re-runs the same SCF — at the same accepted geometry, so every step solved the
     // identical SCF twice. NDDO's gradient is Hellmann–Feynman over the converged density, so
     // it costs a few percent on top of the SCF that produced it.
-    // The stability checks. Kept outside the closure so what they find survives it; a `Cell`
-    // rather than a plain counter because the closure is `FnMut` and borrows them mutably.
-    let evaluations = std::cell::Cell::new(0usize);
-    let unstable_checks = std::cell::Cell::new(0usize);
-    let last_stability: std::cell::RefCell<Option<crate::stability::Stability>> =
-        std::cell::RefCell::new(None);
+    // The stability checks. Kept outside the closure so what they find survives it.
+    let mut evaluations = 0usize;
+    let mut unstable_checks = 0usize;
+    let mut last_stability: Option<crate::stability::Stability> = None;
+    // The state followed from point to point. The lowest one is searched for at the first
+    // geometry and at the last: the search takes many times as long as the rest of a step, and
+    // changing states in the middle would put a jump into the surface being descended.
+    let mut near: Option<Pm6Result> = None;
 
-    let out = lbfgs::minimize(x0, &opt.lbfgs(), |x| {
-        set_positions(&mut mol, x);
+    let mut evaluate = |x: &[f64], mol: &mut Molecule, near: &mut Option<Pm6Result>| {
+        set_positions(mol, x);
         match dc {
             None => {
-                let g = closed_form_gradient(&mol, params, scf_options)?;
-                let n = evaluations.get() + 1;
-                evaluations.set(n);
-                if opt.stability_every > 0 && n.is_multiple_of(opt.stability_every) {
+                let g = closed_form_gradient_from(near.as_ref(), mol, params, scf_options)?;
+                evaluations += 1;
+                if opt.stability_every > 0 && (evaluations - 1).is_multiple_of(opt.stability_every)
+                {
                     // On the SCF the gradient just used, so the verdict belongs to the geometry
                     // and wavefunction the optimizer is actually standing on.
                     let s = crate::stability::analyse(
-                        &mol,
+                        mol,
                         params,
                         scf_options,
                         &g.scf,
                         &opt.stability,
                     )?;
                     if !s.stable {
-                        unstable_checks.set(unstable_checks.get() + 1);
+                        unstable_checks += 1;
                     }
-                    *last_stability.borrow_mut() = Some(s);
+                    last_stability = Some(s);
+                }
+                if near.is_none() {
+                    *near = Some(g.scf.clone());
                 }
                 Ok(Evaluation {
                     value: g.energy_ev,
                     gradient: flatten_grad(&g.gradient),
+                    done: false,
                     extra: StepState::from_dense(g.scf),
                 })
             }
             Some(d) => {
-                let g = crate::dc::gradient::dc_gradient(&mol, params, scf_options, d)?;
+                let g = crate::dc::gradient::dc_gradient(mol, params, scf_options, d)?;
                 Ok(Evaluation {
                     value: g.scf.total_ev,
                     gradient: flatten_grad(&g.gradient),
+                    done: false,
                     extra: StepState::from_dc(g.scf),
                 })
             }
         }
+    };
+    let mut settings = opt.lbfgs();
+    let mut out = lbfgs::minimize(flatten(&mol), &settings, |x| {
+        evaluate(x, &mut mol, &mut near)
     })?;
+    // Another state may have come to lie below on the way: go on in that one. Each pass has to
+    // end below the last by more than the SCF can blur, and shares the one step budget.
+    while dc.is_none() && scf_options.check_stability && out.iterations > 0 {
+        let mut fresh: Option<Pm6Result> = None;
+        let lower = match evaluate(&out.x, &mut mol, &mut fresh) {
+            Ok(e) if e.value < out.value - crate::scf_engine::SAME_STATE => e,
+            _ => break,
+        };
+        near = fresh;
+        settings.max_iter = opt.max_iter - out.iterations;
+        let mut first = Some(lower);
+        let next = lbfgs::minimize(out.x.clone(), &settings, |x| match first.take() {
+            Some(e) => Ok(e),
+            None => evaluate(x, &mut mol, &mut near),
+        })?;
+        let moved = next.iterations > 0;
+        out.trajectory.pop();
+        out.trajectory.extend(next.trajectory);
+        out = lbfgs::LbfgsResult {
+            trajectory: out.trajectory,
+            iterations: out.iterations + next.iterations,
+            ..next
+        };
+        if !moved {
+            break;
+        }
+    }
 
     set_positions(&mut mol, &out.x);
     let trajectory = out
@@ -234,8 +279,8 @@ pub fn optimize_with_dc(
         converged: out.converged,
         iterations: out.iterations,
         trajectory,
-        stability: last_stability.into_inner(),
-        stability_unstable_checks: unstable_checks.get(),
+        stability: last_stability,
+        stability_unstable_checks: unstable_checks,
     })
 }
 

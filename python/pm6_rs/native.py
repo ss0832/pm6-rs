@@ -22,11 +22,17 @@ the SCF reference, and a ``method`` selecting the correction variant:
 
 The correction energy, gradient **and Hessian** all track ``method``.
 
+Whatever the method, the results are those of MOPAC **with its keyword** ``NOMM``: without
+the molecular-mechanics correction that MOPAC otherwise adds to the rotation about ``CO-NH``
+bonds. ``scf={"mm_correction": True}`` adds it, to everything computed from the energy.
+
 ``scf``
     An optional dict of SCF and Hessian settings that were previously unreachable from
     Python: ``max_scf``, ``e_tol``, ``p_tol``, ``use_diis``, ``level_shift_ev``,
-    ``damping``, ``hessian_memory_mb``, ``hessian_cutoff`` and ``h4_smoothing``
-    (``"mopac"`` or ``"c2"``). An unknown key raises rather than being ignored, so a
+    ``damping``, ``check_stability`` (molecules: leave saddles and look for the lowest state;
+    default ``True``), ``mm_correction`` (see ``method``; default ``False``),
+    ``cphf_max_iterations``, ``cphf_tolerance``, ``hessian_memory_mb``, ``hessian_cutoff``
+    and ``h4_smoothing`` (``"mopac"`` or ``"c2"``). An unknown key raises rather than being ignored, so a
     typo does not silently leave the default in place.
 
     ``hessian_memory_mb`` matters for :func:`orbital_response`, which refuses up front
@@ -74,10 +80,50 @@ def _as_field(field):
     return [float(x) for x in v]
 
 
+def _whole(name, value, least=0):
+    """``value`` as an int of at least ``least``. ``int`` alone would cut 8.9 to 8."""
+    number = int(value)
+    if number != value or number < least:
+        raise ValueError(f"{name} must be a whole number of at least {least}, got {value!r}")
+    return number
+
+
+def _positive(name, value, zero=False):
+    """A finite float above zero, or with ``zero`` not below it."""
+    number = float(value)
+    if not (number > 0 or (zero and number == 0)) or number == float("inf"):
+        raise ValueError(f"{name} must be {'zero or more' if zero else 'above zero'}, got {value!r}")
+    return number
+
+
+def _mesh(name, value):
+    """Three whole numbers above zero."""
+    value = list(value)
+    if len(value) != 3:
+        raise ValueError(f"{name} must be three whole numbers, got {value!r}")
+    return [_whole(name, v, 1) for v in value]
+
+
+def _flags(name, value, count):
+    """``count`` booleans, or one for all of them."""
+    if isinstance(value, (bool, np.bool_)):
+        return [bool(value)] * count
+    # The string "TFF" has three true characters.
+    if isinstance(value, (str, bytes)) or len(value) != count or any(v not in (0, 1) for v in value):
+        raise ValueError(f"{name} must be {count} booleans, got {value!r}")
+    return [bool(v) for v in value]
+
+
 def _as_lists(numbers, positions):
-    numbers = [int(z) for z in np.asarray(numbers).reshape(-1)]
-    positions = np.asarray(positions, dtype=float).reshape(len(numbers), 3).tolist()
-    return numbers, positions
+    numbers = [_whole("an atomic number", z) for z in np.asarray(numbers).reshape(-1)]
+    positions = np.asarray(positions, dtype=float)
+    # A flat list of 3N numbers has one reading; a (3, N) array has the wrong one.
+    if positions.shape not in ((len(numbers), 3), (3 * len(numbers),)):
+        raise ValueError(
+            "positions must have shape (%d, 3) for %d atoms, got %s"
+            % (len(numbers), len(numbers), positions.shape)
+        )
+    return numbers, positions.reshape(len(numbers), 3).tolist()
 
 
 def single_point(
@@ -123,7 +169,7 @@ def single_point(
     """
     n, p = _as_lists(numbers, positions)
     return _native.single_point(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
         strict=bool(strict),
@@ -148,7 +194,7 @@ def gradient(
     """
     n, p = _as_lists(numbers, positions)
     return _native.gradient(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -172,7 +218,7 @@ def forces(
     """
     n, p = _as_lists(numbers, positions)
     return _native.forces(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -219,12 +265,12 @@ def optimize(
     """
     n, p = _as_lists(numbers, positions)
     return _native.optimize(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
-        int(max_iter), float(gtol), int(history),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
+        _whole("max_iter", max_iter, 0), float(gtol), _whole("history", history, 1),
         electric_field=_as_field(electric_field),
         dc=dc,
         scf=scf,
-        stability_every=int(stability_every),
+        stability_every=_whole("stability_every", stability_every, 0),
     )
 
 
@@ -246,11 +292,10 @@ def stability(
 ) -> dict:
     """SCF stability analysis: is the converged solution a minimum, or a saddle?
 
-    An SCF iteration finds a *stationary* point of the energy with respect to
-    occupied-virtual orbital rotations, and has no way to tell a minimum from a
-    saddle. Where several solutions lie within a few eV -- an open-shell transition
-    metal is the standard case -- which one it lands in is decided by the initial
-    guess and the mixer rather than by the physics.
+    Every molecular calculation already leaves saddles by itself and, where the gap is
+    small or the shell open, looks for lower states too, so ``stable`` is True here unless
+    ``scf={"check_stability": False}`` turned that off. What this adds is the number, and
+    the triplet channel.
 
     This diagonalizes the **orbital Hessian**, the same operator the coupled-perturbed
     solver inverts, and returns its lowest eigenvalue scaled to the energy: the
@@ -260,7 +305,7 @@ def stability(
     ``follow=True`` does something about it: rotate the orbitals along the downhill
     direction, re-converge, and repeat up to ``max_follows`` times. A follow is kept
     only when it lands somewhere **lower**, so this can never return a worse solution
-    than the plain SCF.
+    than the one it started from.
 
     Three channels of the Seeger-Pople classification are available:
 
@@ -286,8 +331,6 @@ def stability(
 
     The real->complex branch (which needs ``A - B``) is not implemented.
 
-    Nothing else in the library runs any of this unless asked: it is off by default.
-
     Coordinates in **Angstrom**. Returns ``curvature_ev``, ``stable``, ``converged``
     (whether the eigenvalue itself converged), ``iterations``, ``follows``,
     ``lowered_ev``, ``switched_to_uhf``, ``warnings``, ``energy_ev``,
@@ -298,14 +341,14 @@ def stability(
     """
     n, p = _as_lists(numbers, positions)
     return _native.stability(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
         follow=bool(follow),
         external=bool(external),
-        max_follows=int(max_follows),
+        max_follows=_whole("max_follows", max_follows, 0),
         tolerance=float(tolerance),
-        max_iterations=int(max_iterations),
+        max_iterations=_whole("max_iterations", max_iterations, 1),
         negative_threshold=float(negative_threshold),
     )
 
@@ -345,12 +388,12 @@ def optimize_transition_state(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
-        int(max_iter),
+        _whole("max_iter", max_iter, 0),
         float(gtol),
-        int(follow_mode),
+        _whole("follow_mode", follow_mode, 0),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -381,7 +424,7 @@ def frequencies(
     """
     n, p = _as_lists(numbers, positions)
     return _native.frequencies(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -414,7 +457,7 @@ def hessian(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
         bool(projected),
@@ -475,16 +518,18 @@ def calculate(
     formation is referenced to isolated atoms and has no per-cell meaning.
     """
     n, p = _as_lists(numbers, positions)
+    if cell is None and (kpts is not None or smearing is not None or charged_cell != "background"):
+        raise ValueError("kpts, smearing and charged_cell are for a crystal: give a cell")
     return _native.calculate(
         n,
         p,
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
         _cell_list(cell),
-        tuple(bool(x) for x in pbc),
-        None if kpts is None else [int(k) for k in kpts],
+        tuple(_flags("pbc", pbc, 3)),
+        None if kpts is None else _mesh("kpts", kpts),
         smearing,
         float(smearing_width_ev),
         str(charged_cell),
@@ -524,12 +569,12 @@ def stress(
         n,
         p,
         _cell_list(cell),
-        tuple(bool(x) for x in pbc),
+        tuple(_flags("pbc", pbc, 3)),
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
-        None if kpts is None else [int(k) for k in kpts],
+        None if kpts is None else _mesh("kpts", kpts),
         smearing,
         float(smearing_width_ev),
         str(charged_cell),
@@ -569,43 +614,47 @@ def relax_cell(
     off whatever the caller asks for.
 
     Ions move in **fractional** coordinates, so relaxing the lattice carries them
-    with it. Convergence is on the largest force **and**, when the lattice moves,
-    the largest stress component.
+    with it. Convergence is on the largest force, ``fmax`` in **eV/Bohr**, **and**, when
+    the lattice moves, on the largest stress component, ``smax`` in **eV/Bohr^3**. The
+    result has both in eV and Angstrom.
 
     Returns ``positions_angstrom``, ``cell_angstrom``, ``energy_ev``,
     ``max_force_ev_per_angstrom``, ``max_stress_ev_per_angstrom3``,
     ``stress_voigt_ev_per_angstrom3``, ``converged``, ``iterations``, and
     ``cutoff_shell_crossed``.
 
-    That last one is not decoration. The periodic energy is discontinuous in the
-    lattice parameter -- the integral sum runs to a fixed radius, so the energy
-    steps when a shell of images crosses it (0.517 eV on cubic SrTiO3, measured in
-    0.2.5) -- and a cell relaxation walks into that. ``cutoff_shell_crossed`` says
-    whether it happened during this run, so a stalled relaxation with a large
-    residual stress can be told apart from a converged one.
+    That last one is not decoration. The integral sum runs to a fixed radius, so the
+    energy steps when a shell of images crosses it (0.517 eV on cubic SrTiO3), and by
+    some meV when a single pair of atoms does. The pairs in range are therefore held
+    fixed while the geometry relaxes. ``cutoff_shell_crossed`` says that a shell crossed
+    during this run, or that the pairs of the relaxed geometry are others: forces
+    calculated there afresh can then exceed ``fmax`` by some 0.01 eV/A.
+    ``kpts_needed`` is ``None``, or the mesh that the relaxed cell would need.
 
     ASE's ``FrechetCellFilter`` remains a perfectly good alternative and is what
     the README's polyethylene example uses; this exists so the analytic stress the
     crate already computes can be used without one.
     """
     n, p = _as_lists(numbers, positions)
+    if cell_mask is not None and str(relax) == "ions":
+        raise ValueError("cell_mask says which strains may relax, and relax='ions' keeps the cell")
     return _native.relax_cell(
         n,
         p,
         _cell_list(cell),
-        tuple(bool(x) for x in pbc),
+        tuple(_flags("pbc", pbc, 3)),
         str(relax),
-        None if cell_mask is None else [bool(v) for v in cell_mask],
+        None if cell_mask is None else _flags("cell_mask", cell_mask, 6),
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
-        None if kpts is None else [int(k) for k in kpts],
+        None if kpts is None else _mesh("kpts", kpts),
         smearing,
         float(smearing_width_ev),
         str(charged_cell),
         bool(allow_undersampled_cell),
-        int(max_iter),
+        _whole("max_iter", max_iter, 0),
         float(fmax),
         float(smax),
         scf=scf,
@@ -629,13 +678,20 @@ def phonons(
     allow_undersampled_cell: bool = False,
     eigenvectors: bool = False,
     scf: dict | None = None,
+    smearing: str | None = None,
+    smearing_width_ev: float = 0.01,
+    charged_cell: str = "background",
 ) -> dict:
     """Phonon frequencies (cm^-1) at each requested ``q``, plus thermodynamics.
 
     One set of real-space force constants gives every ``q``, so ``qpoints`` costs
     almost nothing beyond the first. ``decay_ratio`` in the result says how far
     the force constants have decayed at the supercell boundary; the interpolation
-    between commensurate ``q`` is trustworthy only when it is small.
+    between commensurate ``q`` is trustworthy only when it is small. It is ``None`` for a
+    1x1x1 supercell, which has no boundary to judge by.
+
+    ``charge`` and ``multiplicity`` are those of one cell. Without ``kpts`` the supercell is
+    sampled at Gamma alone; a ``smearing`` applies either way.
 
     ``eigenvectors=True`` adds ``eigenvectors_real`` and ``eigenvectors_imag`` —
     the mass-weighted polarization vectors, one **column** per mode, indexed
@@ -648,19 +704,22 @@ def phonons(
         n,
         p,
         _cell_list(cell),
-        tuple(bool(x) for x in pbc),
-        tuple(int(s) for s in supercell),
+        tuple(_flags("pbc", pbc, 3)),
+        tuple(_mesh("supercell", supercell)),
         None if qpoints is None else [[float(v) for v in q] for q in qpoints],
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
-        None if kpts is None else [int(k) for k in kpts],
-        float(displacement_bohr),
-        float(temperature_k),
+        None if kpts is None else _mesh("kpts", kpts),
+        _positive("displacement_bohr", displacement_bohr),
+        _positive("temperature_k", temperature_k, zero=True),
         bool(allow_undersampled_cell),
         bool(eigenvectors),
         scf=scf,
+        smearing=smearing,
+        smearing_width_ev=float(smearing_width_ev),
+        charged_cell=str(charged_cell),
     )
 
 
@@ -693,12 +752,12 @@ def band_structure(
         p,
         _cell_list(cell),
         [[float(v) for v in q] for q in path],
-        tuple(bool(x) for x in pbc),
+        tuple(_flags("pbc", pbc, 3)),
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
-        None if kpts is None else [int(k) for k in kpts],
+        None if kpts is None else _mesh("kpts", kpts),
         smearing,
         float(smearing_width_ev),
         str(charged_cell),
@@ -773,17 +832,17 @@ def phonons_dfpt(
         positions,
         [list(row) for row in cell],
         [list(q) for q in qpoints],
-        pbc=tuple(bool(p) for p in pbc),
-        kpts=None if kpts is None else [int(k) for k in kpts],
+        pbc=tuple(_flags("pbc", pbc, 3)),
+        kpts=None if kpts is None else _mesh("kpts", kpts),
         charge=float(charge),
-        multiplicity=int(multiplicity),
+        multiplicity=_whole("multiplicity", multiplicity, 1),
         reference=reference,
         method=method,
         smearing=smearing,
         smearing_width_ev=float(smearing_width_ev),
         charged_cell=charged_cell,
         allow_undersampled_cell=bool(allow_undersampled_cell),
-        max_iterations=int(max_iterations),
+        max_iterations=_whole("max_iterations", max_iterations, 1),
         tolerance=float(tolerance),
         mixing=float(mixing),
         long_range=str(long_range),
@@ -847,25 +906,18 @@ def response_properties(
         home cell is re-wrapped with its origin at the middle of each periodic
         axis, relative to ``alpha``'s own magnitude.
 
-    That last one is worth reading when you use ``eps_inf``. A uniform field is
-    not a periodic perturbation — ``F.r`` grows without bound — so the field
-    operator here evaluates ``F.R_A`` at each atom's position in the home cell and
-    repeats it, treating the cell as a polarizable unit. A rigid translation of
-    everything is *exactly* invariant under that (it adds a multiple of the
-    identity, whose occupied-virtual projection vanishes), but the choice of which
-    image of each atom lives in the home cell is not. A large sensitivity almost
-    always means the cell's contents straddle a boundary; wrap them into one
-    connected group and measure again.
+    That last one is next to zero: which image of an atom is given does not matter, so
+    what is left measures how well the response converged.
     """
     numbers, positions = _as_lists(numbers, positions)
     return _native.response_properties(
         numbers,
         positions,
         [list(row) for row in cell],
-        pbc=tuple(bool(p) for p in pbc),
-        kpts=None if kpts is None else [int(k) for k in kpts],
+        pbc=tuple(_flags("pbc", pbc, 3)),
+        kpts=None if kpts is None else _mesh("kpts", kpts),
         charge=float(charge),
-        multiplicity=int(multiplicity),
+        multiplicity=_whole("multiplicity", multiplicity, 1),
         reference=reference,
         method=method,
         smearing=smearing,
@@ -900,7 +952,7 @@ def orbitals(
     """
     n, p = _as_lists(numbers, positions)
     return _native.orbitals(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -946,12 +998,12 @@ def molden(
     """
     n, p = _as_lists(numbers, positions)
     return _native.molden(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         vibrations=bool(vibrations),
         step=float(step),
         basis=str(basis),
-        primitives=int(primitives),
+        primitives=_whole("primitives", primitives, 1),
         raw_coefficients=bool(raw_coefficients),
         scf=scf,
     )
@@ -977,12 +1029,12 @@ def dipole_derivatives(
     way a Hessian does.
 
     Closed **and** open shell; the unrestricted case solves the coupled alpha/beta
-    response. Like the open-shell analytic Hessian it is s/p only, and raises rather
+    response. It is s/p only, and raises rather
     than returning a restricted answer for an unrestricted d-block system.
     """
     n, p = _as_lists(numbers, positions)
     return _native.dipole_derivatives(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -1015,7 +1067,7 @@ def ir_spectrum(
     """
     n, p = _as_lists(numbers, positions)
     return _native.ir_spectrum(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         step=float(step),
         scf=scf,
@@ -1035,7 +1087,9 @@ def orbital_response(
     """First-order orbital response ``U^b``, one matrix per nuclear coordinate.
 
     Keys: ``u`` (``3N`` matrices of shape ``n_virtual x n_occupied``), ``n_occupied``,
-    ``n_virtual``, ``mo_energies_ev``.
+    ``n_virtual``, ``mo_energies_ev`` and ``mo_coefficients`` (AOs in rows, one orbital per
+    column): the orbitals ``u`` refers to. Their signs, and their mixture within a degenerate
+    level, are those of this run and need not be those of :func:`orbitals`.
 
     **Expensive in memory, not time.** The analytic Hessian deliberately streams these
     in chunks so the full ``O(3N . n_occ . n_vir)`` set is never resident; asking for all
@@ -1044,7 +1098,7 @@ def orbital_response(
     """
     n, p = _as_lists(numbers, positions)
     return _native.orbital_response(
-        n, p, float(charge), int(multiplicity), str(reference), str(method),
+        n, p, float(charge), _whole("multiplicity", multiplicity, 1), str(reference), str(method),
         electric_field=_as_field(electric_field),
         scf=scf,
     )
@@ -1072,17 +1126,17 @@ def periodic_hessian(
     ``ndof``, ``energy_ev``, ``converged``.
 
     This is the second derivative **per cell** at zero wavevector, not a phonon
-    dispersion: for that use :func:`phonons` or :func:`phonons_dfpt`. Closed shell.
+    dispersion: for that use :func:`phonons` or :func:`phonons_dfpt`. Closed or open shell.
     """
     n, p = _as_lists(numbers, positions)
     return _native.periodic_hessian(
         n,
         p,
         _cell_list(cell),
-        tuple(bool(x) for x in pbc),
-        None if kpts is None else [int(k) for k in kpts],
+        tuple(_flags("pbc", pbc, 3)),
+        None if kpts is None else _mesh("kpts", kpts),
         float(charge),
-        int(multiplicity),
+        _whole("multiplicity", multiplicity, 1),
         str(reference),
         str(method),
         smearing,

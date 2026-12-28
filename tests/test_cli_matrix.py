@@ -81,8 +81,8 @@ class System:
     heavy: bool = False
     #: Supercell for `phonons`, which builds one and solves it at Gamma -- so it has to be
     #: big enough to clear the same image-distance criterion every Gamma calculation does.
-    #: 2.55 A x 7 = 17.85 A = 33.7 Bohr, past the 30 Bohr integral cutoff.
-    phonon_supercell: str = "1,1,7"
+    #: 2.55 A x 8 = 38.5 Bohr, past the 30 Bohr integral cutoff and three bonds.
+    phonon_supercell: str = "1,1,8"
 
 
 SYSTEMS = (
@@ -159,6 +159,8 @@ OPTION_GROUPS = (
     ("no-diis", ("--no-diis",), False),
     ("h4-smoothing", ("--h4-smoothing", "c2", "--method", "pm6-d3h4"), False),
     ("sanity", ("--sanity",), False),
+    ("mm-correction", ("--mm-correction",), False),
+    ("mm-correction-cell", ("--mm-correction",), True),
 )
 
 
@@ -188,6 +190,10 @@ def extra_text(case: Case) -> str:
     return " ".join(case.extra)
 
 
+#: The commands that run through the one entry point which knows both.
+REPORTING = {"energy", "charges", "gradient", "forces", "stress"}
+
+
 def expected_refusal(case: Case) -> str | None:
     """The message this combination must be refused with, or ``None`` if it must work.
 
@@ -196,6 +202,18 @@ def expected_refusal(case: Case) -> str | None:
     """
     cmd, sys_ = case.command, case.system
     extra = set(case.extra)
+
+    if not sys_.periodic and cmd in ("stress", "phonons", "phonons-dfpt", "bands", "response"):
+        return "needs a periodic cell"
+    # An option that a command cannot honour is an error, not a remark that goes missing.
+    if "--properties" in extra and cmd != "response":
+        return "--properties is for response"
+    if "--relax" in extra and "ions" not in extra and cmd != "optimize":
+        return "--relax is for optimize"
+    if "--dc" in extra and cmd not in REPORTING | {"optimize"}:
+        return "no divide-and-conquer form"
+    if extra & {"--sanity", "--strict"} and cmd not in REPORTING:
+        return "no physical-validity report"
 
     if "rhf" in extra and sys_.open_shell:
         # A closed-shell determinant cannot represent an odd electron count. Refusing beats
@@ -232,14 +250,11 @@ def expected_refusal(case: Case) -> str | None:
             # periodic axes: on a slab or a chain the depolarizing field is direction-dependent
             # and no single tensor describes it. Refusing beats returning one axis's answer.
             return "3-D cell"
-    else:
-        if cmd in ("stress", "phonons", "phonons-dfpt", "bands", "response"):
-            return "needs a periodic cell"
-
-    if cmd == "molden" and sys_.has_d:
-        # Molden's [STO] line is a single Cartesian monomial; two of the five real d
-        # functions are sums of them.
-        return "cannot represent the d shell"
+    elif sys_.open_shell or "uhf" in extra or "--charge" in extra:
+        if cmd == "orbital-response":
+            return "closed-shell only"
+        if cmd in ("ir", "dipole-derivatives") and sys_.name == "h2s":
+            return "s/p only"
 
     return None
 

@@ -104,24 +104,26 @@ impl ForceConstants {
     /// the force constants have decayed before the supercell wraps onto itself.
     /// A value near 1 means the supercell is too small and the phonon branches
     /// between commensurate `q` are not to be believed.
-    pub fn decay_ratio(&self) -> f64 {
+    ///
+    /// `None` when nothing is repeated: a single cell has no boundary to have decayed at.
+    pub fn decay_ratio(&self) -> Option<f64> {
+        if self.supercell.iter().all(|&n| n <= 1) {
+            return None;
+        }
         let mut peak = 0.0_f64;
         let mut edge = 0.0_f64;
         for (t, m) in &self.blocks {
             let mag = m.as_slice().iter().fold(0.0_f64, |a, v| a.max(v.abs()));
             peak = peak.max(mag);
             let at_edge = (0..3).any(|i| {
-                self.supercell[i] > 1 && t[i].unsigned_abs() as usize * 2 >= self.supercell[i]
+                // The outermost translation of an odd repeat is `(n − 1)/2`, of an even one `n/2`.
+                self.supercell[i] > 1 && t[i].unsigned_abs() as usize * 2 + 1 >= self.supercell[i]
             });
             if at_edge {
                 edge = edge.max(mag);
             }
         }
-        if peak > 0.0 {
-            edge / peak
-        } else {
-            0.0
-        }
+        Some(if peak > 0.0 { edge / peak } else { 0.0 })
     }
 
     /// Impose the acoustic sum rule: `Σ_{b,T} Φ_{aα,bβ}(T) = 0`, which is what
@@ -355,6 +357,22 @@ pub fn eigenvalue_to_cm(lambda: f64) -> f64 {
     s * ang2.abs().sqrt() * crate::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM
 }
 
+/// A translation of the primitive cell, taken modulo a supercell of `n` cells into `[-n/2, n/2]`.
+pub(crate) fn fold_translation(v: i32, n: usize) -> i32 {
+    if n <= 1 {
+        return 0;
+    }
+    let n = n as i32;
+    let mut x = v % n;
+    if x > n / 2 {
+        x -= n;
+    }
+    if x < -(n / 2) {
+        x += n;
+    }
+    x
+}
+
 /// Build a supercell molecule and cell from a primitive one.
 pub fn build_supercell(
     molecule: &Molecule,
@@ -431,6 +449,31 @@ impl PhononSampling {
         Self::Kpoints(Box::new(opts))
     }
 
+    /// The same settings for `cells` copies of the cell: each copy brings its charge and its
+    /// unpaired electrons, all parallel, as they are in the periodic solution of the one cell.
+    /// The image pairs in range are those of the undisplaced `supercell` in every displacement.
+    fn for_supercell(
+        &self,
+        molecule: &Molecule,
+        supercell: &Molecule,
+        supercell_cell: &Cell,
+        cells: usize,
+    ) -> Result<Self> {
+        let mut out = self.clone();
+        let (scf, pairs_as_at) = match &mut out {
+            Self::Gamma(o) => (&mut o.scf, &mut o.pairs_as_at),
+            Self::Kpoints(o) => (&mut o.scf, &mut o.pairs_as_at),
+        };
+        *pairs_as_at = Some(std::sync::Arc::new(crate::neighbors::PairsOf {
+            positions: supercell.atoms.iter().map(|a| a.position).collect(),
+            cell: *supercell_cell,
+        }));
+        let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, scf)?;
+        scf.charge = charge * cells as f64;
+        scf.multiplicity = (multiplicity - 1) * cells + 1;
+        Ok(out)
+    }
+
     fn gradient(&self, molecule: &Molecule, params: &Pm6Parameters, cell: &Cell) -> Result<Vec3s> {
         match self {
             Self::Gamma(o) => Ok(periodic_gradient(molecule, params, cell, o)?.gradient),
@@ -447,7 +490,7 @@ type Vec3s = Vec<crate::math::Vec3>;
 /// periodic forces in a supercell.
 ///
 /// `supercell` is the repetition along each lattice direction; a non-periodic
-/// axis is forced to 1.
+/// axis is forced to 1. The charge and multiplicity in `options` are those of one cell.
 pub fn force_constants(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -484,29 +527,27 @@ pub fn force_constants_sampled(
     ];
     let nprim = molecule.atoms.len();
     let (sc_mol, sc_cell, origin) = build_supercell(molecule, cell, n_rep);
+    if let PhononSampling::Gamma(o) = sampling {
+        // The displaced supercells do not check it.
+        let mut at_rest = PeriodicOptions::clone(o);
+        let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, &o.scf)?;
+        let cells: usize = n_rep.iter().product();
+        at_rest.scf.charge = charge * cells as f64;
+        at_rest.scf.multiplicity = (multiplicity - 1) * cells + 1;
+        if !o.allow_undersampled_cell {
+            crate::pbc::scf::run_pm6_periodic(&sc_mol, params, &sc_cell, &at_rest)?;
+        }
+    }
+    let sampling = sampling.for_supercell(molecule, &sc_mol, &sc_cell, n_rep.iter().product())?;
 
     // Distinct translations, folded into the supercell's periodic range so that
     // e.g. T = 2 in a 3-cell supercell is recorded as -1.
-    let fold = |v: i32, n: usize| -> i32 {
-        if n <= 1 {
-            return 0;
-        }
-        let n = n as i32;
-        let mut x = v % n;
-        if x > n / 2 {
-            x -= n;
-        }
-        if x < -(n / 2) {
-            x += n;
-        }
-        x
-    };
     let mut translations: Vec<[i32; 3]> = Vec::new();
     for t in &origin {
         let f = [
-            fold(t[0], n_rep[0]),
-            fold(t[1], n_rep[1]),
-            fold(t[2], n_rep[2]),
+            fold_translation(t[0], n_rep[0]),
+            fold_translation(t[1], n_rep[1]),
+            fold_translation(t[2], n_rep[2]),
         ];
         if !translations.contains(&f) {
             translations.push(f);
@@ -534,9 +575,9 @@ pub fn force_constants_sampled(
             for (idx, t) in origin.iter().enumerate() {
                 let b = idx % nprim;
                 let f = [
-                    fold(t[0], n_rep[0]),
-                    fold(t[1], n_rep[1]),
-                    fold(t[2], n_rep[2]),
+                    fold_translation(t[0], n_rep[0]),
+                    fold_translation(t[1], n_rep[1]),
+                    fold_translation(t[2], n_rep[2]),
                 ];
                 let slot = blocks.iter().position(|(tt, _)| *tt == f).expect("slot");
                 for be in 0..3 {
@@ -565,7 +606,8 @@ pub fn force_constants_sampled(
 /// The harmonic partition function is undefined for an imaginary mode — `ln(1 − e^{−ħω/kT})`
 /// has no real value — so every code drops them, and this one did too, silently. That turns
 /// "this structure is not a minimum" into a plausible-looking zero-point energy. The count
-/// travels with the number now, and reaches the API and both CLIs.
+/// travels with the number now, and
+/// reaches the API and both CLIs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkippedModes {
     /// Branches with `ω < 0`, summed with their `q`-point weights as a fraction of all
@@ -579,7 +621,7 @@ pub struct SkippedModes {
 
 impl SkippedModes {
     fn see(&mut self, f: f64, weight: f64, per_q: f64) {
-        if f < 0.0 {
+        if f < -NO_VIBRATION_CM {
             self.fraction += weight * per_q;
             self.worst_cm = self.worst_cm.min(f);
             self.count += 1;
@@ -598,7 +640,7 @@ pub fn zero_point_energy_reported(
     for k in &mesh.points {
         for f in fc.frequencies_cm(k.frac)? {
             skipped.see(f, k.weight, per_q);
-            if f > 0.0 {
+            if f > NO_VIBRATION_CM {
                 zpe += 0.5 * k.weight * f * CM_TO_EV;
             }
         }
@@ -624,7 +666,7 @@ pub fn vibrational_free_energy_reported(
     for k in &mesh.points {
         for f in fc.frequencies_cm(k.frac)? {
             skipped.see(f, k.weight, per_q);
-            if f <= 0.0 {
+            if f <= NO_VIBRATION_CM {
                 continue;
             }
             let e = f * CM_TO_EV;
@@ -650,6 +692,10 @@ pub fn vibrational_free_energy(
 ) -> Result<f64> {
     Ok(vibrational_free_energy_reported(fc, mesh, t_kelvin)?.0)
 }
+
+/// Below this (cm⁻¹) a mode is a translation of the crystal and its frequency rounding error. Along an
+/// axis that the supercell does not repeat, the force constants say so at every `q`, not only at Γ.
+const NO_VIBRATION_CM: f64 = 0.01;
 
 /// One wavenumber in eV.
 const CM_TO_EV: f64 = 1.239_841_984e-4;
@@ -1370,7 +1416,7 @@ mod tests {
     fn decay_ratio_reports_supercell_adequacy() {
         let (mol, params, cell, opts) = setup();
         let small = force_constants(&mol, &params, &cell, &opts, [2, 1, 1], 1.0e-3).expect("fc");
-        let ratio = small.decay_ratio();
+        let ratio = small.decay_ratio().expect("the cell is repeated");
         eprintln!("force-constant decay ratio at the supercell edge: {ratio:.3e}");
         assert!((0.0..=1.0).contains(&ratio));
         // Widely separated HF units: the force constants must have decayed.
@@ -1378,5 +1424,12 @@ mod tests {
             ratio < 0.1,
             "a 20 A repeat should give well-decayed force constants, ratio {ratio:.3e}"
         );
+        // The outermost translation of an odd repeat is an edge too, and a cell that is not
+        // repeated has none.
+        let mut odd = small.clone();
+        odd.supercell = [3, 1, 1];
+        assert_eq!(odd.decay_ratio(), Some(ratio));
+        odd.supercell = [1; 3];
+        assert_eq!(odd.decay_ratio(), None);
     }
 }

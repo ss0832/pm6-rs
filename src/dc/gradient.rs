@@ -30,12 +30,11 @@
 //!
 //! At a converged SCF the energy is stationary with respect to the density, so
 //! `∂E/∂P · ∂P/∂R` vanishes and only the explicit position dependence survives.
-//! Divide-and-conquer keeps that property: the subsystem solutions are the
-//! stationary point of the same functional under the partitioning, and the
-//! partition weights depend on geometry only through which atoms fall inside the
-//! buffer — a discrete membership that does not change under an infinitesimal
-//! displacement. The finite-difference test is what confirms this rather than
-//! assumes it.
+//! Divide-and-conquer keeps that property nearly: the partition weights depend on
+//! geometry only through which atoms fall inside the buffer, but the assembled
+//! density is stationary only as far as the buffer is wide enough. With the
+//! default buffer the force is off from the derivative of the energy by up to
+//! 1e-2 eV/Å in a long alkane; it goes to zero with the buffer.
 
 use crate::basis::Basis;
 use crate::constants::PM6_EV;

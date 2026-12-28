@@ -69,7 +69,32 @@ pub fn net_charges(
     Ok(charges)
 }
 
-/// Total dipole moment in **e·Bohr**: point charges plus the s–p hybridization term.
+/// The dipole reported for a molecule (e·Bohr): `mu`, taken about the centre of mass.
+///
+/// For a neutral molecule the two are the same. The dipole of an ion depends on the origin, and
+/// the coordinates' own is of no interest: moving the ion would change it. MOPAC takes the centre
+/// of mass too.
+pub fn about_centre_of_mass(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    mu: Vec3,
+    charges: &[f64],
+) -> Result<Vec3> {
+    let (mut mass, mut centre) = (0.0, Vec3::zero());
+    for atom in &molecule.atoms {
+        let m = params.element(atom.z)?.mass;
+        mass += m;
+        centre += atom.position * m;
+    }
+    let net: f64 = charges.iter().sum();
+    Ok(if mass > 0.0 {
+        mu - centre * (net / mass)
+    } else {
+        mu
+    })
+}
+
+/// Total dipole moment in **e·Bohr**, about the origin of the coordinates: point charges plus the s–p hybridization term.
 ///
 /// `charges` is [`net_charges`] for the same density; it is passed in rather than recomputed
 /// because every caller already has it.

@@ -15,8 +15,11 @@
 
 use crate::dual::Scalar;
 
-/// `sqrt(3)/2`, MOPAC `pt5sq3`.
-const PT5SQ3: f64 = 0.866_025_403_784_1;
+/// `sqrt(3)/2`, MOPAC `pt5sq3`, which has it to 13 digits.
+const PT5SQ3: f64 = 0.866_025_403_784_438_6;
+
+/// The sine of the angle to the z axis below which [`Rotation::build`] goes by other axes.
+const NEAR_POLE: f64 = 1.0e-2;
 
 /// Block-diagonal AO rotation `R[global][local]` (9×9): `s` (1), `p` (3×3),
 /// `d` (5×5). Built from the interatomic displacement `d = R_j − R_i` (the
@@ -38,25 +41,40 @@ impl<S: Scalar> Rotation<S> {
         let sqb = b.sqrt();
         let sb = sqb / r;
 
-        let (ca, sa, cb);
-        if sb.val() > 1.0e-7 {
-            ca = x11 / sqb;
-            sa = x22 / sqb;
-            cb = x33 / r;
-            Self::assemble(ca, sa, cb, sb, has_d)
-        } else {
-            // Both atoms on the local z axis (collinear special case).
-            let sa = S::cst(0.0);
-            let sb = S::cst(0.0);
-            let (ca, cb) = if x33.val() < 0.0 {
-                (S::cst(-1.0), S::cst(-1.0))
-            } else if x33.val() > 0.0 {
-                (S::cst(1.0), S::cst(1.0))
-            } else {
-                (S::cst(0.0), S::cst(0.0))
-            };
-            Self::assemble(ca, sa, cb, sb, has_d)
+        if sb.val() >= NEAR_POLE {
+            return Self::assemble(x11 / sqb, x22 / sqb, x33 / r, sb, has_d);
         }
+        // Along z the azimuth is undefined, and its derivatives run away on the approach. So the
+        // axes are renamed there, `(x', y', z') = (y, z, x)`, which puts the bond along y', and the
+        // orbitals named back. The local frame comes out turned about the bond compared with that
+        // of the other branch, which nothing that is made from it depends on.
+        Self::build([x22, x33, x11], has_d).renamed(has_d)
+    }
+
+    /// From the axes `(y, z, x)` back to `(x, y, z)`.
+    fn renamed(self, has_d: bool) -> Self {
+        let mut out = Self {
+            p: self.p,
+            d: self.d,
+        };
+        for (to, from) in out.p.iter_mut().zip(&self.p) {
+            // x = z', y = x', z = y'
+            *to = [from[2], from[0], from[1]];
+        }
+        if has_d {
+            let half_sqrt3 = 0.5 * 3.0_f64.sqrt();
+            for (to, from) in out.d.iter_mut().zip(&self.d) {
+                let [x2y2, xz, z2, yz, xy] = *from;
+                *to = [
+                    z2 * half_sqrt3 - x2y2 * 0.5,
+                    yz,
+                    -(z2 * 0.5) - x2y2 * half_sqrt3,
+                    xy,
+                    xz,
+                ];
+            }
+        }
+        out
     }
 
     fn assemble(ca: S, sa: S, cb: S, sb: S, has_d: bool) -> Self {
@@ -134,6 +152,67 @@ mod tests {
                 norm += rot.p[i][j] * rot.p[i][j];
             }
             assert!((norm - 1.0).abs() < 1e-10, "p row {i} not unit: {norm}");
+        }
+    }
+
+    /// Integrals and overlaps next to the z axis: the same as from the other side of the switch, and
+    /// with first and second derivatives that are those of the values.
+    #[test]
+    fn a_bond_along_z_has_its_derivatives() {
+        use crate::dual2::Dual2;
+        let params = crate::params::Pm6Parameters::standard().unwrap();
+        let pairs = [(17, 8), (22, 17), (8, 16), (28, 6), (64, 9), (1, 15)];
+        let numbers = |a: u8, b: u8, d: [f64; 3]| -> Vec<f64> {
+            let (ea, eb) = (params.element(a).unwrap(), params.element(b).unwrap());
+            let te = crate::integrals_d::pair_two_electron_spd::<f64>(ea, eb, d);
+            let s = crate::overlap::diatom_overlap_spd::<f64>(ea, eb, d);
+            let (na, nb) = (te.norb_i, te.norb_j);
+            let mut out = te.w_all().to_vec();
+            out.extend((0..na * na).map(|k| te.e1b(k / na, k % na)));
+            out.extend((0..nb * nb).map(|k| te.e2a(k / nb, k % nb)));
+            out.extend(s.iter().flatten());
+            out
+        };
+        for (a, b) in pairs {
+            let (ea, eb) = (params.element(a).unwrap(), params.element(b).unwrap());
+            for d in [
+                [0.0, 0.0, 3.1],
+                [0.0, 0.0, -3.1],
+                [0.004, -0.003, 3.1],
+                [0.0309999, 0.0, 3.1],
+                [0.0310001, 0.0, 3.1],
+            ] {
+                let seeds = [0, 1, 2].map(|k| Dual2::var(d[k], k));
+                let te = crate::integrals_d::pair_two_electron_spd(ea, eb, seeds);
+                let s = crate::overlap::diatom_overlap_spd(ea, eb, seeds);
+                let (na, nb) = (te.norb_i, te.norb_j);
+                let mut duals = te.w_all().to_vec();
+                duals.extend((0..na * na).map(|k| te.e1b(k / na, k % na)));
+                duals.extend((0..nb * nb).map(|k| te.e2a(k / nb, k % nb)));
+                duals.extend(s.iter().flatten());
+                let h = 1.0e-3;
+                let at = |x: f64, y: f64, z: f64| numbers(a, b, [d[0] + x, d[1] + y, d[2] + z]);
+                let mid = at(0.0, 0.0, 0.0);
+                for k in 0..3 {
+                    let e = [0, 1, 2].map(|m| if m == k { h } else { 0.0 });
+                    let (up, down) = (at(e[0], e[1], e[2]), at(-e[0], -e[1], -e[2]));
+                    for (n, dual) in duals.iter().enumerate() {
+                        assert!((dual.v - mid[n]).abs() < 1.0e-12);
+                        let first = (up[n] - down[n]) / (2.0 * h);
+                        let second = (up[n] - 2.0 * mid[n] + down[n]) / (h * h);
+                        assert!(
+                            (dual.g[k] - first).abs() < 2.0e-5,
+                            "{a}-{b} {d:?} integral {n} axis {k}: {} {first}",
+                            dual.g[k]
+                        );
+                        assert!(
+                            (dual.h[k][k] - second).abs() < 2.0e-4,
+                            "{a}-{b} {d:?} integral {n} axis {k}: {} {second}",
+                            dual.h[k][k]
+                        );
+                    }
+                }
+            }
         }
     }
 

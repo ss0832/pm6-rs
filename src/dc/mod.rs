@@ -89,7 +89,8 @@ pub struct DcOptions {
     pub far_field_theta: f64,
     /// Electronic temperature (eV) for the common Fermi level. A small non-zero
     /// value keeps the level search smooth and differentiable, which the
-    /// gradient needs.
+    /// gradient needs. It is not a temperature: a state with a level that it leaves
+    /// partly filled is refused ([`refuse_partly_filled`]).
     pub fermi_width_ev: f64,
     /// Density mixing factor for the DC iteration.
     pub damping: f64,
@@ -99,8 +100,8 @@ impl Default for DcOptions {
     fn default() -> Self {
         Self {
             core_size: 8,
-            // ~5.3 Å: comfortably beyond where an NDDO density matrix element
-            // between valence orbitals has decayed for a closed-shell system.
+            // ~5.3 Å: beyond where a density matrix element between valence orbitals of a saturated
+            // system has decayed. In a conjugated one it has not; see docs/scope.md.
             buffer_radius: 10.0,
             // ~16 Å. Past this the Klopman–Ohno screening has died to a part in
             // 10⁵ and the pair term is a bare `1/R` to the same accuracy, so the
@@ -114,6 +115,26 @@ impl Default for DcOptions {
 }
 
 impl DcOptions {
+    /// Refuse settings that describe no calculation.
+    pub(crate) fn check(&self) -> Result<()> {
+        // Written so that a value that is not a number fails too.
+        let sound = self.core_size > 0
+            && self.buffer_radius >= 0.0
+            && self.integral_cutoff > 0.0
+            && self.far_field_theta >= 0.0
+            && self.fermi_width_ev > 0.0
+            && (0.0..1.0).contains(&self.damping);
+        if sound {
+            Ok(())
+        } else {
+            Err(Pm6Error::InvalidInput(format!(
+                "divide-and-conquer needs a core size, an integral cutoff and a Fermi width above \
+                 zero, a buffer radius and an opening angle that are not negative, and a damping \
+                  in [0, 1); got {self:?}"
+            )))
+        }
+    }
+
     /// Settings that make the Hamiltonian exact: no integral cutoff and a
     /// directly summed far field. `O(N²)`, and the reference the truncated path
     /// is checked against.
@@ -352,6 +373,11 @@ pub struct DcResult {
     pub unrestricted: bool,
 }
 
+/// Whether every region is the whole molecule.
+pub fn undivided(part: &Partition, natoms: usize) -> bool {
+    part.regions.iter().all(|r| r.len() == natoms)
+}
+
 /// Fermi–Dirac occupation.
 #[inline]
 fn occupation(e: f64, mu: f64, width: f64) -> f64 {
@@ -427,6 +453,43 @@ fn partition_weights(
     w
 }
 
+/// Most of `Σ f (1 − f)` that a common level may leave. A gap of 0.5 eV or more stays below it at
+/// the default width.
+const PARTLY_FILLED: f64 = 0.02;
+
+/// Refuse a state with a partly filled level at the Fermi energy.
+///
+/// Divide-and-conquer fills all levels from one Fermi energy. Where a level is degenerate and not
+/// full, as the π level of OH or NO, that puts a fraction of an electron into each of its
+/// orbitals, which is no determinant and lies electron volts above the state of the full SCF.
+pub(crate) fn refuse_partly_filled(amount: f64) -> Result<()> {
+    if amount <= PARTLY_FILLED {
+        return Ok(());
+    }
+    Err(Pm6Error::InvalidInput(format!(
+        "divide-and-conquer fills all levels from one Fermi energy, and here a level at that \
+         energy stays partly filled (sum of f(1-f) = {amount:.3}): it is degenerate, as in many \
+         radicals and atoms, or the gap is next to zero, or a conjugated system was cut where \
+         its electrons are shared. That is no state of the full SCF, and its energy can be \
+         electron volts off. Use the full SCF for this system, or a larger `buffer_radius`."
+    )))
+}
+
+/// `Σ f (1 − f)` over the levels of one spin: zero where each is full or empty.
+fn partly_filled(locals: &[Local], mu: f64, width: f64) -> f64 {
+    let share = |l: &Local| -> f64 {
+        l.eps
+            .iter()
+            .zip(&l.core_norm)
+            .map(|(e, norm)| {
+                let f = occupation(*e, mu, width);
+                norm * f * (1.0 - f)
+            })
+            .sum()
+    };
+    locals.iter().map(share).sum()
+}
+
 /// Total electron count implied by a chemical potential.
 fn electron_count(locals: &[Local], mu: f64, width: f64, spin_weight: f64) -> f64 {
     let mut n = 0.0;
@@ -446,16 +509,18 @@ fn electron_count(locals: &[Local], mu: f64, width: f64, spin_weight: f64) -> f6
 
 /// Find the common Fermi level by bisection on the total electron count.
 fn common_fermi(locals: &[Local], target: f64, width: f64, spin_weight: f64) -> f64 {
+    // Far enough out for a channel with no electrons at any width.
+    let margin = 20.0 + 50.0 * width;
     let mut lo = locals
         .iter()
         .flat_map(|l| l.eps.iter())
         .fold(f64::INFINITY, |m, e| m.min(*e))
-        - 20.0;
+        - margin;
     let mut hi = locals
         .iter()
         .flat_map(|l| l.eps.iter())
         .fold(f64::NEG_INFINITY, |m, e| m.max(*e))
-        + 20.0;
+        + margin;
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
         if electron_count(locals, mid, width, spin_weight) < target {
@@ -600,6 +665,7 @@ pub fn run_pm6_dc(
 ) -> Result<DcResult> {
     use crate::constants::EV_TO_KCAL;
 
+    dc.check()?;
     let basis = Basis::build(molecule, params)?;
     let nao = basis.nao;
     // The core Hamiltonian is built with a cutoff and no cell — the periodic
@@ -622,23 +688,20 @@ pub fn run_pm6_dc(
     }
     let sums = part.raw_weight_sums();
 
-    let mut z_total = 0.0;
-    for atom in &molecule.atoms {
-        z_total += params.element(atom.z)?.core_charge;
-    }
-    let n_elec = z_total - options.charge;
-    let multiplicity = options.multiplicity.max(1);
-    let n_unpaired = (multiplicity - 1) as f64;
+    let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, options)?;
+    let (n_alpha, n_beta) =
+        crate::scf::count_electrons(molecule, params, nao, charge, multiplicity)?;
     let unrestricted = match options.reference {
+        Reference::Rhf if n_alpha != n_beta => {
+            return Err(Pm6Error::InvalidInput(
+                "RHF requested for an open-shell system; use UHF or Auto".to_string(),
+            ))
+        }
         Reference::Rhf => false,
         Reference::Uhf => true,
-        Reference::Auto => n_unpaired > 0.0,
+        Reference::Auto => n_alpha != n_beta,
     };
-    let (target_a, target_b) = if unrestricted {
-        (0.5 * (n_elec + n_unpaired), 0.5 * (n_elec - n_unpaired))
-    } else {
-        (0.5 * n_elec, 0.5 * n_elec)
-    };
+    let (target_a, target_b) = (n_alpha as f64, n_beta as f64);
 
     // Neutral-atom starting density.
     let mut p_alpha = Matrix::zeros(nao, nao);
@@ -656,19 +719,45 @@ pub fn run_pm6_dc(
             p_beta[(off + mu, off + mu)] = 0.5 * per;
         }
     }
+    if undivided(&part, natoms) {
+        // Every region is the whole molecule: these are the equations of the full SCF, and its
+        // search for the ground state is there to be had.
+        let full = crate::scf::run_pm6(molecule, params, options)?;
+        for (i, total) in full.density.as_slice().iter().enumerate() {
+            let spin = full.spin_density.as_ref().map_or(0.0, |s| s.as_slice()[i]);
+            p_alpha.as_mut_slice()[i] = 0.5 * (total + spin);
+            p_beta.as_mut_slice()[i] = 0.5 * (total - spin);
+        }
+    } else if charge != 0.0 || n_alpha != n_beta {
+        // The electrons and the spin that there are, spread as in the neutral atoms.
+        let present: f64 = 2.0 * (0..nao).map(|i| p_alpha[(i, i)]).sum::<f64>();
+        if present > 0.0 {
+            for i in 0..nao {
+                let share = 2.0 * p_alpha[(i, i)] / present;
+                p_alpha[(i, i)] = share * n_alpha as f64;
+                p_beta[(i, i)] = share * n_beta as f64;
+            }
+        }
+    }
 
     let mut energy_prev = f64::INFINITY;
     let mut last_ratio = f64::INFINITY;
     let mut electronic = 0.0;
     let mut fermi = 0.0;
     let mut converged = false;
+    let mut open = 0.0;
     let mut iterations = 0;
     let mut phi = vec![0.0; natoms];
     let mut far_total = 0.0;
     let support = density_support(&part, &basis);
     // Geometry-only, so built once rather than on every SCF iteration.
     let setups = subsystem_setups(&basis, &part, &sums);
-    let mut mixer = mixer::PulayMixer::new(8, 1.0 - dc.damping);
+    let damping = if options.damping > 0.0 {
+        options.damping
+    } else {
+        dc.damping
+    };
+    let mut mixer = mixer::PulayMixer::new(8, 1.0 - damping);
 
     // Scratch buffers reused across iterations. Each is `N_AO²`, so allocating
     // them per iteration is a quadratic cost inside an otherwise linear loop —
@@ -680,6 +769,7 @@ pub fn run_pm6_dc(
 
     for iter in 0..options.max_scf {
         iterations = iter + 1;
+        crate::interrupt::check()?;
         {
             // Only the support can be non-zero: everything outside it is zero in both spin
             // densities and nothing ever writes there. Walking the whole `N_AO^2` buffer to add
@@ -730,10 +820,12 @@ pub fn run_pm6_dc(
         let loc_a = solve_subsystems(&f_alpha, &setups)?;
         let mu_a = common_fermi(&loc_a, target_a, dc.fermi_width_ev, 1.0);
         assemble_density_into(&mut new_a, &loc_a, &support, mu_a, dc.fermi_width_ev, 1.0);
+        open = partly_filled(&loc_a, mu_a, dc.fermi_width_ev);
         let mu_b = if unrestricted {
             let loc_b = solve_subsystems(f_beta_ref, &setups)?;
             let mu_b = common_fermi(&loc_b, target_b, dc.fermi_width_ev, 1.0);
             assemble_density_into(&mut new_b, &loc_b, &support, mu_b, dc.fermi_width_ev, 1.0);
+            open += partly_filled(&loc_b, mu_b, dc.fermi_width_ev);
             mu_b
         } else {
             new_b.as_mut_slice().copy_from_slice(new_a.as_slice());
@@ -788,6 +880,7 @@ pub fn run_pm6_dc(
             error: last_ratio,
         });
     }
+    refuse_partly_filled(open)?;
 
     let mut p_tot = p_alpha.clone();
     for (v, b) in p_tot.as_mut_slice().iter_mut().zip(p_beta.as_slice()) {

@@ -82,8 +82,8 @@ impl Default for MoldenBasis {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoldenOptions {
     pub basis: MoldenBasis,
-    /// Write `S^{−1/2} C` rather than the raw NDDO coefficients, so the coefficients belong to
-    /// the basis the file declares. On by default; `false` reproduces the 0.2.5 output.
+    /// Write the raw NDDO coefficients, as 0.2.5 did. Off by default: `S^{−1/2} C` is written, so
+    /// that the coefficients belong to the basis the file declares.
     pub raw_coefficients: bool,
 }
 
@@ -192,7 +192,17 @@ pub fn to_molden_with(
     modes: Option<&VibrationalModes>,
     opts: &MoldenOptions,
 ) -> Result<String> {
+    if opts.basis == (MoldenBasis::Gto { primitives: 0 }) {
+        return Err(Pm6Error::InvalidInput(
+            "a contraction needs at least one primitive".to_string(),
+        ));
+    }
     let basis = Basis::build(molecule, params)?;
+    if scf.density.rows != basis.nao {
+        return Err(Pm6Error::InvalidInput(
+            "the SCF result is not one of this molecule".to_string(),
+        ));
+    }
     let has_d = molecule
         .atoms
         .iter()

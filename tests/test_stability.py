@@ -11,7 +11,9 @@ import pytest
 
 pm6_rs = pytest.importorskip("pm6_rs")
 
-# Square H4: the plain SCF converges to a saddle. Numbers below are the Rust-side values.
+# Square H4: the plain iteration converges to a saddle, which the search that a calculation
+# makes by default leaves. Numbers below are the Rust-side values.
+PLAIN = {"check_stability": False}
 H4 = ([1, 1, 1, 1], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
 WATER = ([8, 1, 1], [[0.0, 0.0, 0.0], [0.9584, 0.0, 0.0], [-0.24, 0.9278, 0.0]])
 METHYL = (
@@ -44,16 +46,25 @@ def test_a_minimum_is_reported_as_stable():
 
 
 def test_a_saddle_is_reported_as_one():
-    r = pm6_rs.stability(*H4)
+    r = pm6_rs.stability(*H4, scf=PLAIN)
     assert r["stable"] is False
     assert r["curvature_ev"] < 0.0
     # The Rust test measures -4.636197 eV at this geometry.
     assert r["curvature_ev"] == pytest.approx(-4.636197, abs=1e-4)
 
 
+def test_the_default_calculation_leaves_the_saddle_by_itself():
+    r = pm6_rs.stability(*H4)
+    assert r["stable"] is True
+    lower = pm6_rs.stability(*H4, scf=PLAIN, follow=True)
+    assert r["energy_ev"] <= lower["energy_ev"] + 1e-6
+    assert pm6_rs.single_point(*H4)["energy_ev"] == pytest.approx(r["energy_ev"], abs=1e-9)
+    assert pm6_rs.single_point(*H4)["stable"] is True
+
+
 def test_following_the_instability_finds_a_lower_stable_solution():
-    plain = pm6_rs.stability(*H4)
-    fixed = pm6_rs.stability(*H4, follow=True)
+    plain = pm6_rs.stability(*H4, scf=PLAIN)
+    fixed = pm6_rs.stability(*H4, scf=PLAIN, follow=True)
 
     assert fixed["follows"] >= 1
     assert fixed["stable"] is True
@@ -126,7 +137,7 @@ def test_the_ase_calculator_exposes_the_analysis():
     from pm6_rs.ase import PM6
 
     atoms = ase.Atoms("H4", positions=H4[1])
-    atoms.calc = PM6()
+    atoms.calc = PM6(scf=PLAIN)
     assert atoms.calc.get_stability(atoms)["stable"] is False
     fixed = atoms.calc.get_stability(atoms, follow=True)
     assert fixed["stable"] is True

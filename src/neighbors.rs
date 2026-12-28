@@ -48,7 +48,7 @@ impl PairImage {
 
 /// Lexicographic sign test used to keep one representative of each `±T` pair.
 #[inline]
-fn is_lexicographically_positive(t: [i32; 3]) -> bool {
+pub(crate) fn is_lexicographically_positive(t: [i32; 3]) -> bool {
     t > [0, 0, 0]
 }
 
@@ -72,7 +72,23 @@ pub struct NeighborList {
     adj_offsets: Vec<usize>,
     cutoff: f64,
     natoms: usize,
+    /// Two atoms in one place, if there are any: such a pair has no direction and is in no list.
+    coincident: Option<(usize, usize)>,
 }
+
+/// A crystal that says which image pairs are in range, for another one that is close to it.
+///
+/// The energy has a step where a pair passes the cutoff. A finite difference magnifies it and a
+/// line search cannot climb it, so both keep the pairs of one geometry.
+#[derive(Clone, Debug)]
+pub struct PairsOf {
+    /// Bohr.
+    pub positions: Vec<Vec3>,
+    pub cell: Cell,
+}
+
+/// Atoms closer than this (Bohr) are one atom entered twice, not a pair.
+pub(crate) const COINCIDENT: f64 = 1.0e-3;
 
 impl NeighborList {
     /// Build the list of pairs within `cutoff` (Bohr).
@@ -95,14 +111,31 @@ impl NeighborList {
     /// `cell` of `None` (or a cell with no periodic axis) restricts the search
     /// to the home cell, which is the molecular case.
     pub fn build(positions: &[Vec3], cell: Option<&Cell>, cutoff: f64) -> Self {
+        Self::build_at(None, positions, cell, cutoff)
+    }
+
+    /// [`NeighborList::build`], holding the pairs that are in range in the crystal `at`, if given,
+    /// with their distances in this one.
+    pub(crate) fn build_at(
+        at: Option<&PairsOf>,
+        positions: &[Vec3],
+        cell: Option<&Cell>,
+        cutoff: f64,
+    ) -> Self {
+        let (moved, now) = (positions, cell);
+        let (positions, cell) = match at {
+            Some(p) => (&p.positions[..], Some(&p.cell)),
+            None => (positions, cell),
+        };
         let natoms = positions.len();
         let shifts: Vec<[i32; 3]> = match cell {
-            Some(c) if c.dimensionality() > 0 => c.image_shifts(cutoff),
+            Some(c) if c.dimensionality() > 0 => c.image_shifts_between(positions, cutoff),
             _ => vec![[0, 0, 0]],
         };
         let cut2 = cutoff * cutoff;
 
         let mut pairs = Vec::new();
+        let mut coincident = None;
         let grid = Grid::build(positions, cutoff);
         for &image in &shifts {
             let home = image == [0, 0, 0];
@@ -110,7 +143,8 @@ impl NeighborList {
                 continue;
             }
             let shift_vec = cell.map_or(Vec3::zero(), |c| c.translation(image));
-            let shift = [shift_vec.x, shift_vec.y, shift_vec.z];
+            let shift_now = now.map_or(Vec3::zero(), |c| c.translation(image));
+            let shift = [shift_now.x, shift_now.y, shift_now.z];
             for i in 0..natoms {
                 grid.for_each_candidate(positions[i] - shift_vec, |j| {
                     if home && j <= i {
@@ -118,6 +152,9 @@ impl NeighborList {
                     }
                     let d = positions[j] + shift_vec - positions[i];
                     let r2 = d.norm2();
+                    if r2 <= COINCIDENT * COINCIDENT {
+                        coincident = Some((i, j));
+                    }
                     if r2 > cut2 || r2 <= 0.0 {
                         return;
                     }
@@ -126,7 +163,7 @@ impl NeighborList {
                         j,
                         shift,
                         image,
-                        r: r2.sqrt(),
+                        r: (moved[j] + shift_now - moved[i]).norm2().sqrt(),
                     });
                 });
             }
@@ -168,6 +205,7 @@ impl NeighborList {
             adj_offsets,
             cutoff,
             natoms,
+            coincident,
         }
     }
 
@@ -223,6 +261,7 @@ impl NeighborList {
             adj_offsets,
             cutoff,
             natoms,
+            coincident: None,
         }
     }
 
@@ -260,6 +299,11 @@ impl NeighborList {
     }
 
     #[inline]
+    /// Two atoms that sit in one place, counting periodic images.
+    pub fn coincident(&self) -> Option<(usize, usize)> {
+        self.coincident
+    }
+
     pub fn natoms(&self) -> usize {
         self.natoms
     }
@@ -280,12 +324,11 @@ struct Grid {
 
 impl Grid {
     fn build(positions: &[Vec3], cutoff: f64) -> Self {
-        let side = cutoff.max(1.0e-6);
         if positions.is_empty() {
             return Self {
                 buckets: vec![Vec::new()],
                 origin: Vec3::zero(),
-                inv_side: 1.0 / side,
+                inv_side: 1.0,
                 dims: [1, 1, 1],
             };
         }
@@ -296,15 +339,15 @@ impl Grid {
             hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
         let span = hi - lo;
-        // Cap the grid so a sparse, far-flung geometry cannot allocate an
-        // enormous mostly-empty bucket array; the search stays correct either
-        // way, only the constant factor changes.
-        const MAX_DIM: i64 = 256;
-        let dims = [
-            (((span.x / side).floor() as i64) + 1).clamp(1, MAX_DIM),
-            (((span.y / side).floor() as i64) + 1).clamp(1, MAX_DIM),
-            (((span.z / side).floor() as i64) + 1).clamp(1, MAX_DIM),
-        ];
+        // Buckets wider than the cutoff are as right as buckets of its size, so there are never
+        // more than a few to an atom: neither a sparse geometry nor a cutoff of zero, which is
+        // that of a term switched off, pays for millions of empty ones.
+        let most = 2.0 * (positions.len() as f64).cbrt().ceil();
+        let side = cutoff
+            .max(span.x.max(span.y).max(span.z) / most)
+            .max(1.0e-6);
+        let along = |x: f64| (x / side).floor() as i64 + 1;
+        let dims = [along(span.x), along(span.y), along(span.z)];
         let mut grid = Self {
             buckets: vec![Vec::new(); (dims[0] * dims[1] * dims[2]) as usize],
             origin: lo,

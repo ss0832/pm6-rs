@@ -50,7 +50,8 @@ The default is 10 Bohr (~5.3 Å).
 
 Controls the **Hamiltonian**. Beyond it a pair interacts through its monopole
 only. Past ~30 Bohr the Klopman–Ohno screening has died to a part in 10⁵ and the
-pair term really is a bare `1/R`, which is what makes the split safe.
+term between two charges really is a bare `1/R`. What is left out there is the interaction of a
+charge with the dipole of an atom, `1/R²`: 1e-3 eV for an ion and one polar molecule.
 
 Convergence for ten waters, far field summed directly:
 
@@ -108,13 +109,19 @@ to 10⁻⁹.
 | analytic stress | n/a | yes | yes |
 | RHF | yes | yes | yes |
 | UHF | yes | yes | yes |
-| charged systems | yes | yes (3D/2D) | yes (3D/2D) |
+| charged systems | yes | yes | yes |
 
-A charged **1D** cell is refused, in the divide-and-conquer path as everywhere
-else: a charged wire has no finite energy per unit length, because the potential
-of a charged line diverges logarithmically with transverse system size. That is
-physics, not a limitation, so it is reported rather than answered with a number
-that depends on an arbitrary vacuum thickness.
+**The system needs a gap.** All levels are filled from one Fermi energy, with a width of 0.05 eV
+that is no temperature. Where a degenerate level is not full, as in OH, NO or an oxygen atom, that
+would put a fraction of an electron into each of its orbitals, electron volts above the state of the
+full SCF. Such a result is refused where the system is larger than one region, and so is a crystal whose regions have levels less than 2.5 eV
+apart at the Fermi energy, as sodium or aluminium. **This does not catch every metal**: a finite
+region has a gap where the crystal has none. An evenly spaced chain of H atoms passes with a gap of
+9 eV, and its energy is 0.07 eV per atom too low. The band edges and the gap of a crystal are not reported, since
+the levels of a subsystem at the edge of its buffer are not levels of the crystal.
+
+The energy of a charged **1D** cell is relative to the transverse size of the cell, as on the
+dense path; see [`pbc.md`](pbc.md#charged-cells).
 
 ## Divide-and-conquer under PBC replaces k-point sampling
 

@@ -131,7 +131,7 @@ pub fn scattered_correction_hessian(
     use super::Variant;
     let n = numbers.len();
     let mut h = Matrix::zeros(3 * n, 3 * n);
-    if opts.variant == Variant::Pm6 {
+    if opts.is_empty() {
         return h;
     }
     let mut scratch: Vec<[Dual2; 3]> = positions
@@ -176,6 +176,28 @@ pub fn scattered_correction_hessian(
             let atoms = dedup(t.atoms());
             scatter_term(&mut h, &atoms, positions, &mut scratch, |p| {
                 super::hx::hx_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+    }
+    if opts.heat_terms {
+        for t in &super::heat::triple_terms(numbers, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term(&mut h, &atoms, positions, &mut scratch, |p| {
+                super::heat::triple_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+        for t in &super::heat::planar_n_terms(numbers, positions, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term(&mut h, &atoms, positions, &mut scratch, |p| {
+                super::heat::planar_n_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+    }
+    if opts.mm_correction {
+        for t in &super::amide::amide_terms(numbers, positions, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term(&mut h, &atoms, positions, &mut scratch, |p| {
+                super::amide::amide_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
             });
         }
     }
@@ -228,7 +250,7 @@ pub fn scattered_correction_gradient(
     gradient: &mut [crate::math::Vec3],
 ) {
     use super::Variant;
-    if opts.variant == Variant::Pm6 {
+    if opts.is_empty() {
         return;
     }
     let mut scratch: Vec<[Dual; 3]> = positions
@@ -273,6 +295,28 @@ pub fn scattered_correction_gradient(
             let atoms = dedup(t.atoms());
             scatter_term_gradient(gradient, &atoms, positions, &mut scratch, |p| {
                 super::hx::hx_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+    }
+    if opts.heat_terms {
+        for t in &super::heat::triple_terms(numbers, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term_gradient(gradient, &atoms, positions, &mut scratch, |p| {
+                super::heat::triple_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+        for t in &super::heat::planar_n_terms(numbers, positions, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term_gradient(gradient, &atoms, positions, &mut scratch, |p| {
+                super::heat::planar_n_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
+            });
+        }
+    }
+    if opts.mm_correction {
+        for t in &super::amide::amide_terms(numbers, positions, nb) {
+            let atoms = dedup(t.atoms());
+            scatter_term_gradient(gradient, &atoms, positions, &mut scratch, |p| {
+                super::amide::amide_term_energy_g(p, t) * crate::constants::KCAL_TO_EV
             });
         }
     }
@@ -405,7 +449,7 @@ pub(crate) fn localised_correction_terms(
 ) -> Vec<LocalTermBlock> {
     use super::Variant;
     let mut out = Vec::new();
-    if opts.variant == Variant::Pm6 {
+    if opts.is_empty() {
         return out;
     }
 
@@ -483,6 +527,47 @@ pub(crate) fn localised_correction_terms(
             };
             out.push(block_over(slots, numbers, positions, |_, p| {
                 super::hx::hx_term_energy_g(p, &local) * crate::constants::KCAL_TO_EV
+            }));
+        }
+    }
+    if opts.heat_terms {
+        for t in &super::heat::triple_terms(numbers, nb) {
+            let mut slots = Slots::default();
+            let i = slots.of(Instance::home(t.i));
+            let j = slots.of(Instance {
+                index: t.j,
+                shift: t.shift,
+            });
+            let local = super::heat::TripleTerm {
+                i,
+                j,
+                shift: [0.0; 3],
+            };
+            out.push(block_over(slots, numbers, positions, |_, p| {
+                super::heat::triple_term_energy_g(p, &local) * crate::constants::KCAL_TO_EV
+            }));
+        }
+        for t in &super::heat::planar_n_terms(numbers, positions, nb) {
+            let mut slots = Slots::default();
+            let n = slots.of(Instance::home(t.n));
+            let ligands = t
+                .ligands
+                .map(|(index, shift)| (slots.of(Instance { index, shift }), [0.0; 3]));
+            let local = super::heat::PlanarNTerm { n, ligands };
+            out.push(block_over(slots, numbers, positions, |_, p| {
+                super::heat::planar_n_term_energy_g(p, &local) * crate::constants::KCAL_TO_EV
+            }));
+        }
+    }
+    if opts.mm_correction {
+        for t in &super::amide::amide_terms(numbers, positions, nb) {
+            let mut slots = Slots::default();
+            let images = t
+                .images
+                .map(|(index, shift)| (slots.of(Instance { index, shift }), [0.0; 3]));
+            let local = super::amide::AmideTerm { images };
+            out.push(block_over(slots, numbers, positions, |_, p| {
+                super::amide::amide_term_energy_g(p, &local) * crate::constants::KCAL_TO_EV
             }));
         }
     }

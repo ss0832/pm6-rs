@@ -201,6 +201,25 @@ pub fn pair_two_electron_g<S: Scalar>(
     ej: &Pm6Element,
     dvec: [S; 3],
 ) -> PairTwoElecG<S> {
+    let pair = pair_two_electron_only(ei, ej, dvec);
+    if ei.z != 2 && ej.z != 2 {
+        return pair;
+    }
+    // The core attraction of an s/p atom is a column of the two-electron integrals, but not where
+    // helium takes part: see `core_attraction_sp`.
+    let (na, nb) = (pair.norb_i, pair.norb_j);
+    let mut e1b = vec![S::cst(0.0); na * na];
+    let mut e2a = vec![S::cst(0.0); nb * nb];
+    crate::integrals_d::core_attraction_sp(ei, ej, dvec, na, nb, &mut e1b, &mut e2a);
+    let PairTwoElecG { w, w_cols, .. } = pair;
+    PairTwoElecG::with_attraction(na, nb, w, w_cols, e1b, e2a)
+}
+
+fn pair_two_electron_only<S: Scalar>(
+    ei: &Pm6Element,
+    ej: &Pm6Element,
+    dvec: [S; 3],
+) -> PairTwoElecG<S> {
     let r = (dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2]).sqrt();
     let inv = r.recip();
     let xij = [dvec[0] * inv, dvec[1] * inv, dvec[2] * inv];

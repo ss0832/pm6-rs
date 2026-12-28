@@ -47,6 +47,8 @@ def norm(key):
 
 
 def main():
+    if not os.path.exists(SRC):
+        sys.exit(f"this check reads the source of MOPAC, which is not part of the package: put it at {SRC}")
     src_a, src_x = parse_source()
     csv_a, csv_x = parse_csv()
     print(f"source: {len(src_a)} alpb, {len(src_x)} xfac ; csv: {len(csv_a)} alpb, {len(csv_x)} xfac")

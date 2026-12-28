@@ -20,6 +20,8 @@ use crate::error::Result;
 pub struct Evaluation<T> {
     pub value: f64,
     pub gradient: Vec<f64>,
+    /// The caller's own criterion is met here, for one that `gtol` cannot express.
+    pub done: bool,
     pub extra: T,
 }
 
@@ -65,6 +67,17 @@ pub struct LbfgsResult<T> {
 pub fn minimize<T: Clone>(
     x0: Vec<f64>,
     opt: &LbfgsOptions,
+    evaluate: impl FnMut(&[f64]) -> Result<Evaluation<T>>,
+) -> Result<LbfgsResult<T>> {
+    minimize_within(x0, opt, |_, _| 1.0, evaluate)
+}
+
+/// [`minimize`], where `longest(x, d)` is the largest fraction of the step `d` from `x` that may
+/// be tried.
+pub(crate) fn minimize_within<T: Clone>(
+    x0: Vec<f64>,
+    opt: &LbfgsOptions,
+    longest: impl Fn(&[f64], &[f64]) -> f64,
     mut evaluate: impl FnMut(&[f64]) -> Result<Evaluation<T>>,
 ) -> Result<LbfgsResult<T>> {
     let n = x0.len();
@@ -86,7 +99,7 @@ pub fn minimize<T: Clone>(
     let mut y_hist: Vec<Vec<f64>> = Vec::new();
     let mut rho_hist: Vec<f64> = Vec::new();
 
-    let mut converged = max_grad < opt.gtol;
+    let mut converged = first.done || max_grad < opt.gtol;
     let mut iterations = 0;
 
     for iter in 0..opt.max_iter {
@@ -131,7 +144,7 @@ pub fn minimize<T: Clone>(
 
         let g_dot_d = dot(&g, &d);
         let c1 = 1.0e-4;
-        let mut step = 1.0;
+        let mut step = longest(&x, &d);
         let mut accepted = None;
         loop {
             let mut trial = x.clone();
@@ -155,7 +168,8 @@ pub fn minimize<T: Clone>(
         let s: Vec<f64> = (0..n).map(|i| x_new[i] - x[i]).collect();
         let y: Vec<f64> = (0..n).map(|i| e_new.gradient[i] - g[i]).collect();
         let sy = dot(&s, &y);
-        if sy > 1.0e-10 {
+        // Relative, so that a soft variable near its minimum still teaches the model something.
+        if sy > 1.0e-10 * (dot(&s, &s) * dot(&y, &y)).sqrt() {
             s_hist.push(s);
             y_hist.push(y);
             rho_hist.push(1.0 / sy);
@@ -171,7 +185,7 @@ pub fn minimize<T: Clone>(
         value = e_new.value;
         extra = e_new.extra;
         max_grad = max_abs(&g);
-        converged = max_grad < opt.gtol;
+        converged = e_new.done || max_grad < opt.gtol;
 
         trajectory.push(Accepted {
             x: x.clone(),

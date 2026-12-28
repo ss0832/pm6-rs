@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+import re
 import sys
 from typing import Sequence
 
@@ -50,6 +52,13 @@ def _parse_points(text: str) -> list[list[float]]:
     return points
 
 
+def _parse_supercell(text: str) -> tuple:
+    v = _parse_numbers(text)
+    if len(v) != 3 or any(x < 1 or x != int(x) for x in v):
+        raise ValueError(f"--supercell takes three positive integers, got {text!r}")
+    return tuple(int(x) for x in v)
+
+
 def _parse_cell(text: str) -> list[list[float]]:
     v = _parse_numbers(text)
     if len(v) == 3:
@@ -72,20 +81,14 @@ def _print_sanity(result, requested: bool) -> None:
     did not ask about is still worth one line, because the alternative is a plausible number
     with nothing beside it.
     """
-    report = result.get("sanity")
-    if not report:
-        return
-    findings = report.get("findings") if isinstance(report, dict) else None
+    findings = result.get("sanity")
     if not findings:
         if requested:
             print("Sanity:                no findings")
         return
     print(f"# sanity: {len(findings)} finding(s)")
     for f in findings:
-        if isinstance(f, dict):
-            print(f"  {f.get('check', '?')}: {f.get('detail', '')}")
-        else:
-            print(f"  {f}")
+        print(f"  {f['check']} ({f['severity']}): {f['detail']}")
 
 
 def _fmt(value, unit: str = "eV") -> str:
@@ -134,7 +137,10 @@ def parse_kpts(text: str, pbc) -> list:
     lattice vector has no Brillouin zone to sample, so any other number there is a
     misunderstanding rather than a finer calculation.
     """
-    v = [int(round(x)) for x in _parse_numbers(text)]
+    v = _parse_numbers(text)
+    if any(x != int(x) for x in v):
+        raise SystemExit(f"--kpts takes whole numbers, got {text!r}")
+    v = [int(x) for x in v]
     if len(v) == 1:
         v = [v[0], v[0], v[0]]
     if len(v) != 3:
@@ -142,6 +148,41 @@ def parse_kpts(text: str, pbc) -> list:
     if any(n < 1 for n in v):
         raise SystemExit(f"--kpts must be positive, got {text!r}")
     return [n if periodic else 1 for n, periodic in zip(v, pbc)]
+
+
+def _comment_value(comment: str, key: str, path: str):
+    """``key="value"`` or ``key=value`` in an extended-XYZ comment, or None without the key."""
+    found = re.search(
+        rf'(?:^|\s){key}\s*=\s*(?:"([^"]*)"|([^\s"]+)(?=\s|$))', comment, re.IGNORECASE
+    )
+    if found:
+        return found[1] if found[1] is not None else found[2]
+    if re.search(rf"(?:^|\s){key}\s*=", comment, re.IGNORECASE):
+        raise ValueError(f"{path}: cannot read {key}= in the comment line {comment!r}")
+    return None
+
+
+def _columns(properties, path: str):
+    """Where the element and the coordinates are in an atom line: column 0 and columns 1 to 3
+    unless a ``Properties=species:S:1:pos:R:3`` says otherwise."""
+    if properties is None:
+        return 0, 1
+    fields = properties.split(":")
+    starts, column = {}, 0
+    try:
+        for i in range(0, len(fields), 3):
+            name, _, width = fields[i : i + 3]
+            starts[name.lower()] = column
+            column += int(width)
+        element = starts["species"] if "species" in starts else starts["z"]
+        return element, starts["pos"]
+    except (KeyError, ValueError):
+        raise ValueError(f"{path}: cannot read Properties={properties}") from None
+
+
+def _output_path(xyz: str, suffix: str) -> str:
+    """The input's name with its extension, if it has one, replaced."""
+    return os.path.splitext(xyz)[0] + suffix
 
 
 def read_xyz(path: str):
@@ -156,32 +197,39 @@ def read_xyz(path: str):
     # perfectly good file into "invalid literal for int()".
     with open(path, "r", encoding="utf-8-sig") as fh:
         lines = fh.read().splitlines()
-    if len(lines) < 2:
-        raise ValueError(f"{path}: not an XYZ file")
-    count = int(lines[0].split()[0])
+    try:
+        count = int(lines[0].split()[0])
+    except (IndexError, ValueError):
+        raise ValueError(f"{path}: not an XYZ file (no atom count on the first line)") from None
+    if count < 1 or len(lines) < 2 + count:
+        raise ValueError(
+            f"{path}: the first line announces {count} atoms and {max(0, len(lines) - 2)} "
+            "lines follow the comment"
+        )
     comment = lines[1]
 
-    cell = None
-    if 'Lattice="' in comment:
-        start = comment.index('Lattice="') + len('Lattice="')
-        cell = _parse_cell(comment[start : comment.index('"', start)])
-    pbc = None
-    if 'pbc="' in comment:
-        start = comment.index('pbc="') + len('pbc="')
-        flags = comment[start : comment.index('"', start)].split()
-        pbc = tuple(f.upper().startswith("T") for f in flags)
+    cell = pbc = None
+    lattice = _comment_value(comment, "Lattice", path)
+    if lattice is not None:
+        cell = _parse_cell(lattice)
+    flags = _comment_value(comment, "pbc", path)
+    if flags is not None:
+        pbc = parse_pbc(flags)
+    species, xyz = _columns(_comment_value(comment, "Properties", path), path)
 
     numbers, positions = [], []
     for line in lines[2 : 2 + count]:
         parts = line.split()
-        if len(parts) < 4:
+        if len(parts) < max(species + 1, xyz + 3):
             raise ValueError(f"{path}: malformed atom line {line!r}")
-        token = parts[0]
+        token = parts[species]
         z = _Z.get(token.lower())
         if z is None:
+            if not token.isdigit():
+                raise ValueError(f"{path}: unknown element {token!r} in the line {line!r}")
             z = int(token)
         numbers.append(z)
-        positions.append([float(parts[1]), float(parts[2]), float(parts[3])])
+        positions.append([float(v) for v in parts[xyz : xyz + 3]])
     return numbers, positions, cell, pbc
 
 
@@ -247,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("xyz", help="input geometry (XYZ or extended XYZ)")
     p.add_argument("--charge", type=float, default=0.0,
                    help="net charge; per cell for a periodic system")
-    p.add_argument("--multiplicity", type=int, default=1)
+    p.add_argument("--multiplicity", type=int, default=1, help="2S+1 (default 1)")
     p.add_argument("--reference", default="auto", choices=["auto", "rhf", "uhf"])
     p.add_argument("--method", default="pm6",
                    help="pm6 | pm6-d3 | pm6-d3h4 | pm6-d3h4x")
@@ -284,7 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
              "the same as Gamma",
     )
     g.add_argument("--smearing", choices=["none", "fermi-dirac", "gaussian"])
-    g.add_argument("--smearing-width", type=float, default=0.01, metavar="EV")
+    g.add_argument("--smearing-width", type=float, metavar="EV",
+                   help="default 0.01")
     g.add_argument("--charged-cell", default="background",
                    choices=["background", "makov-payne", "none"])
     # The documented escape hatch from the Gamma-only refusal. It existed in the Python API
@@ -376,10 +425,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--long-range",
         choices=["auto", "require", "off"],
         default="auto",
-        help="how the long-range monopole term enters D(q) in `phonons-dfpt`. auto includes "
-             "it away from the zone centre and omits it at q = 0, where it is the "
-             "non-analytic term and has no value; off leaves it out everywhere, which is how "
-             "its size gets measured rather than argued",
+        help="the long-range monopole term of D(q) in `phonons-dfpt`. auto includes it wherever "
+             "it can be computed, require fails where it cannot, and off leaves it out, which is "
+             "how its size gets measured rather than argued. At q = 0 it has no direction and "
+             "so no LO-TO splitting",
     )
 
     s = p.add_argument_group(
@@ -390,6 +439,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-scf", type=int, metavar="N", help="iteration cap")
     s.add_argument("--e-tol", type=float, metavar="EV", help="energy convergence tolerance")
     s.add_argument("--p-tol", type=float, help="density convergence tolerance")
+    s.add_argument(
+        "--no-stability-check",
+        action="store_true",
+        help="accept the first self-consistent solution found, minimum or saddle, instead of "
+             "looking for a lower one. Molecular only; quicker",
+    )
+    s.add_argument(
+        "--mm-correction",
+        action="store_true",
+        help="add MOPAC's molecular-mechanics correction to the rotation about CO-NH bonds. "
+             "Without it the results are those of MOPAC with the keyword NOMM",
+    )
     s.add_argument("--no-diis", action="store_true", help="turn off DIIS acceleration")
     s.add_argument(
         "--level-shift",
@@ -443,7 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dc",
         dest="dc",
         action="store_true",
-        default=False,
+        default=None,
         help="use divide-and-conquer",
     )
     d.add_argument(
@@ -469,12 +530,51 @@ def _version() -> str:
         return "unknown"
 
 
+# Options whose value may start with a minus sign, which argparse takes for another option
+# unless the whole value is one number.
+_SIGNED = {"--field", "--cell", "--qpoints", "--path"}
+
+
+def _join_signed(argv: Sequence[str]) -> list:
+    """``--field -0.1,0,0`` as ``--field=-0.1,0,0``."""
+    out: list = []
+    for token in argv:
+        if out and out[-1] in _SIGNED and re.match(r"-[\d.]", token):
+            out[-1] += "=" + token
+        else:
+            out.append(token)
+    return out
+
+
+# Options that only some commands read.
+_ONLY_FOR = {
+    "all-modes": ("frequencies",),
+    "projected": ("hessian",),
+    "window": ("orbitals",),
+    "coefficients": ("orbitals",),
+    "molden-out": ("molden",),
+    "molden-vibrations": ("molden",),
+    "molden-basis": ("molden",),
+    "molden-primitives": ("molden",),
+    "molden-raw-coefficients": ("molden",),
+    "relax": ("optimize",),
+    "cell-mask": ("optimize",),
+    "supercell": ("phonons",),
+    "qpoints": ("phonons", "phonons-dfpt"),
+    "long-range": ("phonons-dfpt",),
+    "properties": ("response",),
+    "path": ("bands",),
+}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(_join_signed(sys.argv[1:] if argv is None else argv))
     numbers, positions, file_cell, file_pbc = read_xyz(args.xyz)
 
-    cell = _parse_cell(args.cell) if args.cell else file_cell
-    if args.pbc:
+    if not args.method.strip():
+        raise SystemExit("--method is empty")
+    cell = _parse_cell(args.cell) if args.cell is not None else file_cell
+    if args.pbc is not None:
         pbc = parse_pbc(args.pbc)
     elif file_pbc is not None:
         pbc = file_pbc
@@ -492,16 +592,58 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--pbc-x/--pbc-y/--pbc-z say which axes of a lattice are periodic, and there "
                 'is no lattice: pass --cell, or use an extended-XYZ Lattice="..." comment'
             )
-    if args.pbc and cell is None:
+    if args.pbc is not None and cell is None:
         raise SystemExit(
             "--pbc says which axes of a lattice are periodic, and there is no lattice: pass "
             '--cell, or use an extended-XYZ Lattice="..." comment'
         )
 
+    if args.window is not None and args.window < 0:
+        raise SystemExit("--window takes a number of orbitals")
+    if cell is None and (args.relax != "ions" or args.cell_mask):
+        raise SystemExit(
+            "--relax and --cell-mask are for a crystal, and there is no lattice: pass --cell, or "
+            'use an extended-XYZ Lattice="..." comment'
+        )
+    if cell is None and (args.kpts or args.smearing):
+        raise SystemExit(
+            "--kpts and --smearing are for a crystal, and there is no lattice: pass --cell, or "
+            'use an extended-XYZ Lattice="..." comment'
+        )
+    if not any(pbc):
+        # A lattice with no periodic axis is a box drawn round a molecule.
+        cell = None
+
     if args.command in ("stress", "phonons", "phonons-dfpt", "bands", "response") and cell is None:
         raise SystemExit(
             f"`{args.command}` needs a periodic cell: pass --cell, or use an "
             'extended-XYZ file with a Lattice="..." comment line'
+        )
+
+    # An option the command cannot honour is an error, not something to leave out.
+    points = ("energy", "charges", "gradient", "forces", "stress")
+    defaults = build_parser().parse_args([args.command, args.xyz])
+    for option, commands in _ONLY_FOR.items():
+        name = option.replace("-", "_")
+        if args.command not in commands and getattr(args, name) != getattr(defaults, name):
+            raise SystemExit(f"--{option} is for {' and '.join(commands)}, not `{args.command}`")
+    if args.cell_mask is not None and args.relax == "ions":
+        raise SystemExit("--cell-mask needs --relax cell or --relax all")
+    if args.smearing_width is not None and not args.smearing:
+        raise SystemExit("--smearing-width needs --smearing")
+    if args.dc is None and not (args.dc_core_size is None and args.dc_buffer is None):
+        raise SystemExit("--dc-core-size and --dc-buffer tune --dc, which is not given")
+    if args.dc and args.command not in points and (args.command != "optimize" or cell is not None):
+        raise SystemExit(
+            f"`{args.command}`{' on a periodic cell' if cell is not None else ''} has no "
+            "divide-and-conquer form; drop --dc"
+        )
+    if args.projected and cell is not None:
+        raise SystemExit("--projected is for molecules: the rotations of a cell are not free")
+    if (args.strict or args.sanity) and args.command not in points:
+        raise SystemExit(
+            f"`{args.command}` makes no physical-validity report; --strict and --sanity work "
+            f"with {', '.join(points)}"
         )
 
     # `--dc` decides; the tuning flags only tune. They used to imply `--dc`, which meant a
@@ -515,7 +657,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dc["buffer_radius"] = args.dc_buffer
 
     field = None
-    if args.field:
+    if args.field is not None:
         field = [float(v) for v in _parse_numbers(args.field)]
         if len(field) != 3:
             raise SystemExit("--field takes three components, e.g. --field 0.01,0,0")
@@ -540,6 +682,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             scf[key] = value
     if args.no_diis:
         scf["use_diis"] = False
+    if args.no_stability_check:
+        scf["check_stability"] = False
+    if args.mm_correction:
+        scf["mm_correction"] = True
 
     common = dict(
         charge=args.charge,
@@ -547,8 +693,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference=args.reference,
         method=args.method,
     )
-    if scf:
-        common["scf"] = scf
+    common["scf"] = scf or None
     # Separate from `common` because the periodic entry points take no field at all.
     molecular = dict(common)
     if field is not None:
@@ -558,10 +703,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         pbc=pbc,
         kpts=None if args.kpts is None else parse_kpts(args.kpts, pbc),
         smearing=args.smearing,
-        smearing_width_ev=args.smearing_width,
+        smearing_width_ev=0.01 if args.smearing_width is None else args.smearing_width,
         charged_cell=args.charged_cell,
         allow_undersampled_cell=args.allow_undersampled_cell,
     )
+    # Everything a periodic native call takes besides the geometry and the cell.
+    crystal = {**common, **{k: v for k, v in periodic.items() if k != "cell"}}
 
     if args.command in ("energy", "charges"):
         r = native.calculate(
@@ -570,11 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"Engine:                {r['engine']}")
         print(f"Total energy:          {r['energy_ev']:.12f} eV")
-        # The Rust CLI has always printed these and this one dropped them, although the keys
-        # were in the dict all along.
         for key, label in (
-            ("electronic_ev", "Electronic energy"),
-            ("core_ev", "Core-core energy"),
             ("energy_per_atom_ev", "Energy per atom"),
             ("band_gap_ev", "Band gap"),
             ("fermi_ev", "Fermi level"),
@@ -606,7 +749,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command in ("gradient", "forces", "stress"):
         r = native.calculate(
-            numbers, positions, forces=True, dc=dc, **molecular, **periodic
+            numbers, positions, forces=True, dc=dc, strict=args.strict,
+            **molecular, **periodic
         )
         print(f"Total energy:          {r['energy_ev']:.12f} eV")
         key = "forces_ev_per_angstrom" if args.command == "forces" else "gradient_ev_per_angstrom"
@@ -620,8 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ["xx", "yy", "zz", "yz", "xz", "xy"], r["stress_voigt_ev_per_angstrom3"]
             ):
                 print(f"{name:>5} {v:>18.10e}")
-        elif args.command == "stress":
-            raise SystemExit("no stress available: this is not a periodic system")
+        _print_sanity(r, args.sanity)
         return 0
 
     if args.command in ("optimize", "saddle"):
@@ -635,7 +778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if cell is not None:
             mask = None
-            if args.cell_mask:
+            if args.cell_mask is not None:
                 v = _parse_numbers(args.cell_mask)
                 if len(v) != 6:
                     raise SystemExit(
@@ -646,27 +789,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 numbers,
                 positions,
                 cell,
-                pbc=pbc,
                 relax=args.relax,
                 cell_mask=mask,
-                charge=args.charge,
-                multiplicity=args.multiplicity,
-                reference=args.reference,
-                method=args.method,
-                kpts=periodic["kpts"],
-                smearing=args.smearing,
-                smearing_width_ev=args.smearing_width,
-                charged_cell=args.charged_cell,
-                allow_undersampled_cell=args.allow_undersampled_cell,
+                **crystal,
             )
-            out = args.xyz.rsplit(".", 1)[0] + ".pm6opt.xyz"
+            out = _output_path(args.xyz, ".pm6opt.xyz")
             write_xyz(out, numbers, r["positions_angstrom"], cell=r["cell_angstrom"], pbc=pbc)
             print(f"Relaxed:               {args.relax}")
             print(f"Converged:             {r['converged']} after {r['iterations']} steps")
             print(f"Final energy:          {r['energy_ev']:.12f} eV")
             print(f"Energy per atom:       {r['energy_per_atom_ev']:.12f} eV")
             print(f"Max force:             {r['max_force_ev_per_angstrom']:.8e} eV/A")
-            print(f"Max stress:            {r['max_stress_ev_per_angstrom3']:.8e} eV/A^3")
+            print(f"Max stress:            {r['max_stress_ev_per_angstrom3']:.8e} eV/A^3"
+                  f"{' (not relaxed)' if args.relax == 'ions' else ''}")
             print("# cell (Angstrom)")
             for row in r["cell_angstrom"]:
                 print(f"  {row[0]:>16.10f} {row[1]:>16.10f} {row[2]:>16.10f}")
@@ -679,6 +814,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "      (0.517 eV on cubic SrTiO3, measured in 0.2.5). If the stress did not\n"
                     "      converge, that is the likely reason rather than the optimizer."
                 )
+            if r["kpts_needed"] is not None:
+                print(
+                    "NOTE: the cell has shrunk until the k-mesh is too coarse for it. Start again "
+                    f"from the\n      optimized geometry with --kpts "
+                    f"{','.join(str(k) for k in r['kpts_needed'])} or denser."
+                )
             print(f"Optimized geometry:    {out}")
             return 0
         if args.command == "optimize":
@@ -689,7 +830,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             r = native.optimize_transition_state(numbers, positions, **molecular)
             suffix = ".pm6ts.xyz"
-        out = args.xyz.rsplit(".", 1)[0] + suffix
+        out = _output_path(args.xyz, suffix)
         write_xyz(out, numbers, r["positions_angstrom"])
         if r.get("engine"):
             print(f"Engine:                {r['engine']}")
@@ -737,16 +878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 numbers,
                 positions,
                 cell,
-                pbc=pbc,
-                kpts=periodic["kpts"],
-                charge=args.charge,
-                multiplicity=args.multiplicity,
-                reference=args.reference,
-                method=args.method,
-                smearing=args.smearing,
-                smearing_width_ev=args.smearing_width,
-                charged_cell=args.charged_cell,
-                allow_undersampled_cell=args.allow_undersampled_cell,
+                **crystal,
             )
             print("# Cartesian Hessian at q = 0 (Hartree/Bohr^2)")
         else:
@@ -828,7 +960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw_coefficients=args.molden_raw_coefficients,
             **molecular,
         )
-        out = args.molden_out or (args.xyz.rsplit(".", 1)[0] + ".molden")
+        out = args.molden_out or _output_path(args.xyz, ".molden")
         with open(out, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         print(f"Wrote:                 {out}")
@@ -865,22 +997,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             positions,
             cell,
             _parse_points(args.qpoints),
-            pbc=pbc,
-            kpts=periodic["kpts"],
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            reference=args.reference,
-            method=args.method,
-            smearing=periodic["smearing"],
-            smearing_width_ev=periodic["smearing_width_ev"],
-            charged_cell=periodic["charged_cell"],
-            allow_undersampled_cell=periodic["allow_undersampled_cell"],
             long_range=args.long_range,
-            **({"scf": scf} if scf else {}),
+            **crystal,
         )
         print(f"Engine:                {r['engine']}")
-        print(f"Long-range term:       {args.long_range}"
-              " (omitted at q = 0, where it is the non-analytic term)")
+        print(f"Long-range term:       {args.long_range}")
         print(f"Converged:             {r['converged']}  (residual {r['residual']:.2e})")
         for mode in r["modes"]:
             q = mode["q"]
@@ -895,25 +1016,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             numbers,
             positions,
             cell,
-            pbc=pbc,
-            supercell=tuple(int(v) for v in _parse_numbers(args.supercell)),
+            supercell=_parse_supercell(args.supercell),
             qpoints=_parse_points(args.qpoints) if args.qpoints else None,
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            reference=args.reference,
-            method=args.method,
-            kpts=periodic["kpts"],
-            allow_undersampled_cell=periodic["allow_undersampled_cell"],
+            **crystal,
         )
         # `qmesh` is the q-mesh the thermodynamic sums run over, which is not --supercell.
         print(f"Thermodynamic q-mesh:  {r['qmesh']}")
-        print(f"Force-constant decay:  {r['decay_ratio']:.3e} at the supercell boundary")
+        if r["decay_ratio"] is not None:
+            print(f"Force-constant decay:  {r['decay_ratio']:.3e} at the supercell boundary")
         print(f"Acoustic residual:     {r['acoustic_residual_cm']:.6f} cm^-1 at Gamma")
         print(f"Zero-point energy:     {r['zero_point_energy_ev']:.8f} eV")
         print(
             f"Vibrational free E:    {r['vibrational_free_energy_ev']:.8f} eV "
             f"at {r['temperature_k']:.2f} K"
         )
+        if r["n_imaginary_skipped"]:
+            print(
+                f"Imaginary modes:       {r['n_imaginary_skipped']} on the q-mesh, down to "
+                f"{r['lowest_imaginary_cm']:.2f} cm^-1, are in neither energy: the structure is "
+                "no minimum"
+            )
         for q, freqs in zip(r["qpoints"], r["frequencies_cm"]):
             print(f"# q = {q}")
             for i, f in enumerate(freqs, start=1):
@@ -957,18 +1079,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             numbers,
             positions,
             cell,
-            pbc=pbc,
-            kpts=periodic["kpts"],
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            reference=args.reference,
-            method=args.method,
-            smearing=args.smearing,
-            smearing_width_ev=args.smearing_width,
-            charged_cell=args.charged_cell,
-            allow_undersampled_cell=args.allow_undersampled_cell,
             properties=props,
-            **({"scf": scf} if scf else {}),
+            **crystal,
         )
         print(f"Engine:                {r.get('engine', 'response')}")
         if "born_charges" in r:
@@ -994,31 +1106,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "bands":
-        if not args.path:
+        if not args.path or not _parse_points(args.path):
             raise SystemExit('`bands` needs --path "x y z; x y z; ..."')
         r = native.band_structure(
             numbers,
             positions,
             cell,
             _parse_points(args.path),
-            pbc=pbc,
-            charge=args.charge,
-            multiplicity=args.multiplicity,
-            reference=args.reference,
-            method=args.method,
-            kpts=periodic["kpts"],
-            smearing=args.smearing,
-            smearing_width_ev=args.smearing_width,
-            charged_cell=args.charged_cell,
-            allow_undersampled_cell=periodic["allow_undersampled_cell"],
+            **crystal,
         )
         print(f"Fermi level:           {r['fermi_ev']:.8f} eV")
         if r.get("band_gap_ev") is not None:
             print(f"Band gap along path:   {r['band_gap_ev']:.8f} eV")
-        for k, bands in zip(r["path"], r["bands_ev"]):
-            print(f"# k = {k}")
-            for i, e in enumerate(bands, start=1):
-                print(f"{i:>5} {e:>20.8f} eV")
+        beta = r.get("bands_beta_ev")
+        for n, (k, bands) in enumerate(zip(r["path"], r["bands_ev"])):
+            print(f"# k = {k}" + ("" if beta is None else "   alpha, beta"))
+            for i, e in enumerate(bands):
+                second = "" if beta is None else f" {beta[n][i]:>20.8f}"
+                print(f"{i + 1:>5} {e:>20.8f}{second} eV")
         return 0
 
     raise SystemExit(f"unhandled command {args.command}")  # pragma: no cover
@@ -1027,8 +1132,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _entry() -> None:
     try:
         sys.exit(main())
-    except (ValueError, OSError) as exc:
+    except (ValueError, OverflowError, OSError) as exc:
         sys.exit(f"pm6-rs: {exc}")
+    except KeyboardInterrupt:
+        print("pm6-rs: interrupted", file=sys.stderr)
+        sys.exit(130)
     except (KeyError, TypeError) as exc:
         # A key the native layer did not set, or an Optional formatted as a float. Both are
         # defects in this program rather than in the user's input, and both used to reach the

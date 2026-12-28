@@ -162,7 +162,7 @@ pub struct EwaldResult {
     /// `∂E/∂r_i` (Hartree/Bohr).
     pub gradient: Vec<Vec3>,
     /// Electrostatic potential at each site, excluding that site's own charge
-    /// (Hartree/e). `E = ½ Σ_i q_i φ_i` plus the background term.
+    /// (Hartree/e). `E = ½ Σ_i q_i φ_i`, the background of a charged cell included.
     pub potential: Vec<f64>,
     /// The neutralising-background contribution included in `energy` (Hartree).
     /// Zero for a neutral cell; reported separately because it carries the whole
@@ -297,7 +297,7 @@ pub fn ewald(
         return None;
     }
     let q_tot: f64 = charges.iter().sum();
-    if charged == ChargedCellCorrection::Forbid && q_tot.abs() > 1.0e-12 {
+    if charged == ChargedCellCorrection::Forbid && q_tot.abs() > 1.0e-6 {
         return None;
     }
     // A wire is summed directly rather than split; see `direct_1d`.
@@ -321,7 +321,7 @@ pub fn ewald(
     // atom order, which changes the associativity and nothing else.
     // `the_parallel_real_space_sum_matches_the_serial_one` measures all three against a
     // verbatim copy of the loops this replaced, rather than asserting they are close.
-    let shifts = cell.image_shifts(p.real_cutoff);
+    let shifts = cell.image_shifts_between(positions, p.real_cutoff);
     let per_atom: Vec<(f64, f64, Vec3)> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -392,14 +392,25 @@ pub fn ewald(
     }
 
     // ---- neutralising background ----
-    let background_energy = if q_tot.abs() > 1.0e-14 {
-        let v = cell.volume();
-        let e_bg = -PI * q_tot * q_tot / (2.0 * v * alpha * alpha);
-        energy += e_bg;
-        e_bg
-    } else {
-        0.0
-    };
+    //
+    // A crystal only. The `G = 0` term of the slab sum is the whole of its own zero mode, with
+    // nothing left over to subtract.
+    let mut background_energy = 0.0;
+    if cell.dimensionality() == 3 && q_tot.abs() > 1.0e-14 {
+        background_energy = -PI * q_tot * q_tot / (2.0 * cell.volume() * alpha * alpha);
+        if charged == ChargedCellCorrection::MakovPayne {
+            // The interaction of the net charge with its own images and their background, which
+            // is the energy of one point charge in this cell with the sign turned round.
+            background_energy +=
+                0.5 * q_tot * q_tot * madelung_constant(cell)? / cell.volume().cbrt();
+        }
+        energy += background_energy;
+        // `E = ½ Σ q_i φ_i` holds for the total too: the background is quadratic in the net
+        // charge, so every site feels its derivative.
+        for p in potential.iter_mut() {
+            *p += 2.0 * background_energy / q_tot;
+        }
+    }
 
     Some(EwaldResult {
         energy,
@@ -407,6 +418,15 @@ pub fn ewald(
         potential,
         background_energy,
     })
+}
+
+/// The largest index along reciprocal axis `i` of any `|G| ≤ g_max`.
+///
+/// `G·a_i = 2π h_i`, so `|h_i| ≤ |G| |a_i| / 2π`. Dividing by the length of `b_i` instead is right
+/// only for a rectangular cell: in a skewed one a long combination of indices can add up to a
+/// short vector.
+pub(crate) fn miller_bound(cell: &Cell, i: usize, g_max: f64) -> i32 {
+    (g_max * cell.vector(i).norm() / (2.0 * PI)).floor() as i32 + 1
 }
 
 /// 3D reciprocal-space sum.
@@ -425,14 +445,7 @@ fn recip_3d(
     let v = cell.volume();
     let n = positions.len();
     // How many reciprocal shells reach g_max along each axis.
-    let bounds: [i32; 3] = [0, 1, 2].map(|i| {
-        let len = b.col[i].norm();
-        if len > 0.0 {
-            (g_max / len).ceil() as i32
-        } else {
-            0
-        }
-    });
+    let bounds: [i32; 3] = [0, 1, 2].map(|i| miller_bound(cell, i, g_max));
     let g2_max = g_max * g_max;
     let pref = 2.0 * PI / v;
 
@@ -532,7 +545,7 @@ fn recip_3d(
 /// the implementation. The potential of a charged line falls off logarithmically,
 /// so there is no reference at infinity: neutralising the wire leaves an energy
 /// that depends on where the compensating charge was put, and the dependence is
-/// exactly `-(Q^2/L) ln(R_perp)`.
+/// exactly `+(Q^2/L) ln(R_perp)`.
 ///
 /// The cell's own transverse size is used as that reference, since it is the
 /// only length in the problem the caller can see. Two consequences follow, and
@@ -550,7 +563,7 @@ fn direct_1d(
     charged: ChargedCellCorrection,
 ) -> Option<EwaldResult> {
     let is_charged = q_tot.abs() > 1.0e-10;
-    if is_charged && charged == ChargedCellCorrection::Forbid {
+    if q_tot.abs() > 1.0e-6 && charged == ChargedCellCorrection::Forbid {
         return None;
     }
     let n = positions.len();
@@ -573,6 +586,18 @@ fn direct_1d(
     let mut energy = 0.0;
     let mut gradient = vec![Vec3::zero(); n];
     let mut potential = vec![0.0; n];
+    let axis = (0..3).find(|i| cell.pbc[*i])?;
+    let repeat = cell.vector(axis).norm();
+    if repeat <= 0.0 {
+        return None;
+    }
+    // From one atom to the nearest image of the other, whichever image was given: the images kept
+    // then lie evenly about every pair.
+    let between = |i: usize, j: usize| {
+        let d = positions[j] - positions[i];
+        let along = d.dot(cell.vector(axis)) / (repeat * repeat);
+        d - cell.vector(axis) * along.round()
+    };
 
     // Truncate on **whole images**, never on individual pair distances. A
     // spherical pair cutoff slices an image cell in half, so the retained
@@ -591,7 +616,7 @@ fn direct_1d(
                 if home && i == j {
                     continue;
                 }
-                let d = positions[j] + shift - positions[i];
+                let d = between(i, j) + shift;
                 let r = d.norm();
                 if r <= 0.0 {
                     continue;
@@ -609,16 +634,21 @@ fn direct_1d(
         }
     }
 
+    // How many whole images the loop above actually kept, so that what is added for the rest
+    // matches the truncation exactly rather than approximately.
+    let images = (cutoff / repeat).floor() as i64;
+
+    for i in 0..n {
+        for j in 0..n {
+            let (value, slope) = beyond_the_images(cell, between(i, j), cutoff)?;
+            energy += 0.5 * charges[i] * charges[j] * value;
+            potential[i] += charges[j] * value;
+            gradient[i] -= slope * (charges[i] * charges[j]);
+        }
+    }
+
     let mut background_energy = 0.0;
     if is_charged {
-        let axis = (0..3).find(|i| cell.pbc[*i])?;
-        let repeat = cell.vector(axis).norm();
-        if repeat <= 0.0 {
-            return None;
-        }
-        // How many whole images the loop above actually kept, so the subtraction
-        // matches the truncation exactly rather than approximately.
-        let images = (cutoff / repeat).floor() as i64;
         if images < 1 {
             return None;
         }
@@ -640,7 +670,8 @@ fn direct_1d(
         // potential of a charged line falls off logarithmically, so there is no
         // reference at infinity to measure against. The cell's own transverse
         // size is the only length in the problem, so it is the reference, and
-        // the dependence is exactly `−(Q²/L)·ln(R⊥)`.
+        // the dependence is exactly `+(Q²/L)·ln(R⊥)`: moving the compensating
+        // charge further out costs energy.
         //
         // This is physics, not a modelling choice that could be made
         // differently: the energy per unit length of a charged wire genuinely
@@ -648,7 +679,7 @@ fn direct_1d(
         // transverse size mean anything, and `wire_log_coefficient` says how
         // fast the number moves if that size changes.
         let transverse = transverse_extent(cell)?;
-        let reference = -(q_tot * q_tot / repeat) * (transverse / repeat).ln();
+        let reference = (q_tot * q_tot / repeat) * (transverse / repeat).ln();
 
         background_energy = regulator + reference;
         energy += background_energy;
@@ -668,33 +699,39 @@ fn direct_1d(
     })
 }
 
-/// Transverse extent of a 1D cell: the geometric mean of the perpendicular
-/// widths of the two non-periodic axes.
+/// What the images of a wire further away than `cutoff` add to `Σ_n 1/|nL + d|`, and its gradient
+/// with respect to `d`, but for the `2 Σ 1/(nL)` that belongs to the net charge.
+///
+/// With `d` split into `z` along the wire and `ρ` across it, the two images at `±nL` add
+/// `2/(nL) + (2z² − ρ²)/(nL)³`, and `Σ_{n>N} 1/n³` is `1/(2(N + ½)²)`.
+pub(crate) fn beyond_the_images(cell: &Cell, d: Vec3, cutoff: f64) -> Option<(f64, Vec3)> {
+    let axis = (0..3).find(|i| cell.pbc[*i])?;
+    let repeat = cell.vector(axis).norm();
+    if repeat <= 0.0 {
+        return None;
+    }
+    let along = cell.vector(axis) / repeat;
+    let images = (cutoff / repeat).floor();
+    let sum = 0.5 / ((images + 0.5).powi(2) * repeat.powi(3));
+    let z = d.dot(along);
+    Some((
+        (3.0 * z * z - d.dot(d)) * sum,
+        (along * (3.0 * z) - d) * (2.0 * sum),
+    ))
+}
+
+/// Transverse extent of a 1D cell: the square root of its cross-section across the wire.
 ///
 /// This is the reference length a charged wire's energy is measured against, so
 /// it has to be a property of the cell and nothing else — any other choice would
 /// make the number depend on something the caller cannot see.
 fn transverse_extent(cell: &Cell) -> Option<f64> {
-    let mut product = 1.0;
-    let mut count = 0;
-    for i in 0..3 {
-        if cell.pbc[i] {
-            continue;
-        }
-        let w = cell.vector(i).norm();
-        if w <= 0.0 {
-            return None;
-        }
-        product *= w;
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    Some(product.powf(1.0 / count as f64))
+    let axis = (0..3).find(|i| cell.pbc[*i])?;
+    let section = cell.volume() / cell.vector(axis).norm();
+    (section.is_finite() && section > 0.0).then(|| section.sqrt())
 }
 
-/// `∂E/∂ln(R⊥)` for a charged 1D cell: `−Q²/L`, and zero otherwise.
+/// `∂E/∂ln(R⊥)` for a charged 1D cell: `+Q²/L`, and zero otherwise.
 ///
 /// A charged wire has no energy per unit length independent of how far away the
 /// neutralising charge is put. This reports the rate at which the returned
@@ -712,7 +749,7 @@ pub fn wire_log_coefficient(charges: &[f64], cell: &Cell) -> f64 {
         Some(axis) => {
             let l = cell.vector(axis).norm();
             if l > 0.0 {
-                -q * q / l
+                q * q / l
             } else {
                 0.0
             }
@@ -790,18 +827,7 @@ fn recip_2d(
     // periodic directions, projected into the plane.
     let g1 = b.col[ia] - normal * b.col[ia].dot(normal);
     let g2 = b.col[ib] - normal * b.col[ib].dot(normal);
-    let bounds = [
-        if g1.norm() > 0.0 {
-            (g_max / g1.norm()).ceil() as i32
-        } else {
-            0
-        },
-        if g2.norm() > 0.0 {
-            (g_max / g2.norm()).ceil() as i32
-        } else {
-            0
-        },
-    ];
+    let bounds = [miller_bound(cell, ia, g_max), miller_bound(cell, ib, g_max)];
 
     for h in -bounds[0]..=bounds[0] {
         for k in -bounds[1]..=bounds[1] {
@@ -1132,6 +1158,9 @@ mod tests {
         // charged path is exercised too. A closed-form scalar, untouched by any of this.
         let q_tot: f64 = q.iter().sum();
         e_ref += -PI * q_tot * q_tot / (2.0 * v * alpha * alpha);
+        for phi in &mut phi_ref {
+            *phi -= PI * q_tot / (v * alpha * alpha);
+        }
 
         let got = ewald(&pos, &q, &cell, &params, ChargedCellCorrection::Background).unwrap();
         let mut worst_phi = 0.0_f64;
@@ -1559,9 +1588,7 @@ mod tests {
         let wire = Cell::orthorhombic(l, 400.0, 400.0).with_pbc([true, false, false]);
         let pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.9, 0.0)];
         let q = vec![1.0, -1.0];
-        // Match the explicit reference's range exactly, so this compares the
-        // implementation and not the truncation.
-        let cutoff = 4000.0 * l;
+        let cutoff = 400.0 * l;
         let got = ewald(
             &pos,
             &q,
@@ -1575,9 +1602,9 @@ mod tests {
         .expect("1D sum")
         .energy;
 
-        // Independent reference: sum images explicitly out to the same range.
+        // Independent reference: sum images explicitly, much further out.
         let mut reference = 0.0;
-        for nimg in -4000..=4000i64 {
+        for nimg in -40_000..=40_000i64 {
             let shift = Vec3::new(nimg as f64 * l, 0.0, 0.0);
             for i in 0..2 {
                 for j in 0..2 {
@@ -1674,6 +1701,24 @@ mod tests {
             assert!(
                 (e - base).abs() < 1.0e-8,
                 "1D translation by {shift:?} changed the energy by {:.3e}",
+                e - base
+            );
+        }
+        // Another image of one atom is the same wire.
+        for repeats in [1.0, -3.0, 30.0] {
+            let other = vec![pos[0], pos[1] + Vec3::new(repeats * l, 0.0, 0.0)];
+            let e = ewald(
+                &other,
+                &q,
+                &wire,
+                &EwaldParams::default(),
+                ChargedCellCorrection::Background,
+            )
+            .unwrap()
+            .energy;
+            assert!(
+                (e - base).abs() < 1.0e-8,
+                "the atom {repeats} repeats away changed the energy by {:.3e}",
                 e - base
             );
         }
@@ -1854,11 +1899,11 @@ mod tests {
             assert!(r.energy.is_finite());
             assert_eq!(
                 wire_log_coefficient(&[q], &wire),
-                -q * q / repeat,
-                "the reported coefficient must be −Q²/L"
+                q * q / repeat,
+                "the reported coefficient must be +Q²/L"
             );
             if let Some((w0, e0)) = previous {
-                let predicted = -(q * q / repeat) * (width / w0).ln();
+                let predicted = (q * q / repeat) * (width / w0).ln();
                 let observed = r.energy - e0;
                 eprintln!(
                     "  R⊥ {w0:6.0} -> {width:6.0}: dE observed {observed:+.9}, \
@@ -1870,7 +1915,7 @@ mod tests {
         }
         assert!(
             worst < 1.0e-12,
-            "the transverse-size dependence must follow −(Q²/L)·ln(R⊥) exactly, \
+            "the transverse-size dependence must follow +(Q²/L)·ln(R⊥) exactly, \
              worst deviation {worst:.3e}"
         );
     }

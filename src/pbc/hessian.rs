@@ -790,7 +790,7 @@ pub fn periodic_hessian(
     // Classical D3/H4/X second derivatives, image aware.
     let mut corr_opts = options.scf.correction_options();
     corr_opts.cell = Some(*cell);
-    if corr_opts.variant != crate::corrections::Variant::Pm6 {
+    if !corr_opts.is_empty() {
         let ch = crate::hessian::correction_hessian_opts(molecule, corr_opts);
         for i in 0..ndof {
             for j in 0..ndof {
@@ -924,6 +924,8 @@ pub fn kpoint_hessian(
     // finite difference: given the choice of which copy to keep, keep the better one.
     let mut electronic_only = options.clone();
     electronic_only.scf.variant = crate::corrections::Variant::Pm6;
+    electronic_only.scf.heat_terms = false;
+    electronic_only.scf.mm_correction = false;
     let mut hess = frozen_density_hessian(molecule, params, cell, &electronic_only, scf, 1.0e-4)?;
 
     // Skeleton Fock derivatives as real-space blocks, one set per degree of
@@ -986,7 +988,7 @@ pub fn kpoint_hessian(
 
     let mut corr_opts = options.scf.correction_options();
     corr_opts.cell = Some(*cell);
-    if corr_opts.variant != crate::corrections::Variant::Pm6 {
+    if !corr_opts.is_empty() {
         let ch = crate::hessian::correction_hessian_opts(molecule, corr_opts);
         for i in 0..ndof {
             for j in 0..ndof {
@@ -1013,7 +1015,7 @@ fn kpoint_hessian_via_dfpt(
     options: &crate::pbc::kscf::KpointOptions,
     scf: crate::pbc::kscf::KpointResult,
 ) -> Result<KpointHessian> {
-    let dfpt = crate::pbc::dfpt::DfptOptions::default();
+    let dfpt = crate::pbc::dfpt::DfptOptions::of(&options.scf);
     let fc =
         crate::pbc::dfpt::force_constants_at_q(molecule, params, cell, options, [0.0; 3], &dfpt)?;
     let ndof = 3 * molecule.atoms.len();
@@ -1171,17 +1173,29 @@ pub(crate) fn prepare_kresponse(
     for atom in &molecule.atoms {
         z_total += params.element(atom.z)?.core_charge;
     }
-    let n_elec = z_total - options.scf.charge;
+    let n_elec = z_total - crate::scf::charge_and_multiplicity(molecule, &options.scf)?.0;
     let n_occ = (n_elec / 2.0).round() as usize;
     if (n_elec / 2.0 - n_occ as f64).abs() > 1.0e-8 {
         return Err(Pm6Error::InvalidInput(format!(
             "{what} needs a closed shell with an even electron count"
         )));
     }
-    let nvir = basis.nao - n_occ;
-    if n_occ == 0 || nvir == 0 {
+    // Bands can cross the Fermi level between the k-points, with whole electrons at each.
+    if let Some(ik) = scf
+        .occupations
+        .iter()
+        .position(|occ| occ.iter().filter(|f| **f > 0.5).count() != n_occ)
+    {
         return Err(Pm6Error::InvalidInput(format!(
-            "{what} needs both occupied and virtual bands"
+            "{what} needs a gapped reference, and this cell is a metal: {n_occ} bands would be \
+             filled in an insulator, and k-point {ik} fills another number. Use `phonons_dfpt`, \
+             whose response has the terms of a metal"
+        )));
+    }
+    let nvir = basis.nao - n_occ;
+    if n_occ == 0 {
+        return Err(Pm6Error::InvalidInput(format!(
+            "{what} needs occupied bands"
         )));
     }
 
@@ -1416,12 +1430,10 @@ fn field_response(
 /// How much the polarizability moves when the cell origin does, as a fraction of its own
 /// magnitude.
 ///
-/// This is the size of the approximation [`crate::pbc::polarizability`] documents, on the system
-/// at hand instead of asserted in general. The atoms are shifted by a quarter of each lattice
-/// vector in turn — a rigid translation, which changes no physics — and the largest relative
-/// change in `α` is reported. Small means the cell behaves as a polarizable unit and the number
-/// can be used; large means the position operator has been truncated somewhere that matters,
-/// and `ε∞` built from it should not be trusted.
+/// The atoms are shifted by a quarter of each lattice vector in turn and put back into the cell,
+/// which changes no physics, and the largest relative change in `α` is reported. It measures how
+/// well the calculation is converged and should be next to nothing; until 0.2.7 it measured an
+/// approximation in the position operator and could be large.
 pub fn polarizability_origin_sensitivity(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -1442,7 +1454,9 @@ pub fn polarizability_origin_sensitivity(
         let shift = cell.vectors.col[axis] * 0.25;
         let mut moved = molecule.clone();
         for atom in &mut moved.atoms {
-            atom.position += shift;
+            // Back into the cell: moving every atom alike moves nothing. What the choice of
+            // origin decides is which atoms the cell boundary falls between.
+            atom.position = cell.wrap(atom.position + shift);
         }
         let shifted = crate::pbc::response::polarizability(&moved, params, cell, options)?;
         for a in 0..3 {
@@ -1491,29 +1505,16 @@ pub fn dielectric_tensor(
     }
 
     // `ε∞ < 1` means a **negative** polarizability along that axis: a field would push the
-    // charge the wrong way. No material does that, so the number is not a result — it is the
-    // position-operator approximation having broken down, and handing it back would be handing
-    // back a plausible-looking impossibility.
-    //
-    // Cubic SrTiO₃ reaches this: `ε∞ = 0.59`, i.e. `α ≈ −13 Bohr³`, on a perfectly converged
-    // gapped SCF. A perovskite is a covalent Ti–O–Ti network that spans every cell boundary,
-    // which is precisely the case `polarizability` documents as outside what evaluating `F·R_A`
-    // in the home cell can describe. A molecular crystal, a slab, or anything whose cell
-    // contents form one connected group is fine — water in a box, diamond and rocksalt NaCl all
-    // come out above vacuum.
+    // charge the wrong way. No stable state does that, so the number is not a result.
     for (i, row) in eps.iter().enumerate() {
-        if row[i] <= 1.0 {
+        if row[i] < 1.0 {
             let axis = ["x", "y", "z"][i];
             return Err(Pm6Error::InvalidInput(format!(
-                "ε∞_{axis}{axis} came out at {:.4}, at or below vacuum, which means a negative \
-                 polarizability α_{axis}{axis} = {:.4} Bohr³. That is not a material property \
-                 but the position-operator approximation failing: a uniform field has no \
-                 periodic representation, so `F·R_A` is evaluated in the home cell and repeated, \
-                 which only describes a cell whose contents behave as one polarizable unit. A \
-                 covalent network spanning the cell boundary — a perovskite, a covalent crystal \
-                 cut through its bonds — does not. Check \
-                 `polarizability_origin_sensitivity`, and use `polarizability` directly if the \
-                 raw response is what you want.",
+                "ε∞_{axis}{axis} came out at {:.4}, below vacuum, which means a negative \
+                 polarizability α_{axis}{axis} = {:.4} Bohr³. A stable state cannot have one, so \
+                 the self-consistent state that it was computed from is not the ground state of \
+                 this cell. Look at its charges and its gap, try a denser k-mesh, and use \
+                 `polarizability` directly if the raw response is what you want.",
                 row[i], alpha[i][i]
             )));
         }
@@ -1766,6 +1767,7 @@ fn solve_cphf_k(
         let mut rz = dot(&r, &z);
         let target = tolerance * dot(&neg_g, &neg_g).sqrt().max(1.0e-12);
         for iteration in 0..max_iterations {
+            crate::interrupt::check()?;
             let resid = dot(&r, &r).sqrt();
             if resid < target {
                 if trace {
@@ -1823,6 +1825,7 @@ fn solve_cphf_k(
     let mut last = f64::INFINITY;
     let mut settled = false;
     for iteration in 0..max_iterations {
+        crate::interrupt::check()?;
         let resp = response_fock_k(
             &u, solved, molecule, params, basis, cell, pairs, core, options, coupling,
         )?;

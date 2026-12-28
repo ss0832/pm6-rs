@@ -17,7 +17,7 @@
 
 use crate::dual::Scalar;
 use crate::error::Result;
-use crate::gradient::closed_form_gradient;
+use crate::gradient::closed_form_gradient_from;
 use crate::linalg::{symmetric_eigen, Matrix};
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
@@ -69,7 +69,7 @@ impl Default for CphfLimits {
     }
 }
 
-fn checked_workspace_bytes(items: &[usize]) -> usize {
+pub(crate) fn checked_workspace_bytes(items: &[usize]) -> usize {
     items
         .iter()
         .copied()
@@ -86,7 +86,7 @@ fn hessian_worker_count(options: &Pm6Options, jobs: usize, bytes_per_job: usize)
     available.min((budget / bytes_per_job).max(1)).max(1)
 }
 
-fn cphf_chunk_size(
+pub(crate) fn cphf_chunk_size(
     options: &Pm6Options,
     operation: &'static str,
     ndof: usize,
@@ -215,79 +215,92 @@ impl VibrationalModes {
     }
 }
 
-/// Build the mass-weighted translation/rotation basis (Eckart conditions) for a geometry and
-/// orthonormalize it. Returns the orthonormal null-space vectors, in mass-weighted Cartesian
-/// coordinates; there are 3 translations plus 3 rotations (2 if linear, 0 for a single atom).
-///
-/// * translation along `α`: `T_α[3a+β] = √m_a · δ_αβ`
-/// * rotation about `α`:    `R_α[3a+β] = √m_a · (e_α × (r_a − R_com))_β`
-///
-/// Rotations about an axis of a linear molecule vanish identically and are dropped by the
-/// norm test, which is what reduces the count to 5.
-fn eckart_null_space(positions: &[Vec3], masses: &[f64]) -> Vec<Vec<f64>> {
-    let nat = positions.len();
-    let ndof = 3 * nat;
-    let total_mass: f64 = masses.iter().sum();
-    let mut com = Vec3::zero();
-    for (p, m) in positions.iter().zip(masses) {
-        com += *p * *m;
-    }
-    if total_mass > 0.0 {
-        com = com / total_mass;
-    }
+/// How far (Bohr) an atom of a linear molecule may lie from its axis: 0.02 Å. A bend of about one
+/// degree.
+const LINEAR_WITHIN: f64 = 0.04;
 
+/// An orthonormal basis for the rigid-body motions, each atom's displacement scaled by the square
+/// root of its weight: the masses for a mass-weighted Hessian (the Eckart conditions), ones for
+/// plain Cartesians.
+///
+/// Three translations, and the rotations about the principal axes that leave the energy alone.
+///
+/// * An atom has none.
+/// * A **linear** molecule has two: turning it about its own axis moves nothing. Linear is what no
+///   atom strays from by more than [`LINEAR_WITHIN`]. It has to be a distance and it has to be
+///   decided: dropping the axial rotation only where its norm vanishes, as until 0.2.7, is never
+///   met by a file-rounded or optimized geometry, and what is projected out in its place is the
+///   noise of the coordinates scaled up to a unit vector. In CO₂ that is a real bend.
+/// * In a **uniform field** there is only the one about the field.
+pub(crate) fn rigid_body_basis(
+    positions: &[Vec3],
+    weights: &[f64],
+    field: Option<Vec3>,
+) -> Vec<Vec<f64>> {
+    let total: f64 = weights.iter().sum();
+    let mut centre = Vec3::zero();
+    for (p, m) in positions.iter().zip(weights) {
+        centre += *p * (*m / total);
+    }
+    let arms: Vec<Vec3> = positions.iter().map(|p| *p - centre).collect();
+
+    let mut axes: Vec<Vec3> = Vec::new();
+    if let Some(f) = field.filter(|f| f.norm() > 0.0) {
+        axes.push(f / f.norm());
+    } else {
+        // `Σ m r rᵀ`; its principal axes are the inertia tensor's.
+        let mut spread = Matrix::zeros(3, 3);
+        for (r, m) in arms.iter().zip(weights) {
+            let r = r.to_array();
+            for i in 0..3 {
+                for j in 0..3 {
+                    spread[(i, j)] += m * r[i] * r[j];
+                }
+            }
+        }
+        if let Ok((_, v)) = crate::linalg::symmetric_eigen(&spread) {
+            axes.extend((0..3).map(|k| Vec3::new(v[(0, k)], v[(1, k)], v[(2, k)])));
+        }
+    }
+    axes.retain(|u| arms.iter().any(|r| u.cross(*r).norm() > LINEAR_WITHIN));
+
+    let units = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    let moves = units.iter().map(|e| vec![*e; positions.len()]).chain(
+        axes.iter()
+            .map(|u| arms.iter().map(|r| u.cross(*r)).collect()),
+    );
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(6);
-    // Three translations.
-    for alpha in 0..3 {
-        let mut v = vec![0.0; ndof];
-        for a in 0..nat {
-            v[3 * a + alpha] = masses[a].sqrt();
-        }
-        basis.push(v);
-    }
-    // Three rotations: e_α × (r_a − R_com).
-    for alpha in 0..3 {
-        let mut v = vec![0.0; ndof];
-        for a in 0..nat {
-            let d = positions[a] - com;
-            let sm = masses[a].sqrt();
-            let cross = match alpha {
-                0 => Vec3::new(0.0, -d.z, d.y),
-                1 => Vec3::new(d.z, 0.0, -d.x),
-                _ => Vec3::new(-d.y, d.x, 0.0),
-            };
-            v[3 * a] = sm * cross.x;
-            v[3 * a + 1] = sm * cross.y;
-            v[3 * a + 2] = sm * cross.z;
-        }
-        basis.push(v);
-    }
-
-    // Modified Gram–Schmidt; drop vectors that are (numerically) linearly dependent — this is
-    // what removes the vanishing rotation of a linear molecule.
-    let mut ortho: Vec<Vec<f64>> = Vec::with_capacity(6);
-    for mut v in basis {
-        for u in &ortho {
-            let dot: f64 = v.iter().zip(u).map(|(a, b)| a * b).sum();
-            for (vi, ui) in v.iter_mut().zip(u) {
-                *vi -= dot * ui;
+    for m in moves {
+        let mut v: Vec<f64> = m
+            .iter()
+            .zip(weights)
+            .flat_map(|(d, w)| (*d * w.sqrt()).to_array())
+            .collect();
+        // Twice, so that the second pass takes off what rounding left behind in the first.
+        for _ in 0..2 {
+            for b in &basis {
+                let dot: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
+                for (x, y) in v.iter_mut().zip(b) {
+                    *x -= dot * y;
+                }
             }
         }
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        // A genuine mode has norm O(√m·length); a dependent one collapses to ~0.
-        if norm > 1.0e-6 {
-            for vi in v.iter_mut() {
-                *vi /= norm;
-            }
-            ortho.push(v);
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 0.0 {
+            v.iter_mut().for_each(|x| *x /= norm);
+            basis.push(v);
         }
     }
-    ortho
+    basis
 }
 
 /// Orthonormal basis of the **complement** of `span(null)` in `R^ndof`, by Householder QR.
 ///
-/// `null` must already be orthonormal (it comes from [`eckart_null_space`]). Returns
+/// `null` must already be orthonormal (it comes from [`rigid_body_basis`]). Returns
 /// `ndof − null.len()` vectors spanning everything the rigid-body motions do not.
 ///
 /// This exists so that the vibrational analysis can *construct* the vibrational subspace
@@ -414,17 +427,13 @@ fn correction_hessian(molecule: &Molecule, opts: crate::corrections::CorrectionO
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
     let mut h = Matrix::zeros(ndof, ndof);
-    if opts.variant == crate::corrections::Variant::Pm6 {
+    if opts.is_empty() {
         return h;
     }
     let (numbers, p0) = crate::corrections::geometry_f64(molecule);
     // Build the neighbour topology **once**. The geometry is fixed here — AD perturbs it only
     // infinitesimally — so rebuilding it per term would dominate everything else.
-    let nb = crate::corrections::CorrectionNeighbors::from_triples(
-        &p0,
-        opts.cell.as_ref(),
-        opts.cutoffs,
-    );
+    let nb = crate::corrections::CorrectionNeighbors::for_options(&p0, &opts);
 
     // Two routes, and between them the whole correction Hessian — with **no distance screen**.
     //
@@ -462,7 +471,30 @@ fn correction_hessian(molecule: &Molecule, opts: crate::corrections::CorrectionO
     h
 }
 
+/// Refuse a difference step that is zero, negative or no number.
+pub(crate) fn check_step(step: f64) -> Result<()> {
+    if step.is_finite() && step > 0.0 {
+        return Ok(());
+    }
+    Err(crate::error::Pm6Error::InvalidInput(format!(
+        "the step of a finite difference must be a positive length, not {step} Bohr"
+    )))
+}
+
 pub fn numerical_hessian(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    options: &Pm6Options,
+    step: f64,
+) -> Result<Matrix> {
+    check_step(step)?;
+    difference_hessian(None, molecule, params, options, step)
+}
+
+/// Central differences of the gradient, of the state `near` where one is given: where two states
+/// have the same energy, a search at each displaced geometry would hop between them.
+fn difference_hessian(
+    near: Option<&crate::scf::Pm6Result>,
     molecule: &Molecule,
     params: &Pm6Parameters,
     options: &Pm6Options,
@@ -493,8 +525,8 @@ pub fn numerical_hessian(
                 let mut minus = molecule.clone();
                 displace(&mut plus.atoms[atom].position, k, step);
                 displace(&mut minus.atoms[atom].position, k, -step);
-                let gp = closed_form_gradient(&plus, params, options)?;
-                let gm = closed_form_gradient(&minus, params, options)?;
+                let gp = closed_form_gradient_from(near, &plus, params, options)?;
+                let gm = closed_form_gradient_from(near, &minus, params, options)?;
                 let mut col = vec![0.0; ndof];
                 for a in 0..nat {
                     for c in 0..3 {
@@ -558,7 +590,7 @@ pub fn projected_hessian(
         }
     }
     let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let null = eckart_null_space(&positions, &masses);
+    let null = rigid_body_basis(&positions, &masses, options.electric_field);
     project_out_null_space(&mut mw, &null);
     let mut out = Matrix::zeros(ndof, ndof);
     for i in 0..ndof {
@@ -611,7 +643,7 @@ pub fn vibrational_analysis(
 
     // The rigid-body subspace, and the complement it leaves.
     let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let null = eckart_null_space(&positions, &masses);
+    let null = rigid_body_basis(&positions, &masses, options.electric_field);
     let n_zero_modes = null.len();
     let q = complement_basis(&null, ndof);
     let m = q.len();
@@ -737,17 +769,6 @@ pub fn vibrational_analysis(
 /// Hessian whose translation/rotation modes are exactly zero use [`projected_hessian`]; for
 /// physical frequencies and the imaginary-mode count use [`vibrational_analysis`], which applies
 /// the Eckart projection internally.
-///
-/// Thin wrapper over `analytic_hessian_core`. The d/sparkle two-center rotation
-/// ([`crate::rotations::Rotation`]) parametrizes the diatomic frame by a polar/azimuthal angle
-/// pair that is singular when a bond lies on the global **z-axis** (`sqb = √(x²+y²) → 0`, the
-/// azimuth undefined): the analytic *second* derivatives of that one pair lose accuracy within
-/// ~`1e-3°` of the axis, and the value-only degenerate branch zeroes them exactly on it. Since
-/// the PM6 energy is rotationally invariant, we detect a near-z d/sparkle pair, rotate the whole
-/// molecule into a generic frame (every such bond then well off the z-axis, where the analytic
-/// path is correct to ~`1e-7`), evaluate the core Hessian there, and rotate it back **exactly**
-/// via `H = Qᵀ H_rot Q`, `Q = blockdiag(R0)`. Inputs with no near-axis d/sparkle pair skip all of
-/// this and are bit-identical to `analytic_hessian_core`.
 pub fn analytic_hessian(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -757,22 +778,7 @@ pub fn analytic_hessian(
     // A second derivative needs a tightly-converged stationary density (Brillouin F_ov ≈ 0);
     // the energy/gradient default tolerances are looser than that.
     let options = &tighten_scf_for_hessian(options);
-    // A d/sparkle bond on the global z-axis makes that pair's rotation singular; evaluate in a
-    // generic frame and rotate the Hessian back (see [`crate::frame`]). No near-axis pair ⇒
-    // bit-identical to the core routine.
-    if !crate::frame::needs_generic_frame(molecule, params)? {
-        return analytic_hessian_core(molecule, params, options, step);
-    }
-    match crate::frame::pick_generic_frame(molecule, params)? {
-        Some(r0) => {
-            let rotated = crate::frame::rotate_molecule(molecule, &r0);
-            let h_rot = analytic_hessian_core(&rotated, params, options, step)?;
-            Ok(crate::frame::back_rotate_hessian(&h_rot, &r0))
-        }
-        // No candidate frame cleared every d-pair off the z-axis (extremely unlikely):
-        // fall back to the collinear-safe numerical Hessian.
-        None => numerical_hessian(molecule, params, options, step.max(1.0e-3)),
-    }
+    analytic_hessian_core(molecule, params, options, step)
 }
 
 /// **Analytic (CPHF) Cartesian Hessian** (eV/Bohr²).
@@ -792,7 +798,8 @@ pub fn analytic_hessian(
 ///
 /// Fully analytic for both closed-shell RHF and open-shell UHF (the latter via [`analytic_hessian_uhf`]
 /// with coupled α/β CPHF), across all valence shells (`n ≤ 3` analytic kernel, `n ≥ 4` via AD
-/// through the numerical overlap quadrature). No finite differences.
+/// through the numerical overlap quadrature). The exception is an open shell with d orbitals,
+/// whose Hessian is a central difference of the analytic gradient.
 fn analytic_hessian_core(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -807,7 +814,7 @@ fn analytic_hessian_core(
         // open-shell systems use the numerical Hessian (central differences of the
         // analytic gradient). Closed-shell d systems take the analytic path below.
         if crate::gradient::has_d_atom(molecule, params)? {
-            return numerical_hessian(molecule, params, options, step.max(1.0e-3));
+            return difference_hessian(Some(&scf), molecule, params, options, step.max(1.0e-3));
         }
         let _ = step; // UHF path is fully analytic (no finite-difference step)
         return analytic_hessian_uhf(molecule, params, options, &scf);
@@ -835,12 +842,14 @@ fn analytic_hessian_core(
     let pairs: Vec<(usize, usize)> = (0..nat)
         .flat_map(|u| ((u + 1)..nat).map(move |v| (u, v)))
         .collect();
+    let stop = crate::interrupt::Token::current();
     let blocks: Vec<Result<(usize, usize, [[f64; 3]; 3])>> = {
         use crate::gradient::resonance_beta;
         use rayon::prelude::*;
         pairs
             .par_iter()
             .map(|&(u, v)| -> Result<(usize, usize, [[f64; 3]; 3])> {
+                stop.check()?;
                 let eu = params.element(molecule.atoms[u].z)?;
                 let ev = params.element(molecule.atoms[v].z)?;
                 // d-containing / sparkle pairs use the spd Dual2 path (a,b)=(u,v);
@@ -992,6 +1001,7 @@ fn analytic_hessian_core(
         let limits = CphfLimits::molecular(options);
         let mut b0 = 0;
         while b0 < ndof {
+            crate::interrupt::check()?;
             let b1 = (b0 + chunk).min(ndof);
             let uov_chunk: Vec<Matrix> = (b0..b1)
                 .into_par_iter()
@@ -1115,10 +1125,12 @@ pub(crate) fn skeleton_fock_ov(
         .num_threads(workers)
         .build()
         .map_err(|e| crate::error::Pm6Error::InvalidInput(format!("rayon pool: {e}")))?;
+    let stop = crate::interrupt::Token::current();
     let per_atom: Vec<Result<[Matrix; 3]>> = pool.install(|| {
         (0..nat)
             .into_par_iter()
             .map(|c| -> Result<[Matrix; 3]> {
+                stop.check()?;
                 let mut fmat = [
                     Matrix::zeros(nao, nao),
                     Matrix::zeros(nao, nao),
@@ -1289,6 +1301,11 @@ pub(crate) fn orbital_hessian_lowest(
     settings: &crate::stability::StabilityOptions,
 ) -> Result<crate::stability::Stability> {
     let basis = crate::basis::Basis::build(molecule, params)?;
+    if scf.density.rows != basis.nao {
+        return Err(crate::error::Pm6Error::InvalidInput(
+            "the SCF result is not one of this molecule".to_string(),
+        ));
+    }
     let core = crate::hamiltonian::build_core_with_field(
         molecule,
         &basis,
@@ -1443,6 +1460,11 @@ pub(crate) fn orbital_hessian_lowest_triplet(
         ));
     }
     let basis = crate::basis::Basis::build(molecule, params)?;
+    if scf.density.rows != basis.nao {
+        return Err(crate::error::Pm6Error::InvalidInput(
+            "the SCF result is not one of this molecule".to_string(),
+        ));
+    }
     let core = crate::hamiltonian::build_core_with_field(
         molecule,
         &basis,
@@ -2200,7 +2222,8 @@ fn analytic_hessian_uhf(
     let (eps_a, ca) = symmetric_eigen(&fa)?;
     let (eps_b, cb) = symmetric_eigen(&fb)?;
     let n_alpha = scf.n_occ;
-    let n_beta = scf.n_occ - (options.multiplicity - 1);
+    let (_, multiplicity) = crate::scf::charge_and_multiplicity(molecule, options)?;
+    let n_beta = scf.n_occ - (multiplicity - 1);
 
     // 1) Skeleton (fixed-density) second derivative — spin-resolved exchange.
     let mut hess = Matrix::zeros(ndof, ndof);
@@ -2214,11 +2237,13 @@ fn analytic_hessian_uhf(
     let pairs: Vec<(usize, usize)> = (0..nat)
         .flat_map(|u| ((u + 1)..nat).map(move |v| (u, v)))
         .collect();
+    let stop = crate::interrupt::Token::current();
     let blocks: Vec<Result<(usize, usize, [[f64; 3]; 3])>> = {
         use rayon::prelude::*;
         pairs
             .par_iter()
             .map(|&(u, v)| -> Result<(usize, usize, [[f64; 3]; 3])> {
+                stop.check()?;
                 let eu = params.element(molecule.atoms[u].z)?;
                 let ev = params.element(molecule.atoms[v].z)?;
                 let (a, b) = if eu.has_p() || !ev.has_p() {
@@ -2338,6 +2363,7 @@ fn analytic_hessian_uhf(
         let limits = CphfLimits::molecular(options);
         let mut b0 = 0;
         while b0 < ndof {
+            crate::interrupt::check()?;
             let b1 = (b0 + chunk).min(ndof);
             let uov_chunk: Vec<(Matrix, Matrix)> = (b0..b1)
                 .into_par_iter()
@@ -2411,10 +2437,12 @@ pub(crate) fn skeleton_fock_ov_spin(
         .num_threads(workers)
         .build()
         .map_err(|e| crate::error::Pm6Error::InvalidInput(format!("rayon pool: {e}")))?;
+    let stop = crate::interrupt::Token::current();
     let per_atom: Vec<Result<[(Matrix, Matrix); 3]>> = pool.install(|| {
         (0..nat)
             .into_par_iter()
             .map(|c| -> Result<[(Matrix, Matrix); 3]> {
+                stop.check()?;
                 let mut fa = [
                     Matrix::zeros(nao, nao),
                     Matrix::zeros(nao, nao),

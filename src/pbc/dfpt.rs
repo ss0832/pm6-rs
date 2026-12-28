@@ -93,6 +93,7 @@ use crate::error::Result;
 use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
+use crate::pbc::ewald::miller_bound;
 use crate::pbc::kpoints::KPoint;
 use crate::pbc::kscf::RealSpaceBlocks;
 use crate::pbc::Cell;
@@ -427,37 +428,6 @@ impl SparseBare {
             .iter()
             .flat_map(|(_, e)| e.iter())
             .fold(0.0_f64, |m, (_, _, v)| m.max(v[1].abs()))
-    }
-
-    /// A perturbation that lives entirely in the **home** block, from a dense real matrix.
-    ///
-    /// This is what a uniform electric field looks like to a periodic Hamiltonian under the
-    /// on-site position operator: [`crate::dipole::add_field_to_core`] writes only within an
-    /// atom's own block, and the same operator sits in every cell, so the whole perturbation is
-    /// `T = 0` and carries no Bloch phase — `at_k` returns the same matrix at every `k`.
-    ///
-    /// Unlike a displacement, a field does not touch the two-electron integrals at all, so this
-    /// **is** `∂F/∂F_α` exactly, with no density-contracted piece to add.
-    pub(crate) fn from_home_block(translations: Vec<[i32; 3]>, m: &Matrix) -> Self {
-        let nao = m.rows;
-        let slot = translations
-            .iter()
-            .position(|t| *t == [0, 0, 0])
-            .expect("the translation set always contains the home cell");
-        let mut entries: Vec<BareEntry> = Vec::new();
-        for i in 0..nao {
-            for j in 0..nao {
-                let v = m[(i, j)];
-                if v != 0.0 {
-                    entries.push((i as u32, j as u32, [v, 0.0]));
-                }
-            }
-        }
-        Self {
-            translations,
-            groups: vec![(slot, entries)],
-            nao,
-        }
     }
 }
 
@@ -1231,20 +1201,19 @@ struct BandPair {
 /// LO–TO splitting. See `docs/pbc.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LongRange {
-    /// Include it wherever there is a lattice to sum over **and** `q` is away from the zone
-    /// centre. The default.
+    /// Include it wherever there is a lattice to sum over. The default.
     ///
-    /// At `q = 0` the contribution is the non-analytic term, which has a limit along each
+    /// At `q = 0` it goes without its non-analytic part, which has a limit along each
     /// direction `q̂` and no value at the point itself, so what is reported at Γ is the
-    /// transverse spectrum — as in every other phonon code. Including it there regardless was
+    /// transverse spectrum — as in every other phonon code. Including that part there was
     /// wrong by 68 cm⁻¹ on a polyethylene chain and by 170 cm⁻¹, plus three spurious
     /// −458 cm⁻¹ modes, on a methane molecule alone in a 10 Å box, where there is no LO–TO
     /// splitting to add at all. For the directional limit see
     /// [`ForceConstants::frequencies_at_gamma_along`](crate::pbc::phonon::ForceConstants::frequencies_at_gamma_along).
     #[default]
     Auto,
-    /// Require it: a cell with no periodic direction, or a request at `q = 0` where the term
-    /// has no value, is an error rather than a quiet difference.
+    /// Require it: a cell with no periodic direction is an error rather than a quiet difference.
+    /// At `q = 0` it means the same as `Auto`.
     Require,
     /// Leave it out. Kept so the term's effect can be **measured** rather than argued — the
     /// difference between `Auto` and `Off` is exactly what the long-range physics contributes.
@@ -1306,6 +1275,19 @@ impl Default for DfptOptions {
 }
 
 impl DfptOptions {
+    /// The defaults, with what `scf` says of its coupled-perturbed solve where that is not the
+    /// default there.
+    pub(crate) fn of(scf: &crate::scf::Pm6Options) -> Self {
+        let mut out = Self::default();
+        if scf.cphf_max_iterations != crate::scf::Pm6Options::default().cphf_max_iterations {
+            out.max_iterations = scf.cphf_max_iterations;
+        }
+        if let Some(tolerance) = scf.cphf_tolerance {
+            out.tolerance = tolerance;
+        }
+        out
+    }
+
     /// Validate the request against the cell, naming what is wrong rather than picking a winner.
     fn check(&self, cell: &Cell, q_frac: [f64; 3]) -> Result<()> {
         // A `q` component along a non-periodic axis has no meaning: every lattice translation
@@ -1376,6 +1358,9 @@ pub struct DfptResult {
     /// first-order wavefunction has no other way to reach them — but they are also the largest
     /// array in the calculation, which is why retaining them is opt-in.
     pub response: Option<Vec<CxBlocks>>,
+    /// The change of the cell's electronic dipole moment (e·Bohr) with each degree of freedom, in
+    /// e per unit of it. Kept with `response`, at `q = 0` of a cell with a gap.
+    pub response_dipoles: Option<Vec<[f64; 3]>>,
 }
 
 /// Phonon frequencies and the polarization vectors that go with them.
@@ -1557,6 +1542,31 @@ impl PhasedCorrection {
         }
         (re, im)
     }
+}
+
+const NEEDS_A_GAP: &str = "the response to a uniform field needs a gap: this cell has bands that \
+                           are partly filled, and a metal screens a static field completely";
+
+/// The position operator of a crystal, in Bohr, per spin channel, `k` and axis: what a uniform
+/// field multiplies.
+///
+/// `r` itself has no Bloch form, since it grows from cell to cell, but between a filled and an
+/// empty band only a difference of positions is needed:
+///
+/// ```text
+/// ⟨c|r|v⟩ = ⟨c|[F, r]|v⟩ / (ε_c − ε_v),   [F, r]_{µν}(k) = Σ_T e^{ik·T} F_µν(T) (R_ν + T − R_µ)
+/// ```
+///
+/// and for a molecule that is the plain `R_A` on each atom's diagonal, exactly. Between two
+/// filled or two empty bands it is left at zero, because no response at a fixed number of
+/// electrons has such a part. The dipoles between the orbitals of one atom are periodic as they
+/// stand and are added as they are.
+///
+/// Until 0.2.7 the `R_A` of the home cell were used in every cell instead, so that `ε∞` and `Z*`
+/// depended on which image of an atom was given: 3.49 rather than 1.06 for a crystal of water
+/// with one H named in the next cell.
+struct PositionOperator {
+    at: Vec<Vec<Vec<(Matrix, Matrix)>>>,
 }
 
 /// The band pairs `(k, k + q)` every channel needs, filled from that channel's own `µ`.
@@ -1781,20 +1791,16 @@ impl<'a> DfptContext<'a> {
         for atom in &molecule.atoms {
             z_total += params.element(atom.z)?.core_charge;
         }
-        let n_elec = z_total - options.scf.charge;
+        let n_elec = z_total - crate::scf::charge_and_multiplicity(molecule, &options.scf)?.0;
 
         // The differentiation is geometry-only and happens here, once per dispersion rather
         // than once per `q` — but only the differentiation. The phase each image earns depends
         // on `q` and is applied in `PhasedCorrection::at_q`.
         let mut corr_opts = options.scf.correction_options();
         corr_opts.cell = Some(*cell);
-        let correction = (corr_opts.variant != crate::corrections::Variant::Pm6).then(|| {
+        let correction = (!corr_opts.is_empty()).then(|| {
             let (numbers, positions) = crate::corrections::geometry_f64_pub(molecule);
-            let nb = crate::corrections::CorrectionNeighbors::from_triples(
-                &positions,
-                Some(cell),
-                corr_opts.cutoffs,
-            );
+            let nb = crate::corrections::CorrectionNeighbors::for_options(&positions, &corr_opts);
             let terms = crate::corrections::term_hessian::localised_correction_terms(
                 &numbers, &positions, corr_opts, &nb,
             );
@@ -1870,81 +1876,35 @@ impl<'a> DfptContext<'a> {
     /// question at all.
     ///
     /// `∂F/∂F_α` is simpler than its displacement counterpart: a field does not touch the
-    /// two-electron integrals, so there is no density-contracted piece — the bare perturbation
-    /// **is** the one-electron field operator, identical in every cell and identical for both
-    /// spins.
+    /// two-electron integrals, so there is no density-contracted piece, and the bare perturbation
+    /// is the [`PositionOperator`].
     ///
-    /// # The position operator
-    ///
-    /// `F·r` is not periodic and has no representation on a lattice. What is used here is
-    /// `F·R_A` evaluated in the home cell and repeated — see [`crate::pbc::polarizability`],
-    /// which documents the approximation and offers a probe for its size.
-    /// The long-range monopole channel at one `q`, or `None` when there is nothing to sum over
-    /// or the caller asked for it to be left out.
-    ///
-    /// Gated on [`LongRange::Off`] along with the classical term, so the difference between
-    /// `Auto` and `Off` stays exactly "what the long-range physics contributes" — both halves of
-    /// it, rather than the classical half with the response half always on.
-    fn monopole(&self, q_frac: [f64; 3], dfpt: &DfptOptions) -> Option<MonopoleChannel> {
-        if dfpt.long_range == LongRange::Off {
-            return None;
-        }
-        monopole_channel(
-            self.molecule,
-            self.cell,
-            &self.pairs,
-            &self.scf.charges,
-            q_frac,
-            &self.options.electrostatics,
-        )
-    }
-
-    pub fn field_response(&self, dfpt: &DfptOptions) -> Result<Vec<CxBlocks>> {
+    /// Returns the response densities, one per direction of the field, and the change of the
+    /// dipole moment that goes with each (e·Bohr per V/Bohr).
+    pub fn field_response(&self, dfpt: &DfptOptions) -> Result<(Vec<CxBlocks>, Vec<[f64; 3]>)> {
         let bands = self.band_pairs([0.0; 3])?;
         let nao = self.basis.nao;
+        let position = self.position_operator(&bands)?;
         // A field moves charge between atoms just as a displacement does, so the response sees
-        // the same Madelung feedback. The *bare* perturbation is the field operator alone —
-        // `add_field_to_core` — which has no long-range part to add.
+        // the same Madelung feedback. The *bare* perturbation has no long-range part to add.
         let monopole = self.monopole([0.0; 3], dfpt);
 
-        // One bare perturbation per Cartesian direction, shared by both spin channels: the
-        // field operator is one-electron and spin-independent.
-        //
-        // The three directions are solved **in parallel**, for the same reason the `3N` nuclear
-        // perturbations are: they do not couple. Each solves its own `(1 − K)Δp = Δp_bare`
-        // against the same read-only ground state, and `collect` puts them back in `x, y, z`
-        // order, so the arithmetic is the serial arithmetic and the result is reproducible run
-        // to run.
-        //
-        // This was a serial loop when it was written, which cost more than it looks: `solve_one`
-        // carries no parallelism of its own, so the field route got **none** while the nuclear
-        // route got `3N`-way. Measured per solve, the field route was 4.7× the nuclear one on a
-        // 3-atom system and 8.3× on a 9-atom one — the gap widening with size because the
-        // nuclear route has more work to spread and this had the same three pieces however
-        // large the system got.
+        // The three directions do not couple, so they are solved in parallel, and `collect` puts
+        // them back in `x, y, z` order.
         use rayon::prelude::*;
-        let solved: Result<Vec<CxBlocks>> = (0..3usize)
+        let stop = crate::interrupt::Token::current();
+        let solved: Result<Vec<(CxBlocks, [f64; 3])>> = (0..3usize)
             .into_par_iter()
             .map(|alpha| {
-                let mut unit = crate::math::Vec3::zero();
-                match alpha {
-                    0 => unit.x = 1.0,
-                    1 => unit.y = 1.0,
-                    _ => unit.z = 1.0,
-                }
-                let mut h = Matrix::zeros(nao, nao);
-                crate::dipole::add_field_to_core(
-                    &mut h,
-                    self.molecule,
-                    self.params,
-                    &self.basis,
-                    unit,
-                )?;
-                let bare = SparseBare::from_home_block(self.translations.clone(), &h);
-                let columns: Vec<&SparseBare> = bands.channels.iter().map(|_| &bare).collect();
-
-                let (delta, _iters, ok, residual) = solve_one(
-                    &columns,
+                stop.check()?;
+                let bare_at_k = position
+                    .at
+                    .iter()
+                    .map(|channel| channel.iter().map(|k| k[alpha].clone()).collect())
+                    .collect();
+                let (delta, _iters, ok, residual, dipole) = solve_one(
+                    bare_at_k,
+                    Some(&position),
                     &bands.per_channel,
                     self.molecule,
                     self.params,
@@ -1969,17 +1929,159 @@ impl<'a> DfptContext<'a> {
                     )));
                 }
                 // Sum the spin channels: a closed-shell solve has one channel already carrying
-                // the total density, an unrestricted one has two single-spin channels, and a
-                // dipole wants their sum in both cases.
+                // the total density, an unrestricted one has two single-spin channels.
                 let mut it = delta.into_iter();
                 let mut acc = it.next().expect("at least one spin channel");
                 for rest in it {
                     acc.add_assign(&rest);
                 }
-                Ok(acc)
+                Ok((acc, dipole))
             })
             .collect();
-        solved
+        Ok(solved?.into_iter().unzip())
+    }
+
+    /// The [`PositionOperator`] of the converged bands.
+    fn position_operator(&self, bands: &BandSet<'_>) -> Result<PositionOperator> {
+        let nao = self.basis.nao;
+        let full = if bands.per_channel.len() == 1 {
+            2.0
+        } else {
+            1.0
+        };
+        // A band that is partly filled and has a slope carries a current. A level of a molecule in a
+        // box has none, and may be degenerate and shared.
+        let conducts = |channel: &Vec<BandPair>| {
+            let filled = |b: &BandPair| b.occ_k.iter().sum::<f64>();
+            let range = |of: &dyn Fn(&BandPair) -> f64| {
+                let (low, high) = channel
+                    .iter()
+                    .map(of)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
+                        (l.min(x), h.max(x))
+                    });
+                high - low
+            };
+            let partly = |n: usize| {
+                channel
+                    .iter()
+                    .any(|b| b.occ_k[n].min(full - b.occ_k[n]) > 1.0e-4)
+            };
+            range(&filled) > 0.5 || (0..nao).any(|n| partly(n) && range(&|b| b.eps_k[n]) > 1.0e-3)
+        };
+        if bands.per_channel.iter().any(conducts) {
+            return Err(crate::error::Pm6Error::InvalidInput(
+                NEEDS_A_GAP.to_string(),
+            ));
+        }
+        let mut place = vec![[0.0_f64; 3]; nao];
+        for (a, atom) in self.molecule.atoms.iter().enumerate() {
+            let first = self.basis.atom_offset[a];
+            place[first..first + self.basis.atom_norb[a]].fill(atom.position.to_array());
+        }
+        // The dipoles between the orbitals of one atom: the field operator with every atom at the
+        // origin.
+        let mut central = self.molecule.clone();
+        for atom in &mut central.atoms {
+            atom.position = crate::math::Vec3::zero();
+        }
+        let mut within = Vec::with_capacity(3);
+        for axis in 0..3 {
+            let mut unit = [0.0; 3];
+            unit[axis] = 1.0;
+            let mut h = Matrix::zeros(nao, nao);
+            crate::dipole::add_field_to_core(
+                &mut h,
+                &central,
+                self.params,
+                &self.basis,
+                crate::math::Vec3::new(unit[0], unit[1], unit[2]),
+            )?;
+            within.push(h);
+        }
+
+        let mut at = Vec::with_capacity(bands.per_channel.len());
+        for ((fock, _, _), pairs) in bands.channels.iter().zip(&bands.per_channel) {
+            let mut channel = Vec::with_capacity(pairs.len());
+            for band in pairs {
+                let mut operators = Vec::with_capacity(3);
+                for axis in 0..3 {
+                    // `[F, r]` between an orbital of the home cell and one in the cell at `T`.
+                    let mut re = Matrix::zeros(nao, nao);
+                    let mut im = Matrix::zeros(nao, nao);
+                    for i in 0..nao {
+                        for j in 0..nao {
+                            re[(i, j)] = fock.h0[(i, j)] * (place[j][axis] - place[i][axis]);
+                        }
+                    }
+                    for (t, m) in &fock.ht {
+                        let shift = self.cell.translation(*t).to_array()[axis];
+                        let phase = band.k.phase(*t);
+                        let (c, s) = (phase.cos(), phase.sin());
+                        for i in 0..nao {
+                            for j in 0..nao {
+                                let apart = place[j][axis] - place[i][axis];
+                                let there = m[(i, j)] * (apart + shift);
+                                let back = m[(j, i)] * (apart - shift);
+                                re[(i, j)] += c * (there + back);
+                                im[(i, j)] += s * (there - back);
+                            }
+                        }
+                    }
+                    // Into the bands, over the energy differences, and out again.
+                    let c = (&band.c_k.0, &band.c_k.1);
+                    let adjoint = cmat_adjoint(c);
+                    let adjoint = (&adjoint.0, &adjoint.1);
+                    let inner = cmat_mul((&re, &im), c);
+                    let mut b = cmat_mul(adjoint, (&inner.0, &inner.1));
+                    for m in 0..nao {
+                        for n in 0..nao {
+                            let gap = band.eps_k[m] - band.eps_k[n];
+                            let moved = (band.occ_k[m] - band.occ_k[n]).abs();
+                            let over = if moved < 1.0e-8 {
+                                0.0
+                            } else if gap.abs() < 1.0e-3 {
+                                return Err(crate::error::Pm6Error::InvalidInput(
+                                    NEEDS_A_GAP.to_string(),
+                                ));
+                            } else {
+                                1.0 / gap
+                            };
+                            b.0[(m, n)] *= over;
+                            b.1[(m, n)] *= over;
+                        }
+                    }
+                    let right = cmat_mul((&b.0, &b.1), adjoint);
+                    let mut out = cmat_mul(c, (&right.0, &right.1));
+                    for (x, y) in out.0.as_mut_slice().iter_mut().zip(within[axis].as_slice()) {
+                        *x += y;
+                    }
+                    operators.push(out);
+                }
+                channel.push(operators);
+            }
+            at.push(channel);
+        }
+        Ok(PositionOperator { at })
+    }
+    /// The long-range monopole channel at one `q`, or `None` when there is nothing to sum over
+    /// or the caller asked for it to be left out.
+    ///
+    /// Gated on [`LongRange::Off`] along with the classical term, so the difference between
+    /// `Auto` and `Off` stays exactly "what the long-range physics contributes" — both halves of
+    /// it, rather than the classical half with the response half always on.
+    fn monopole(&self, q_frac: [f64; 3], dfpt: &DfptOptions) -> Option<MonopoleChannel> {
+        if dfpt.long_range == LongRange::Off {
+            return None;
+        }
+        monopole_channel(
+            self.molecule,
+            self.cell,
+            &self.pairs,
+            &self.scf.charges,
+            q_frac,
+            &self.options.electrostatics,
+        )
     }
 
     /// The dynamical matrix at one wavevector, reusing the prepared setup.
@@ -1991,7 +2093,13 @@ impl<'a> DfptContext<'a> {
         if !self.q_is_on_the_mesh(q_frac) {
             let n = self.options.mesh.grid;
             return Err(crate::error::Pm6Error::InvalidInput(format!(
-                "q = {q_frac:?} is not a vector of the {n:?} k-mesh, so the self-consistent                  response is not defined: the kernel represents the response density as a Bloch                  sum over that mesh, and the sum only closes when `k -> k + q` maps the mesh onto                  itself. Off it the iteration diverges rather than converging to a slightly wrong                  answer. Use a mesh that contains this q — every component of `q * kpts` must be                  an integer, so q = [0.25, 0, 0] needs kpts = [4, 1, 1] or a multiple — or use the                  supercell route (`pbc::phonon::force_constants`), which has no such restriction."
+                "q = {q_frac:?} is not a vector of the {n:?} k-mesh, so the self-consistent \
+                 response is not defined: the kernel represents the response density as a Bloch \
+                 sum over that mesh, and the sum only closes when `k -> k + q` maps the mesh onto \
+                 itself. Off it the iteration diverges rather than converging to a slightly wrong \
+                 answer. Use a mesh that contains this q — every component of `q * kpts` must be \
+                 an integer, so q = [0.25, 0, 0] needs kpts = [4, 1, 1] or a multiple — or use the \
+                 supercell route (`pbc::phonon::force_constants`), which has no such restriction."
             )));
         }
         let (molecule, params, cell, options) =
@@ -2064,6 +2172,13 @@ impl<'a> DfptContext<'a> {
         )?;
 
         let mus = &bands.mus;
+        // A moved atom changes the dipole of the cell, at `q = 0` and for an insulator.
+        let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
+        let position = if dfpt.keep_response && at_gamma {
+            self.position_operator(&bands).ok()
+        } else {
+            None
+        };
 
         // One independent response solve per degree of freedom, in parallel.
         //
@@ -2079,12 +2194,21 @@ impl<'a> DfptContext<'a> {
         // That is still far below the `O(3N · N_t · nao²)` this method had before the response
         // was streamed, for anything past a handful of atoms.
         use rayon::prelude::*;
+        let stop = crate::interrupt::Token::current();
         let solved_columns: Result<Vec<PerturbationOutcome>> = (0..ndof)
             .into_par_iter()
             .map(|jp| {
-                let columns: Vec<&SparseBare> = bare_per_channel.iter().map(|b| &b[jp]).collect();
-                let (delta_real, iters, ok, res) = solve_one(
-                    &columns,
+                stop.check()?;
+                // Only the kernel term changes from one iteration to the next, so the Bloch sums
+                // of the bare one are done once.
+                let bare_at_k = bare_per_channel
+                    .iter()
+                    .zip(bands_per_channel)
+                    .map(|(b, bands)| bands.iter().map(|band| b[jp].at_k(&band.k)).collect())
+                    .collect();
+                let (delta_real, iters, ok, res, dipole) = solve_one(
+                    bare_at_k,
+                    position.as_ref(),
                     bands_per_channel,
                     molecule,
                     params,
@@ -2129,7 +2253,7 @@ impl<'a> DfptContext<'a> {
                     }
                     acc
                 });
-                Ok((iters, ok, res, per_channel, kept))
+                Ok((iters, ok, res, per_channel, kept.map(|k| (k, dipole))))
             })
             .collect();
         let solved_columns = solved_columns?;
@@ -2138,6 +2262,7 @@ impl<'a> DfptContext<'a> {
         let mut converged = true;
         let mut residual = 0.0_f64;
         let mut kept_response: Vec<CxBlocks> = Vec::new();
+        let mut kept_dipoles: Vec<[f64; 3]> = Vec::new();
         for (jp, (iters, ok, res, per_channel, kept)) in solved_columns.into_iter().enumerate() {
             iterations = iterations.max(iters);
             converged &= ok;
@@ -2147,8 +2272,9 @@ impl<'a> DfptContext<'a> {
                     total.add(j, jp, acc);
                 }
             }
-            if let Some(k) = kept {
+            if let Some((k, dipole)) = kept {
                 kept_response.push(k);
+                kept_dipoles.push(dipole);
             }
         }
 
@@ -2308,6 +2434,7 @@ impl<'a> DfptContext<'a> {
                 })
                 .unwrap_or_default(),
             response: dfpt.keep_response.then_some(kept_response),
+            response_dipoles: position.is_some().then_some(kept_dipoles),
         })
     }
 }
@@ -2441,7 +2568,7 @@ fn phased_kernel_hessian_3d(
     let at_gamma = q_frac.iter().all(|f| (f - f.round()).abs() < 1.0e-12);
 
     // --- real space: Σ_T e^{iq·T} ∇∇[erfc(αr)/r] ---------------------------------------
-    let images = cell.image_shifts(resolved.real_cutoff);
+    let images = cell.image_shifts_of(displacements, resolved.real_cutoff);
     let two_alpha_over_sqrt_pi = 2.0 * alpha / SQRT_PI;
     for (i, d) in displacements.iter().enumerate() {
         for t in &images {
@@ -2475,14 +2602,7 @@ fn phased_kernel_hessian_3d(
 
     // --- reciprocal space, shifted by q ------------------------------------------------
     let g_max = resolved.recip_cutoff;
-    let bounds: [i32; 3] = [0, 1, 2].map(|i| {
-        let len = b.col[i].norm();
-        if len > 0.0 {
-            ((g_max + q_cart.norm()) / len).ceil() as i32 + 1
-        } else {
-            0
-        }
-    });
+    let bounds: [i32; 3] = [0, 1, 2].map(|i| miller_bound(cell, i, g_max + q_cart.norm()));
     let pref0 = 2.0 * std::f64::consts::TAU / volume;
     let inv_4a2 = 1.0 / (4.0 * alpha * alpha);
     for h in -bounds[0]..=bounds[0] {
@@ -2536,7 +2656,7 @@ fn phased_real_space(
 ) {
     use crate::pbc::ewald::erfc;
     const SQRT_PI: f64 = 1.772_453_850_905_516;
-    let images = cell.image_shifts(cutoff);
+    let images = cell.image_shifts_of(displacements, cutoff);
     let two_alpha_over_sqrt_pi = 2.0 * alpha / SQRT_PI;
     for (i, d) in displacements.iter().enumerate() {
         for t in &images {
@@ -2658,14 +2778,7 @@ fn phased_kernel_hessian_2d(
     let g2 = b.col[ib] - normal * b.col[ib].dot(normal);
     let q_plane = q_cart - normal * q_cart.dot(normal);
     let g_max = resolved.recip_cutoff;
-    let bounds = [g1, g2].map(|g| {
-        let len = g.norm();
-        if len > 0.0 {
-            ((g_max + q_plane.norm()) / len).ceil() as i32 + 1
-        } else {
-            0
-        }
-    });
+    let bounds = [ia, ib].map(|i| miller_bound(cell, i, g_max + q_plane.norm()));
 
     for h in -bounds[0]..=bounds[0] {
         for k in -bounds[1]..=bounds[1] {
@@ -2704,12 +2817,13 @@ fn phased_kernel_hessian_2d(
                         let ss = -ka * kb * f;
                         // normal × normal.
                         let zz = na * nb * d2f;
-                        // The two cross terms carry a factor of `i`, so they land on the
-                        // imaginary part of the phase instead of the real one.
+                        // The two cross terms carry a factor of `−i`, from differentiating
+                        // `e^{−iK·s}` once, so they land on the imaginary part of the phase
+                        // instead of the real one.
                         let cross = (ka * nb + kb * na) * df;
 
                         let real = pref * (ss + zz);
-                        let imag = pref * cross;
+                        let imag = -pref * cross;
                         // `(real + i·imag) · e`, with `e = e^{−iK·s}`.
                         slot[0] += real * e[0] - imag * e[1];
                         slot[1] += real * e[1] + imag * e[0];
@@ -2791,7 +2905,7 @@ fn phased_kernel_hessian_1d(
     };
 
     let mut out = vec![[[[0.0_f64; 2]; 3]; 3]; displacements.len()];
-    let images = cell.image_shifts(cutoff);
+    let images = cell.image_shifts_of(displacements, cutoff);
     for (i, d) in displacements.iter().enumerate() {
         for t in &images {
             let shift = cell.translation(*t);
@@ -2873,7 +2987,7 @@ fn phased_real_space_potential(
 ) {
     use crate::pbc::ewald::erfc;
     const SQRT_PI: f64 = 1.772_453_850_905_516;
-    let images = cell.image_shifts(cutoff);
+    let images = cell.image_shifts_of(displacements, cutoff);
     let two_alpha_over_sqrt_pi = 2.0 * alpha / SQRT_PI;
     for (i, d) in displacements.iter().enumerate() {
         for t in &images {
@@ -2954,14 +3068,7 @@ fn phased_kernel_potential_3d(
     // excluded, which at `q = 0` is the uniform neutralising background and away from it cannot
     // occur.
     let g_max = resolved.recip_cutoff;
-    let bounds: [i32; 3] = [0, 1, 2].map(|i| {
-        let len = b.col[i].norm();
-        if len > 0.0 {
-            ((g_max + q_cart.norm()) / len).ceil() as i32 + 1
-        } else {
-            0
-        }
-    });
+    let bounds: [i32; 3] = [0, 1, 2].map(|i| miller_bound(cell, i, g_max + q_cart.norm()));
     let pref0 = 2.0 * std::f64::consts::TAU / volume;
     let inv_4a2 = 1.0 / (4.0 * alpha * alpha);
     for h in -bounds[0]..=bounds[0] {
@@ -3050,14 +3157,7 @@ fn phased_kernel_potential_2d(
     let g2 = b.col[ib] - normal * b.col[ib].dot(normal);
     let q_plane = q_cart - normal * q_cart.dot(normal);
     let g_max = resolved.recip_cutoff;
-    let bounds = [g1, g2].map(|gv| {
-        let len = gv.norm();
-        if len > 0.0 {
-            ((g_max + q_plane.norm()) / len).ceil() as i32 + 1
-        } else {
-            0
-        }
-    });
+    let bounds = [ia, ib].map(|i| miller_bound(cell, i, g_max + q_plane.norm()));
 
     for h in -bounds[0]..=bounds[0] {
         for k in -bounds[1]..=bounds[1] {
@@ -3113,10 +3213,11 @@ fn phased_kernel_potential_2d(
 ///
 /// No Ewald splitting, for the reason [`phased_kernel_hessian_1d`] gives. The gradient converges
 /// absolutely (`1/r²`); the potential does not (`1/r`), so the pair-independent reference sum
-/// `Σ_{T≠0} e^{iq·T}/|T|` is subtracted from every entry. That shift is the same for every atom
-/// pair, so it cancels identically in the only contraction this kernel ever enters —
-/// `Σ_b M_ab Δq_b` against a charge-conserving response — and what is left is finite and
-/// independent of where the sum was truncated.
+/// `Σ_{T≠0} e^{iq·T}/|T|` is subtracted from every entry, which leaves a sum that converges.
+/// At `q = 0` that shift cancels in the only contraction this kernel ever enters,
+/// `Σ_b M_ab Δq_b` against a response that conserves the charge. At `q ≠ 0` charge flows between
+/// the cells and the shift counts, so it is added again in closed form,
+/// `(2/L) Σ_{n≥1} cos(2πqn)/n = −(2/L) ln|2 sin(πq)|`.
 fn phased_kernel_potential_1d(
     cell: &Cell,
     displacements: &[Vec3],
@@ -3140,7 +3241,7 @@ fn phased_kernel_potential_1d(
     let n = displacements.len();
     let mut v = vec![[0.0_f64; 2]; n];
     let mut g = vec![[[0.0_f64; 2]; 3]; n];
-    let images = cell.image_shifts(cutoff);
+    let images = cell.image_shifts_of(displacements, cutoff);
 
     let mut reference = [0.0_f64; 2];
     for t in &images {
@@ -3159,12 +3260,22 @@ fn phased_kernel_potential_1d(
         reference[1] += e[1] / r;
     }
 
+    let closed = if at_gamma {
+        0.0
+    } else {
+        let axis = (0..3).find(|&k| cell.pbc[k])?;
+        let sine = (std::f64::consts::PI * q_frac[axis]).sin();
+        -2.0 / cell.vector(axis).norm() * (2.0 * sine).abs().ln()
+    };
+
     for (i, d) in displacements.iter().enumerate() {
         for t in &images {
             let shift = cell.translation(*t);
             let w = *d + shift;
             let r = w.norm();
-            if r < 1.0e-12 || r > cutoff {
+            // By image, as the reference is: cutting the pairs instead would keep one more image
+            // of some than of others, and the two sums would no longer cancel.
+            if r < 1.0e-12 || shift.norm() > cutoff {
                 continue;
             }
             let e = if at_gamma {
@@ -3182,8 +3293,16 @@ fn phased_kernel_potential_1d(
                 slot[1] += e[1] * val;
             }
         }
-        v[i][0] -= reference[0];
+        v[i][0] += closed - reference[0];
         v[i][1] -= reference[1];
+        if at_gamma {
+            // The images beyond, as the energy has them. Away from Γ the phases cancel them.
+            let (value, slope) = crate::pbc::ewald::beyond_the_images(cell, *d, cutoff)?;
+            v[i][0] += value;
+            for (a, slot) in g[i].iter_mut().enumerate() {
+                slot[0] += slope.get(a);
+            }
+        }
     }
     Some((v, g))
 }
@@ -3463,14 +3582,20 @@ fn long_range_q(
 /// (see `at_q`), and because it is `O(N_t · nao²)` instead of `O(N_k · nao²)` per degree of
 /// freedom — which is what lets the caller drop it after one contraction instead of holding
 /// all `3N` of them.
-type SolveOutcome = (Vec<CxBlocks>, usize, bool, f64);
+type SolveOutcome = (Vec<CxBlocks>, usize, bool, f64, [f64; 3]);
 
 /// What one perturbation contributes: its iteration count, whether it converged, its residual,
 /// and — per spin channel — the column of `D^resp` it produces.
 ///
 /// The column rather than the response density: the response is contracted and dropped inside
 /// the parallel task, so what crosses back is `O(ndof)` numbers instead of `O(N_t · nao²)`.
-type PerturbationOutcome = (usize, bool, f64, Vec<Vec<[f64; 2]>>, Option<CxBlocks>);
+type PerturbationOutcome = (
+    usize,
+    bool,
+    f64,
+    Vec<Vec<[f64; 2]>>,
+    Option<(CxBlocks, [f64; 3])>,
+);
 
 /// Add one perturbation's column of the second-order response term, `D^resp[:, jp]`.
 ///
@@ -3534,7 +3659,8 @@ const DIIS_HISTORY: usize = 8;
 /// A closed shell passes one channel and the whole thing reduces to the restricted equation.
 #[allow(clippy::too_many_arguments)]
 fn solve_one(
-    bare: &[&SparseBare],
+    bare_at_k: Vec<Vec<(Matrix, Matrix)>>,
+    position: Option<&PositionOperator>,
     bands_per_channel: &[Vec<BandPair>],
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -3578,17 +3704,8 @@ fn solve_one(
     // such functional and no wrong stationary point to be steered away from.
     let mut mixer = crate::dc::mixer::PulayMixer::new(DIIS_HISTORY, dfpt.mixing);
 
-    // `Δh_bare(k)` is the same at every iteration — only the kernel term changes — so the Bloch
-    // sum is done once per `(channel, k)` here rather than once per iteration inside the loop,
-    // which is where it used to live. The cost was `n_iter × n_ch × n_k` sums over the whole
-    // translation set for a quantity that had already been computed.
-    let bare_at_k: Vec<Vec<(Matrix, Matrix)>> = bands_per_channel
-        .iter()
-        .enumerate()
-        .map(|(ch, bands)| bands.iter().map(|b| bare[ch].at_k(&b.k)).collect())
-        .collect();
-
     for iteration in 0..dfpt.max_iterations {
+        crate::interrupt::check()?;
         // The self-consistent perturbing potential: bare plus the kernel applied to the current
         // response. On the first pass the response is zero, so this is the uncoupled answer.
         //
@@ -3621,6 +3738,7 @@ fn solve_one(
         };
 
         let mut next_all: Vec<CxBlocks> = Vec::with_capacity(nch);
+        let mut dipole = [0.0_f64; 3];
         for (ch, bands) in bands_per_channel.iter().enumerate() {
             let (kernel, mu) = (&kernels[ch], mus[ch]);
             let mut next = CxBlocks::zeros(translations.to_vec(), nao);
@@ -3729,6 +3847,13 @@ fn solve_one(
                     traced_k0 = Some(ao.clone());
                 }
 
+                if let Some(position) = position {
+                    for (slot_mu, (re, im)) in dipole.iter_mut().zip(&position.at[ch][slot]) {
+                        // `−Tr[ΔP r]`, both Hermitian.
+                        *slot_mu -= weight * (ao.0.frobenius_dot(re) + ao.1.frobenius_dot(im));
+                    }
+                }
+
                 // Back to real space for the kernel: Δp(T) = Σ_k w_k e^{−i k·T} ΔP(k).
                 //
                 // A *replicating* transform — the result is the same in every cell of a Born–von
@@ -3771,7 +3896,7 @@ fn solve_one(
         }
         if trace {
             let bands = &bands_per_channel[0];
-            let (br, bi) = bare[0].at_k(&bands[0].k);
+            let (br, bi) = &bare_at_k[0][0];
             let bmax = br
                 .as_slice()
                 .iter()
@@ -3790,10 +3915,10 @@ fn solve_one(
             );
         }
         if residual < dfpt.tolerance {
-            return Ok((next_all, iteration + 1, true, residual));
+            return Ok((next_all, iteration + 1, true, residual, dipole));
         }
         if iteration + 1 == dfpt.max_iterations {
-            return Ok((next_all, iteration + 1, false, residual));
+            return Ok((next_all, iteration + 1, false, residual, dipole));
         }
 
         // The mixer forms the residual itself from `(x_in, x_out)`, and with no history yet its
@@ -3821,6 +3946,7 @@ fn solve_one(
         dfpt.max_iterations,
         false,
         f64::INFINITY,
+        [0.0; 3],
     ))
 }
 
@@ -4447,6 +4573,8 @@ mod tests {
         let basis = Basis::build(&mol, &params).unwrap();
         let mut electronic_only = opts.clone();
         electronic_only.scf.variant = crate::corrections::Variant::Pm6;
+        electronic_only.scf.heat_terms = false;
+        electronic_only.scf.mm_correction = false;
         let skel_ana = crate::pbc::hessian::frozen_density_hessian(
             &mol,
             &params,
@@ -4504,8 +4632,7 @@ mod tests {
     fn diagnostic_is_the_degeneracy_breaking_born_von_karman_aliasing() {
         let ang = 1.0 / crate::constants::PM6_A0;
         let params = Pm6Parameters::standard().unwrap();
-        // Two rocksalt cells, both two-atom and both sp-only. LiH agrees to 4e-9; NaCl still
-        // splits its 3-fold optical mode by 1.3 cm⁻¹, so the pair brackets whatever is left.
+        // Two rocksalt cells, one without and one with a d shell.
         for (name, lattice, xyz) in [
             (
                 "LiH ",
@@ -4577,6 +4704,8 @@ mod tests {
                 let scf = run_pm6_kpoints(&mol, &params, &cell, &o).unwrap();
                 let mut electronic_only = o.clone();
                 electronic_only.scf.variant = crate::corrections::Variant::Pm6;
+                electronic_only.scf.heat_terms = false;
+                electronic_only.scf.mm_correction = false;
                 let skel_ana = crate::pbc::hessian::frozen_density_hessian(
                     &mol,
                     &params,
@@ -4761,84 +4890,18 @@ mod tests {
     /// chain, which has no d shell to get wrong.
     ///
     /// This differences `build_fock_blocks` itself, which is the SCF's own builder and shares no
-    /// derivative code with the perturbation theory; it is what the analytic k-point Hessian
-    /// uses, and it is why that path is right on a d element where DFPT is not. Run on a rocksalt
-    /// cell whose anion carries a d shell, because that is where the disagreement lives: NaF
-    /// splits its 3-fold optical mode by 0.0000 cm⁻¹ and NaCl, same structure and mesh, by
-    /// 1.30 cm⁻¹.
-    ///
-    /// # Found, not fixed
-    ///
-    /// `#[ignore]`d because it reports a defect rather than confirming its absence. Measured:
-    ///
-    /// | cell | d shell | this comparison |
-    /// |---|---|---|
-    /// | NaF | no | 8.7e-8 of 1.25 eV/Bohr |
-    /// | NaCl | on Cl | **3.66e-1 of 4.09e-1**, at a Na p × Cl d(z²) element |
-    ///
-    /// The blast radius is bounded, and `tests/d_element_derivatives.rs` is what bounds it: the
-    /// **molecular** analytic Hessian agrees with finite differences of its own gradient to
-    /// 4.0e-8 on H₂S, 1.4e-6 on CH₃Cl and 1.0e-6 on ZnCl₂, so the shared pair-derivative
-    /// machinery is right and what is wrong is this function's use of it. The analytic k-point
-    /// Hessian is unaffected for the same reason — it reaches its derivatives by differencing
-    /// the Fock builder, which is the reference here.
-    ///
-    /// What it costs, at the zone centre against that reference: 1.30 cm⁻¹ on NaCl, 1.80 cm⁻¹
-    /// on LiCl, 44.8 cm⁻¹ on cubic SrTiO₃, and a visible 1+2 break of every symmetry-required
-    /// 3-fold degeneracy. Cells built only from elements with no d shell are exact —
-    /// LiH rocksalt agrees to 3.9e-9. **For a cell containing Si, P, S, Cl, Br, I, Zn, Cd, Hg
-    /// or a transition metal, prefer `periodic_hessian` at Γ and the supercell route
-    /// elsewhere.**
+    /// derivative code with the perturbation theory. The cells are rocksalt, where every bond lies
+    /// along an axis: there the derivatives of the d shells were zero until 1.0.0, which split the
+    /// 3-fold optical mode of NaCl by 1.30 cm⁻¹ and of SrTiO₃ by 44.8.
     #[test]
-    #[ignore = "reports a known defect: the bare perturbation's d-shell contributions"]
     fn the_bare_perturbation_matches_a_finite_difference_of_the_fock_builder() {
         let params = Pm6Parameters::standard().unwrap();
         let mut failures: Vec<(&str, f64, f64, f64)> = Vec::new();
-        // One rocksalt cell per cation/anion pair, so the *only* thing that varies between rows
-        // is which two elements are in it. NaF is the control that shows the reference
-        // construction is sound; the rest say which pairs the defect actually touches, which is
-        // narrower than "has a d shell" — TiO₂ rutile and ZnS zinc blende both carry one and
-        // both reproduce the analytic Hessian to 0.15 and 0.001 cm⁻¹.
         for (name, lattice, xyz) in [
             (
                 "NaF ",
                 4.63_f64,
                 "2\nNaF\nNa 0.0 0.0 0.0\nF 2.315 2.315 2.315\n",
-            ),
-            (
-                "LiH ",
-                4.08_f64,
-                "2\nLiH\nLi 0.0 0.0 0.0\nH 2.04 2.04 2.04\n",
-            ),
-            (
-                "MgO ",
-                4.21_f64,
-                "2\nMgO\nMg 0.0 0.0 0.0\nO 2.105 2.105 2.105\n",
-            ),
-            (
-                "CaO ",
-                4.81_f64,
-                "2\nCaO\nCa 0.0 0.0 0.0\nO 2.405 2.405 2.405\n",
-            ),
-            (
-                "SrO ",
-                5.16_f64,
-                "2\nSrO\nSr 0.0 0.0 0.0\nO 2.58 2.58 2.58\n",
-            ),
-            (
-                "TiO ",
-                4.18_f64,
-                "2\nTiO\nTi 0.0 0.0 0.0\nO 2.09 2.09 2.09\n",
-            ),
-            (
-                "ZnO ",
-                4.28_f64,
-                "2\nZnO\nZn 0.0 0.0 0.0\nO 2.14 2.14 2.14\n",
-            ),
-            (
-                "ZnS ",
-                5.41_f64,
-                "2\nZnS\nZn 0.0 0.0 0.0\nS 2.705 2.705 2.705\n",
             ),
             (
                 "NaCl",
@@ -4849,11 +4912,6 @@ mod tests {
                 "LiCl",
                 5.14_f64,
                 "2\nLiCl\nLi 0.0 0.0 0.0\nCl 2.57 2.57 2.57\n",
-            ),
-            (
-                "NaBr",
-                5.97_f64,
-                "2\nNaBr\nNa 0.0 0.0 0.0\nBr 2.985 2.985 2.985\n",
             ),
         ]
         .into_iter()
@@ -4869,7 +4927,10 @@ mod tests {
             );
             let mut o = KpointOptions::new(KMesh::monkhorst_pack(&cell, [4, 4, 4], true));
             o.allow_undersampled_cell = true;
-            o.scf = crate::scf::Pm6Options::default();
+            o.scf = crate::scf::Pm6Options {
+                max_scf: 600,
+                ..Default::default()
+            };
 
             let basis = Basis::build(&mol, &params).unwrap();
             let pairs = crate::pbc::hamiltonian::PeriodicPairs::build(

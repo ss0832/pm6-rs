@@ -210,7 +210,9 @@ impl Pm6Parameters {
             if u_ss == 0.0 && beta_s == 0.0 {
                 continue;
             }
-            if z as usize >= edata.len() || z == 0 {
+            // MOPAC's table also holds stand-ins under the numbers of real elements: "Mi" (98) and
+            // the capped bond "Cb" (102), and thorium (90) has no orbitals in it at all.
+            if z as usize >= edata.len() || matches!(z, 0 | 90 | 98 | 102) {
                 continue;
             }
             let ed = edata[z as usize];
@@ -710,6 +712,16 @@ fn derive_multipoles(elem: &mut Pm6Element) {
         let d_dd = (aij[6] / 14.0).sqrt();
         elem.ddp[6] = d_dd;
         elem.po[6] = poij(2, d_dd, oc.repd[44] - (20.0 / 35.0) * oc.repd[52]);
+        if elem.main_group {
+            // MOPAC `inid`: a main-group element keeps the s/p terms of `calpar` even with d
+            // orbitals. They differ from the `poij` ones above where `rho1` runs into a bound.
+            elem.po[1] = elem.rho0;
+            elem.po[2] = elem.rho1;
+            elem.po[3] = elem.rho2;
+            elem.po[7] = elem.rho0;
+            elem.ddp[2] = elem.dd;
+            elem.ddp[3] = elem.qq * 2.0_f64.sqrt();
+        }
         elem.po[9] = elem.po[1];
         elem.onecenter = Some(oc);
     } else if elem.n_orb >= 4 {
@@ -728,17 +740,13 @@ fn derive_multipoles(elem: &mut Pm6Element) {
         elem.po[7] = elem.rho0;
         elem.po[9] = elem.rho0;
     }
-    // Core additive-term override (MOPAC `inid`): `po(9) = pocord` when the
-    // element defines one (Sc, Fe, Ni, …); otherwise `po(9) = po(1)`. `po(9)`
-    // enters BOTH the electron–core attraction and the core–core repulsion,
-    // where the two nearly cancel. Our two-center d path seeds the s/p
-    // electron-core block from the `rho0`-based s/p path, so `po(9)` currently
-    // reaches only the d-core terms; applying `poc` there alone breaks the
-    // cancellation and worsens the (already physical) Sc/Fe/Ni energies. Until
-    // the s/p electron-core seed is made `po(9)`-consistent, keep `po(9)=po(1)`
-    // (self-consistent with the core-core), leaving a ~1.5 kcal/mol residual on
-    // those three elements. `elem.poc` is retained for that future rework.
-    let _ = elem.poc;
+    // Core additive-term override (MOPAC `inid`): `po(9) = pocord` where the element defines one
+    // (Sc, Fe, Ni, Y, La, Lu), otherwise `po(9) = po(1)`. It enters every electron-core attraction
+    // ([`crate::integrals_d::core_attraction_sp`] for the s/p block, `rijkl` for the d terms) and
+    // the core-core repulsion alike; the two nearly cancel, so all three have to use it.
+    if elem.poc > 1.0e-5 {
+        elem.po[9] = elem.poc;
+    }
 }
 
 /// MOPAC `aijm`/`aijl`: multipole normalization factors from the *valence*

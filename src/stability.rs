@@ -4,16 +4,11 @@
 //! # Why this exists
 //!
 //! An SCF iteration finds a *stationary* point of the energy with respect to occupied–virtual
-//! orbital rotations. It does not find a minimum, and it has no way to tell the two apart. The
-//! difference matters exactly where semiempirical methods are hardest: an open-shell transition
-//! metal has several stationary points within a few eV, and which one an iteration lands in
-//! depends on the guess, the mixer and the damping rather than on the physics.
-//!
-//! The 0.2.7 MOPAC oracle made that concrete. Over 200 molecules, pm6-rs and MOPAC agree to
-//! `9.5e-4 kcal/mol` on 148 of them and disagree on the rest — and the disagreements are almost
-//! all "the two programs converged to different solutions". On Ni(CO)₄ pm6-rs puts −3.02 e on
-//! the nickel where MOPAC has −0.36. Comparing energies says which solution is *lower*; it does
-//! not say whether either is a minimum. This does.
+//! orbital rotations, and has no way to tell a minimum from a saddle. Since 1.0.0
+//! [`crate::scf::run_pm6`] tests that itself and leaves the saddles
+//! ([`crate::scf::Pm6Options::check_stability`]). This module gives the number behind the verdict,
+//! and the triplet channel, which `run_pm6` does not follow because the answer is no longer a
+//! closed shell.
 //!
 //! # What is computed
 //!
@@ -36,13 +31,6 @@
 //! Every operator here is verified against finite differences of the energy under an orbital
 //! rotation, in `crate::hessian`'s tests: the closed-shell, triplet and unrestricted forms each
 //! reproduce `d²E/dt²` to a part in `10⁶`.
-//!
-//! # Nothing here runs unless asked
-//!
-//! [`analyse`], [`analyse_triplet`] and [`run_pm6_stable`] are opt-in, and
-//! [`crate::scf::run_pm6`] is unchanged by their existence.
-//! [`crate::optimizer::OptOptions::stability_every`] defaults to `0`, and
-//! [`FollowOptions::external`] to `false`.
 //!
 //! # Scope, in Seeger–Pople terms
 //!
@@ -627,6 +615,7 @@ where
     let mut vector = basis[0].clone();
 
     for iteration in 0..settings.max_iterations {
+        crate::interrupt::check()?;
         while images.len() < basis.len() {
             images.push(apply(&basis[images.len()])?);
         }

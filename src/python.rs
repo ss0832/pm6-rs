@@ -7,20 +7,120 @@
 //! native surface — plus convenience eV and kcal/mol fields. Input coordinates
 //! are Ångström (the common Python convention). The eV/Å ASE boundary is
 //! applied in the pure-Python `pm6_rs.ase` layer.
+//!
+//! Every calculation goes through `run`, which releases the interpreter, answers Ctrl-C, turns
+//! a panic into an ordinary exception and works in a forked child.
 
 use crate::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, EV_TO_HARTREE};
 use crate::corrections::Variant;
+use crate::error::Result;
 use crate::gradient::closed_form_gradient;
+use crate::interrupt::Token;
 use crate::optimizer::OptOptions;
 use crate::params::Pm6Parameters;
 use crate::scf::{run_pm6, Pm6Options, Reference};
 use crate::system::{Atom, Molecule};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 fn to_py_err(e: crate::error::Pm6Error) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+/// The process the module was imported in.
+static HOME: OnceLock<u32> = OnceLock::new();
+
+/// Run `f` on a thread pool that exists in this process.
+///
+/// `fork` copies the memory of rayon's global pool and none of its threads, so a child that uses
+/// the pool of its parent waits for ever. `multiprocessing` forks by default on Linux up to
+/// Python 3.13. A child gets a pool of its own, which its own children in turn do not reuse.
+fn in_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    static CHILD: Mutex<Option<(u32, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+    let here = std::process::id();
+    if HOME.get().is_none_or(|&home| home == here) {
+        return f();
+    }
+    let pool = {
+        let mut slot = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            Some((pid, pool)) if *pid == here => Some(pool.clone()),
+            _ => {
+                let pool = rayon::ThreadPoolBuilder::new().build().ok().map(Arc::new);
+                // The parent's pool is not this process's to shut down: joining threads that do
+                // not exist would hang here instead.
+                std::mem::forget(slot.take());
+                *slot = pool.clone().map(|p| (here, p));
+                pool
+            }
+        }
+    };
+    match pool {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Run a calculation with the interpreter released.
+///
+/// The work is done on a thread of its own while this one asks the interpreter for signals, which
+/// only the main thread is told about. A Ctrl-C stops the calculation at its next iteration and
+/// comes out as `KeyboardInterrupt`; a panic comes out as `RuntimeError`, which `except
+/// Exception` catches, unlike pyo3's own `PanicException`.
+pub(crate) fn run<T: Send>(py: Python<'_>, f: impl FnOnce() -> Result<T> + Send) -> PyResult<T> {
+    const STACK: usize = 16 << 20;
+    const LOOK: Duration = Duration::from_millis(50);
+    let token = Token::new();
+    let mut signal: Option<PyErr> = None;
+    let outcome = py.detach(|| {
+        std::thread::scope(|scope| {
+            let (done, finished) = channel();
+            let token = &token;
+            let worker = std::thread::Builder::new()
+                .name("pm6-rs".to_string())
+                .stack_size(STACK)
+                .spawn_scoped(scope, move || {
+                    let result = catch_unwind(AssertUnwindSafe(|| in_pool(|| token.scope(f))));
+                    // Nobody is there to listen only if the scope is unwinding.
+                    let _ = done.send(());
+                    result
+                })?;
+            while finished.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+                if signal.is_none() {
+                    signal = Python::try_attach(|py| py.check_signals().err()).flatten();
+                    if signal.is_some() {
+                        token.stop();
+                    }
+                }
+            }
+            Ok::<_, std::io::Error>(worker.join())
+        })
+    });
+    if let Some(signal) = signal {
+        return Err(signal);
+    }
+    let panicked = |payload: Box<dyn std::any::Any + Send>| {
+        let what = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        PyRuntimeError::new_err(format!(
+            "internal error in pm6-rs, please report it: {what}"
+        ))
+    };
+    match outcome {
+        Ok(Ok(Ok(result))) => result.map_err(to_py_err),
+        Ok(Ok(Err(payload))) | Ok(Err(payload)) => Err(panicked(payload)),
+        Err(e) => Err(PyRuntimeError::new_err(format!(
+            "cannot start a thread: {e}"
+        ))),
+    }
 }
 
 /// Parse the `reference` string ("auto" | "rhf" | "uhf", case-insensitive).
@@ -83,6 +183,11 @@ fn build_molecule(
                 "each position must have 3 components",
             ));
         }
+        if !p.iter().all(|x| x.is_finite()) {
+            return Err(PyValueError::new_err(
+                "every coordinate must be a finite number",
+            ));
+        }
         atoms.push(Atom {
             z: *z,
             position: crate::math::Vec3::new(p[0], p[1], p[2]) * ANGSTROM_TO_BOHR,
@@ -143,6 +248,8 @@ pub(crate) fn apply_scf_options(
             "use_diis" => o.use_diis = v.extract()?,
             "level_shift_ev" => o.level_shift_ev = v.extract()?,
             "damping" => o.damping = v.extract()?,
+            "check_stability" => o.check_stability = v.extract()?,
+            "mm_correction" => o.mm_correction = v.extract()?,
             "hessian_memory_mb" => o.hessian_memory_mb = v.extract()?,
             "hessian_cutoff" => o.hessian_cutoff = v.extract()?,
             // The coupled-perturbed solver's budget, molecular and periodic alike. Both were
@@ -151,7 +258,15 @@ pub(crate) fn apply_scf_options(
             "cphf_max_iterations" => o.cphf_max_iterations = v.extract()?,
             // `None` means "each solver's own default" — they measure different residuals, so
             // one number would mean two things. Passing `None` explicitly restores that.
-            "cphf_tolerance" => o.cphf_tolerance = v.extract()?,
+            "cphf_tolerance" => {
+                let tolerance: Option<f64> = v.extract()?;
+                if tolerance.is_some_and(|t| !t.is_finite() || t <= 0.0) {
+                    return Err(PyValueError::new_err(format!(
+                        "scf['cphf_tolerance'] must be above zero, got {v}"
+                    )));
+                }
+                o.cphf_tolerance = tolerance;
+            }
             "h4_smoothing" => {
                 let s: String = v.extract()?;
                 o.h4_smoothing = match s.to_ascii_lowercase().as_str() {
@@ -169,11 +284,23 @@ pub(crate) fn apply_scf_options(
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown scf option {other:?}; expected one of max_scf, e_tol, p_tol, \
-                     use_diis, level_shift_ev, damping, hessian_memory_mb, hessian_cutoff, \
-                     h4_smoothing, cphf_max_iterations, cphf_tolerance"
+                     use_diis, level_shift_ev, damping, check_stability, mm_correction, hessian_memory_mb, \
+                     hessian_cutoff, h4_smoothing, cphf_max_iterations, cphf_tolerance"
                 )))
             }
         }
+    }
+    if o.hessian_cutoff.is_some_and(|c| !(c > 0.0)) {
+        return Err(PyValueError::new_err(
+            "hessian_cutoff must be a positive length",
+        ));
+    }
+    let sound = o.e_tol >= 0.0 && o.p_tol >= 0.0 && (0.0..1.0).contains(&o.damping);
+    if !sound {
+        return Err(PyValueError::new_err(format!(
+            "e_tol and p_tol must not be negative and damping must lie in [0, 1); got {}, {} and {}",
+            o.e_tol, o.p_tol, o.damping
+        )));
     }
     Ok(o)
 }
@@ -253,7 +380,7 @@ fn single_point(
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
     strict: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -277,13 +404,14 @@ fn single_point(
     // only option. It reports a real ratio now; the pre-check still earns its place, because a
     // large ratio and "two atoms are on top of each other" are different messages.)
     let geometry = crate::sanity::check_geometry(&mol, &limits);
-    let r = run_pm6(&mol, &params, &opts).map_err(|e| {
-        if geometry.is_clean() {
-            to_py_err(e)
+    let r = run(py, || run_pm6(&mol, &params, &opts)).map_err(|e| {
+        if geometry.is_clean() || !e.is_instance_of::<PyValueError>(py) {
+            e
         } else {
             PyValueError::new_err(format!(
-                "{e}\n\nthe geometry was already suspect before the SCF started, which is \
+                "{}\n\nthe geometry was already suspect before the SCF started, which is \
                  the more likely cause:\n{}",
+                e.value(py),
                 geometry.describe()
             ))
         }
@@ -313,6 +441,7 @@ fn single_point(
     // `calculate` has always reported this and `single_point` never did, for no reason but
     // oversight: the two describe the same run through different doors.
     d.set_item("iterations", r.iterations)?;
+    d.set_item("stable", r.stable)?;
     d.set_item("unrestricted", r.unrestricted)?;
     // Only present for an unrestricted run: a closed shell has ⟨S²⟩ = 0 by construction, and a
     // key that is always zero would invite reading it as a measurement.
@@ -338,24 +467,20 @@ fn gradient(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let g = closed_form_gradient(
-        &mol,
-        &params,
-        &apply_scf_options(
-            options(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                parse_variant(method)?,
-                parse_field(electric_field)?,
-            ),
-            scf,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let g = run(py, || closed_form_gradient(&mol, &params, &opts))?;
     let grad_au: Vec<[f64; 3]> = g
         .gradient
         .iter()
@@ -402,24 +527,20 @@ fn forces(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let g = closed_form_gradient(
-        &mol,
-        &params,
-        &apply_scf_options(
-            options(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                parse_variant(method)?,
-                parse_field(electric_field)?,
-            ),
-            scf,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let g = run(py, || closed_form_gradient(&mol, &params, &opts))?;
     // forces = −gradient.
     let f_au: Vec<[f64; 3]> = g
         .forces
@@ -458,7 +579,7 @@ fn forces(
 /// (eV), whether that makes the solution stable, and — with `follow=True` — the result of
 /// rotating along the downhill direction and re-converging.
 ///
-/// Off by default everywhere else: nothing in the library runs this unless asked.
+/// A calculation leaves saddles by itself unless its `scf` options say `check_stability=False`.
 #[pyfunction]
 #[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, follow=false, external=false, max_follows=4, tolerance=1.0e-6, max_iterations=60, negative_threshold=1.0e-4))]
 #[allow(clippy::too_many_arguments)]
@@ -478,7 +599,7 @@ fn stability(
     tolerance: f64,
     max_iterations: usize,
     negative_threshold: f64,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -506,8 +627,9 @@ fn stability(
             external,
             ..crate::stability::FollowOptions::default()
         };
-        let out = crate::stability::run_pm6_stable(&mol, &params, &opts, &follow_opts)
-            .map_err(to_py_err)?;
+        let out = run(py, || {
+            crate::stability::run_pm6_stable(&mol, &params, &opts, &follow_opts)
+        })?;
         d.set_item("curvature_ev", out.stability.lowest_ev)?;
         d.set_item("stable", out.stability.stable)?;
         d.set_item("converged", out.stability.converged)?;
@@ -523,9 +645,10 @@ fn stability(
         d.set_item("warnings", notes)?;
         out.scf
     } else {
-        let result = crate::scf::run_pm6(&mol, &params, &opts).map_err(to_py_err)?;
-        let s = crate::stability::analyse(&mol, &params, &opts, &result, &settings)
-            .map_err(to_py_err)?;
+        let result = run(py, || crate::scf::run_pm6(&mol, &params, &opts))?;
+        let s = run(py, || {
+            crate::stability::analyse(&mol, &params, &opts, &result, &settings)
+        })?;
         d.set_item("curvature_ev", s.lowest_ev)?;
         d.set_item("stable", s.stable)?;
         d.set_item("converged", s.converged)?;
@@ -537,8 +660,9 @@ fn stability(
         // an unrestricted solution is an error rather than a number, so it is only run where it
         // means something.
         if external && result.beta.is_none() {
-            let t = crate::stability::analyse_triplet(&mol, &params, &opts, &result, &settings)
-                .map_err(to_py_err)?;
+            let t = run(py, || {
+                crate::stability::analyse_triplet(&mol, &params, &opts, &result, &settings)
+            })?;
             d.set_item("triplet_curvature_ev", t.lowest_ev)?;
             d.set_item("triplet_stable", t.stable)?;
         }
@@ -581,33 +705,30 @@ fn optimize(
     dc: Option<&Bound<'_, PyDict>>,
     scf: Option<&Bound<'_, PyDict>>,
     stability_every: usize,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let dc_opts = crate::python_pbc::parse_dc(dc)?;
-    let res = crate::optimizer::optimize_with_dc(
-        &mol,
-        &params,
-        &apply_scf_options(
-            options(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                parse_variant(method)?,
-                parse_field(electric_field)?,
-            ),
-            scf,
-        )?,
-        &OptOptions {
-            max_iter,
-            gtol,
-            history,
-            stability_every,
-            ..OptOptions::default()
-        },
-        dc_opts.as_ref(),
-    )
-    .map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let settings = OptOptions {
+        max_iter,
+        gtol,
+        history,
+        stability_every,
+        ..OptOptions::default()
+    };
+    let res = run(py, || {
+        crate::optimizer::optimize_with_dc(&mol, &params, &opts, &settings, dc_opts.as_ref())
+    })?;
     let coords: Vec<[f64; 3]> = res
         .molecule
         .atoms
@@ -658,25 +779,22 @@ fn frequencies(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let vib = crate::hessian::vibrational_analysis(
-        &mol,
-        &params,
-        &apply_scf_options(
-            options(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                parse_variant(method)?,
-                parse_field(electric_field)?,
-            ),
-            scf,
-        )?,
-        1.0e-3,
-    )
-    .map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let vib = run(py, || {
+        crate::hessian::vibrational_analysis(&mol, &params, &opts, 1.0e-3)
+    })?;
     let d = PyDict::new(py);
     d.set_item(
         "vibrational_frequencies_cm",
@@ -713,7 +831,7 @@ fn hessian(
     projected: bool,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -726,12 +844,13 @@ fn hessian(
         ),
         scf,
     )?;
-    let h = if projected {
-        crate::hessian::projected_hessian(&mol, &params, &opts, 1.0e-3)
-    } else {
-        crate::hessian::analytic_hessian(&mol, &params, &opts, 1.0e-3)
-    }
-    .map_err(to_py_err)?;
+    let h = run(py, || {
+        if projected {
+            crate::hessian::projected_hessian(&mol, &params, &opts, 1.0e-3)
+        } else {
+            crate::hessian::analytic_hessian(&mol, &params, &opts, 1.0e-3)
+        }
+    })?;
     let n = h.rows;
     let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -769,7 +888,7 @@ fn optimize_transition_state(
     follow_mode: usize,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -788,7 +907,9 @@ fn optimize_transition_state(
         follow_mode,
         ..crate::saddle::SaddleOptions::default()
     };
-    let res = crate::saddle::optimize_saddle(&mol, &params, &opts, &sopt).map_err(to_py_err)?;
+    let res = run(py, || {
+        crate::saddle::optimize_saddle(&mol, &params, &opts, &sopt)
+    })?;
     let coords: Vec<[f64; 3]> = res
         .molecule
         .atoms
@@ -848,7 +969,7 @@ fn calculate(
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
     strict: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     use crate::python_pbc as pbc_py;
 
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
@@ -866,7 +987,9 @@ fn calculate(
     // A cell and its zone sampling travel together; see `pbc_py::Periodic`.
     let periodic = match pbc_py::parse_cell(cell, pbc)? {
         Some(cell) => {
+            let automatic = kpts.is_none();
             let kopts = pbc_py::kpoint_options(
+                &mol,
                 &cell,
                 scf.clone(),
                 kpts,
@@ -875,11 +998,19 @@ fn calculate(
                 charged_cell,
                 allow_undersampled_cell,
             )?;
-            Some((cell, kopts))
+            Some((cell, kopts, automatic))
         }
         None => None,
     };
-    let mut out = pbc_py::compute(&mol, &params, scf, periodic, pbc_py::parse_dc(dc)?, forces)?;
+    let mut out = pbc_py::compute(
+        py,
+        &mol,
+        &params,
+        scf,
+        periodic,
+        pbc_py::parse_dc(dc)?,
+        forces,
+    )?;
 
     let d = PyDict::new(py);
     // Before anything else is reported: a broken identity means the numbers below describe
@@ -921,24 +1052,20 @@ fn orbitals(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
-    let r = run_pm6(
-        &mol,
-        &params,
-        &apply_scf_options(
-            options(
-                charge,
-                multiplicity,
-                parse_reference(reference)?,
-                parse_variant(method)?,
-                parse_field(electric_field)?,
-            ),
-            scf,
-        )?,
-    )
-    .map_err(to_py_err)?;
+    let opts = apply_scf_options(
+        options(
+            charge,
+            multiplicity,
+            parse_reference(reference)?,
+            parse_variant(method)?,
+            parse_field(electric_field)?,
+        ),
+        scf,
+    )?;
+    let r = run(py, || run_pm6(&mol, &params, &opts))?;
 
     let d = PyDict::new(py);
     fill_spin(&d, "", &r.mo_energies, &r.mo_coeff, r.n_occ)?;
@@ -1027,6 +1154,7 @@ fn fill_spin(
 #[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, reference="auto", method="pm6", electric_field=None, scf=None, vibrations=false, step=1.0e-3, basis="gto", primitives=6, raw_coefficients=false))]
 #[allow(clippy::too_many_arguments)]
 fn molden(
+    py: Python<'_>,
     numbers: Vec<u8>,
     positions: Vec<Vec<f64>>,
     charge: f64,
@@ -1053,10 +1181,12 @@ fn molden(
         ),
         scf,
     )?;
-    let r = run_pm6(&mol, &params, &opts).map_err(to_py_err)?;
+    let r = run(py, || run_pm6(&mol, &params, &opts))?;
     // `vibrations` costs an analytic Hessian, so it is opt-in rather than always-on.
     let modes = if vibrations {
-        Some(crate::vibrational_analysis(&mol, &params, &opts, step).map_err(to_py_err)?)
+        Some(run(py, || {
+            crate::vibrational_analysis(&mol, &params, &opts, step)
+        })?)
     } else {
         None
     };
@@ -1076,17 +1206,13 @@ fn molden(
             )))
         }
     };
-    crate::molden::to_molden_with(
-        &mol,
-        &params,
-        &r,
-        modes.as_ref(),
-        &crate::molden::MoldenOptions {
-            basis: molden_basis,
-            raw_coefficients,
-        },
-    )
-    .map_err(to_py_err)
+    let settings = crate::molden::MoldenOptions {
+        basis: molden_basis,
+        raw_coefficients,
+    };
+    run(py, || {
+        crate::molden::to_molden_with(&mol, &params, &r, modes.as_ref(), &settings)
+    })
 }
 
 /// Dipole derivatives: the dense `3N x 3` atomic polar tensor.
@@ -1103,7 +1229,7 @@ fn dipole_derivatives(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -1116,7 +1242,9 @@ fn dipole_derivatives(
         ),
         scf,
     )?;
-    let dd = crate::response::dipole_derivatives(&mol, &params, &opts).map_err(to_py_err)?;
+    let dd = run(py, || {
+        crate::response::dipole_derivatives(&mol, &params, &opts)
+    })?;
     let d = PyDict::new(py);
     d.set_item(
         "dipole_derivatives_e",
@@ -1145,7 +1273,7 @@ fn ir_spectrum(
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
     step: f64,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -1158,7 +1286,9 @@ fn ir_spectrum(
         ),
         scf,
     )?;
-    let ir = crate::response::ir_spectrum(&mol, &params, &opts, step).map_err(to_py_err)?;
+    let ir = run(py, || {
+        crate::response::ir_spectrum(&mol, &params, &opts, step)
+    })?;
     let bands = ir.vibrational_bands();
     let d = PyDict::new(py);
     d.set_item("frequencies_cm", ir.frequencies_cm.clone())?;
@@ -1211,7 +1341,7 @@ fn orbital_response(
     method: &str,
     electric_field: Option<Vec<f64>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = build_molecule(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(to_py_err)?;
     let opts = apply_scf_options(
@@ -1224,7 +1354,9 @@ fn orbital_response(
         ),
         scf,
     )?;
-    let r = crate::response::nuclear_orbital_response(&mol, &params, &opts).map_err(to_py_err)?;
+    let r = run(py, || {
+        crate::response::nuclear_orbital_response(&mol, &params, &opts)
+    })?;
     let d = PyDict::new(py);
     let u: Vec<Vec<Vec<f64>>> =
         r.u.iter()
@@ -1238,11 +1370,17 @@ fn orbital_response(
     d.set_item("n_occupied", r.n_occ)?;
     d.set_item("n_virtual", r.n_vir)?;
     d.set_item("mo_energies_ev", r.mo_energies.clone())?;
+    let c = &r.mo_coeff;
+    let rows: Vec<Vec<f64>> = (0..c.rows)
+        .map(|mu| (0..c.cols).map(|i| c[(mu, i)]).collect())
+        .collect();
+    d.set_item("mo_coefficients", rows)?;
     Ok(d.into())
 }
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let _ = HOME.set(std::process::id());
     m.add_function(wrap_pyfunction!(single_point, m)?)?;
     m.add_function(wrap_pyfunction!(orbitals, m)?)?;
     m.add_function(wrap_pyfunction!(molden, m)?)?;

@@ -71,29 +71,44 @@ impl Molecule {
         let natoms_line = lines
             .next()
             .ok_or_else(|| Pm6Error::InvalidInput("empty XYZ".to_string()))?;
-        let natoms = natoms_line.trim().parse::<usize>().map_err(|_| {
-            Pm6Error::InvalidInput(format!("invalid XYZ atom count: {natoms_line}"))
-        })?;
-        let _comment = lines.next().unwrap_or_default();
-        let mut atoms = Vec::with_capacity(natoms);
+        let natoms = natoms_line
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .parse::<usize>()
+            .map_err(|_| {
+                Pm6Error::InvalidInput(format!("invalid XYZ atom count: {natoms_line}"))
+            })?;
+        if natoms == 0 {
+            return Err(Pm6Error::InvalidInput(
+                "the XYZ file has no atoms".to_string(),
+            ));
+        }
+        let (element, xyz) = columns(lines.next().unwrap_or_default())?;
+        // The count is only a claim until the lines are there.
+        let mut atoms = Vec::new();
         for idx in 0..natoms {
             let line_no = idx + 3;
             let line = lines
                 .next()
                 .ok_or_else(|| Pm6Error::InvalidInput(format!("XYZ ended before atom {idx}")))?;
             let parts = line.split_whitespace().collect::<Vec<_>>();
-            if parts.len() < 4 {
+            let needed = (element + 1).max(xyz + 3);
+            if parts.len() < needed {
                 return Err(Pm6Error::InvalidInput(format!(
-                    "XYZ line {line_no} has fewer than 4 fields"
+                    "XYZ line {line_no} has fewer than {needed} fields"
                 )));
             }
-            let z = symbol_to_z(parts[0]).ok_or_else(|| {
-                Pm6Error::InvalidInput(format!("unknown element on line {line_no}: {}", parts[0]))
+            let z = symbol_to_z(parts[element]).ok_or_else(|| {
+                Pm6Error::InvalidInput(format!(
+                    "unknown element on line {line_no}: {}",
+                    parts[element]
+                ))
             })?;
             let position = Vec3::new(
-                parse_f64(parts[1], line_no)?,
-                parse_f64(parts[2], line_no)?,
-                parse_f64(parts[3], line_no)?,
+                parse_f64(parts[xyz], line_no)?,
+                parse_f64(parts[xyz + 1], line_no)?,
+                parse_f64(parts[xyz + 2], line_no)?,
             ) * ANGSTROM_TO_BOHR;
             atoms.push(Atom { z, position });
         }
@@ -103,6 +118,65 @@ impl Molecule {
             multiplicity: 1,
         })
     }
+}
+
+/// `key="value"` or `key=value` in the comment line of an extended-XYZ file, whatever the case of
+/// the key; `None` if it is not there.
+pub fn comment_value<'a>(comment: &'a str, key: &str) -> Result<Option<&'a str>> {
+    let lower = comment.to_ascii_lowercase();
+    let wanted = key.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(&wanted) {
+        let start = from + found;
+        from = start + wanted.len();
+        if start > 0 && !lower.as_bytes()[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        // Blanks may stand on either side of the sign.
+        let Some(rest) = comment[from..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map(|(v, _)| v),
+            None => rest.split_whitespace().next(),
+        };
+        return value.map(Some).ok_or_else(|| {
+            Pm6Error::InvalidInput(format!("cannot read {key}= in the XYZ comment line"))
+        });
+    }
+    Ok(None)
+}
+
+/// The columns of the element and of the first coordinate: 0 and 1, unless the comment line has a
+/// `Properties=species:S:1:pos:R:3` that says otherwise.
+fn columns(comment: &str) -> Result<(usize, usize)> {
+    let Some(properties) = comment_value(comment, "Properties")? else {
+        return Ok((0, 1));
+    };
+    let (mut element, mut position, mut column) = (None, None, 0usize);
+    let fields: Vec<&str> = properties.split(':').collect();
+    for field in fields.chunks(3) {
+        match field[0].to_ascii_lowercase().as_str() {
+            "species" => element = Some(column),
+            "z" if element.is_none() => element = Some(column),
+            "pos" => position = Some(column),
+            _ => {}
+        }
+        column += field
+            .get(2)
+            .and_then(|w| w.parse::<u16>().ok())
+            .ok_or_else(|| bad_properties(properties))? as usize;
+    }
+    element
+        .zip(position)
+        .ok_or_else(|| bad_properties(properties))
+}
+
+fn bad_properties(properties: &str) -> Pm6Error {
+    Pm6Error::InvalidInput(format!(
+        "cannot read Properties={properties} in the XYZ comment"
+    ))
 }
 
 fn parse_f64(token: &str, line: usize) -> Result<f64> {
@@ -122,6 +196,7 @@ pub fn symbol_to_z(sym: &str) -> Option<u8> {
     ELEMENTS
         .iter()
         .position(|&x| x == s.as_str())
+        .filter(|&i| i > 0)
         .map(|i| i as u8)
 }
 
@@ -171,5 +246,30 @@ mod tests {
             assert_eq!(b.z, p.z);
             assert_eq!(b.position, p.position);
         }
+    }
+
+    #[test]
+    fn the_comment_line_says_which_column_is_which() {
+        let text = "1\nLattice=\"4 0 0 0 4 0 0 0 4\" Properties=id:I:1:pos:R:3:species:S:1 pbc=\"T T F\"\n\
+                    7 1.0 2.0 3.0 He\n";
+        let m = Molecule::from_xyz_str(text, 0.0).unwrap();
+        assert_eq!(m.atoms[0].z, 2);
+        assert!((m.atoms[0].position.z / ANGSTROM_TO_BOHR - 3.0).abs() < 1.0e-12);
+        let comment = text.lines().nth(1).unwrap();
+        assert_eq!(comment_value(comment, "PBC").unwrap(), Some("T T F"));
+        assert_eq!(comment_value(comment, "attice").unwrap(), None);
+        let spaced = "Lattice = \"20 0 0 0 20 0 0 0 20\" pbc =T";
+        assert_eq!(
+            comment_value(spaced, "Lattice").unwrap(),
+            Some("20 0 0 0 20 0 0 0 20")
+        );
+        assert_eq!(comment_value(spaced, "pbc").unwrap(), Some("T"));
+        assert!(comment_value("Lattice=\"4 0 0", "Lattice").is_err());
+    }
+
+    #[test]
+    fn a_truncated_file_is_an_error_whatever_count_it_claims() {
+        assert!(Molecule::from_xyz_str("4\n\nO 0 0 0\n", 0.0).is_err());
+        assert!(Molecule::from_xyz_str("18446744073709551615\n\nO 0 0 0\n", 0.0).is_err());
     }
 }

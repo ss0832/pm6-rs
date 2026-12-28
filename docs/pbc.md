@@ -26,8 +26,10 @@ f(R) = [ f(R) − e²/R ]  +  e²/R
 
 Only the **monopole–monopole** channel needs Ewald treatment. The dipole and
 quadrupole channels of the Dewar–Sabelli–Klopman multipole model fall off as
-`1/R³` and `1/R⁵` and converge absolutely, so a real-space cutoff is exact for
-them to any desired tolerance. The exponential and Gaussian pieces of the
+`1/R³` and `1/R⁵` among themselves and are cut off with the integrals. The dipole of an atom
+and the net charge of another interact as `1/R²`, which a cutoff does not sum exactly: in polar
+slabs and crystals that leaves an error of some 10 meV per molecule at the default 30 Bohr (see
+[`scope.md`](scope.md#limitations--what-is-not-there-stated-plainly)). The exponential and Gaussian pieces of the
 core–core term are strictly short ranged.
 
 ### The monopole sum uses *net* charges, once
@@ -72,10 +74,10 @@ against its own convergence is the more trustworthy implementation.
 
 Two consequences of that choice are worth knowing:
 
-* Truncation is on **whole images**, never on individual pair distances. A
-  spherical pair cutoff slices an image cell in half, and the retained fragment
-  carries a net charge its excluded half would have cancelled — the tail then
-  decays as `1/R²` instead of `1/R³`.
+* Truncation is on **whole images**, counted from the nearest image of each pair, never on
+  individual pair distances. A spherical pair cutoff would slice an image cell in half and
+  leave a net charge. The rest of the sum is added in closed form, so that charged wires come
+  out right too.
 * The wire sum has its own range setting, `EwaldParams::wire_cutoff`, separate
   from `real_cutoff`. They mean different things: `real_cutoff` bounds a
   *screened* `erfc(αr)/r` sum, so half a cell width is generous, while the wire
@@ -103,10 +105,10 @@ neutralise it. `ChargedCellCorrection` says what:
 The cell-size dependence under `Background` is reported rather than hidden:
 `EwaldResult::background_energy` carries it separately.
 
-**A charged 1D wire is always refused.** The potential of a charged line diverges
-logarithmically with transverse system size, so there is no cell-independent
-answer to return. Returning one would mean silently reporting a number that
-depends on an arbitrary vacuum thickness.
+**The energy of a charged 1D wire needs a reference.** The potential of a charged line diverges
+logarithmically with the transverse size of the system, so its energy is reported against a
+stated transverse extent, the vacuum of the cell. Compare only wires with the same one, or remove
+the dependence with `wire_log_coefficient`. Forces, and energies at fixed vacuum, are not affected.
 
 The background and correction terms depend on the volume, so they **contribute to
 the stress** even though they do not move atoms at fixed cell. That distinction
@@ -120,8 +122,9 @@ lies within the integral cutoff.** This is a sharp criterion, not a guideline: a
 eV rather than meV. Undersampled cells are therefore rejected rather than
 answered, unless `allow_undersampled_cell` is set deliberately.
 
-`run_pm6_kpoints` places no such restriction — sampling the zone is precisely
-what lets the real-space density matrix decay, so a primitive cell is usable. A
+`run_pm6_kpoints` takes a primitive cell: sampling the zone is precisely what lets
+the real-space density matrix decay. The supercell that the mesh stands for has to
+clear the same distance, and a mesh that is too coarse for it is refused. A
 reduced five-point mesh on the primitive cell reproduces the six-cell supercell Γ
 energy to 2.8 × 10⁻¹⁰ eV.
 
@@ -135,10 +138,9 @@ Implementation notes that are easy to get wrong:
   distribution on the same atom *in the same cell*. So the Coulomb term reads the
   on-site block `P⁰_bb` while the exchange term reads `P^T`. The distinction is
   invisible at Γ, where the two coincide.
-* The complex Hermitian eigenproblem is solved by embedding in a real symmetric
-  `2N × 2N` matrix — roughly 4–8× a native complex solver, and chosen because it
-  depends on nothing beyond the real symmetric path already validated against
-  MOPAC.
+* The complex Hermitian eigenproblem is solved by a native complex solver. The
+  embedding in a real symmetric `2N × 2N` matrix that it replaced is kept to check
+  it against.
 
 ### Smearing
 
@@ -322,7 +324,8 @@ to it as `O(q²)`: 5.2e-7 → 5.2e-9 → 5.2e-11 eV/Bohr² over three decades of
 #### The two routes, and why you must not combine them
 
 There are two ways to a split spectrum, and **exactly one of them takes an explicit
-correction**:
+correction**. They agree to a few cm⁻¹, not exactly, because the field at finite `q` comes from
+the net charges and `Z*` holds the dipoles of the atoms too:
 
 | route | how the macroscopic field gets in | what you call |
 |---|---|---|

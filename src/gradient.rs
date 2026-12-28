@@ -11,8 +11,8 @@
 //!   dual-number AD of every integral kernel; radial *and* angular overlap analytic for
 //!   `n ≤ 3`). No SCF re-runs and no finite differences. This is what the optimizer uses.
 //! * [`analytic_gradient`] — the same Hellmann–Feynman gradient with the electronic term taken
-//!   by fixed-density central differences (the core-core term stays closed-form). Kept for the
-//!   open-shell path and as a cross-check.
+//!   by fixed-density central differences (the core-core term and the corrections stay
+//!   closed-form). Kept as a cross-check, for closed shells.
 //! * [`numerical_gradient`] — a full-SCF central-difference gradient, kept as an independent
 //!   correctness reference (each Cartesian component re-runs the SCF twice).
 
@@ -25,7 +25,7 @@ use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
 use crate::repulsion::core_core_energy;
-use crate::scf::{run_pm6, Pm6Options, Pm6Result};
+use crate::scf::{run_pm6, run_pm6_from, Pm6Options, Pm6Result, ScfGuess};
 use crate::system::Molecule;
 
 /// Electronic energy (eV) at a **fixed density** matrix (no SCF, no core-core term).
@@ -56,8 +56,8 @@ pub fn energy_at_fixed_density(
 ///
 /// This is the finite-difference reference path, kept as the independent check on
 /// [`closed_form_gradient`]. It differences [`electronic_energy_at_fixed_density`], which has no
-/// field argument, so an external field is **refused** here rather than silently dropped —
-/// [`closed_form_gradient`] is the field-capable path.
+/// field argument and one density for both spins, so an external field and an open shell are
+/// **refused** here rather than silently dropped — [`closed_form_gradient`] has both.
 pub fn analytic_gradient(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -73,13 +73,20 @@ pub fn analytic_gradient(
                 .to_string(),
         ));
     }
+    crate::hessian::check_step(step)?;
     let scf = run_pm6(molecule, params, options)?;
+    if scf.unrestricted {
+        return Err(crate::error::Pm6Error::InvalidInput(
+            "analytic_gradient is for closed shells; use closed_form_gradient".to_string(),
+        ));
+    }
     let energy_ev = scf.total_ev;
     let nat = molecule.atoms.len();
     let density = scf.density.clone();
 
-    // Core-core repulsion: exact closed-form derivative.
+    // Core-core repulsion and the classical terms: exact closed-form derivatives.
     let mut gradient = crate::repulsion::core_core_gradient(molecule, params)?;
+    add_correction_gradient(molecule, options.correction_options(), &mut gradient);
 
     // Electronic term: Hellmann-Feynman (fixed converged density) central difference of the
     // electronic energy only — the 3N components are independent, so run them on rayon.
@@ -139,12 +146,16 @@ pub fn numerical_gradient(
     options: &Pm6Options,
     step: f64,
 ) -> Result<GradientResult> {
+    crate::hessian::check_step(step)?;
     let scf = run_pm6(molecule, params, options)?;
     let energy_ev = scf.total_ev;
     let nat = molecule.atoms.len();
     let mut gradient = vec![Vec3::zero(); nat];
 
-    let energy_at = |m: &Molecule| -> Result<f64> { Ok(run_pm6(m, params, options)?.total_ev) };
+    let energy_at = |m: &Molecule| -> Result<f64> {
+        // The same state on both sides, not whichever lies lowest there.
+        Ok(run_pm6_from(m, params, options, &ScfGuess::near(Some(&scf)))?.total_ev)
+    };
 
     for (a, atom_gradient) in gradient.iter_mut().enumerate() {
         for k in 0..3 {
@@ -189,48 +200,6 @@ pub(crate) fn has_d_atom(molecule: &Molecule, params: &Pm6Parameters) -> Result<
     Ok(false)
 }
 
-/// Fully closed-form Hellmann–Feynman gradient, robust to axis-aligned d/sparkle geometries.
-///
-/// Thin wrapper over `closed_form_gradient_core`. The d/sparkle two-center rotation is singular
-/// for a bond on the global z-axis, where the degenerate branch zeroes the rotation derivatives —
-/// so a d-pair sitting on `+z` in an **asymmetric** environment would get a wrong transverse
-/// force (≈0.2 eV/Bohr in testing). Because the energy is rotationally invariant, we detect such a
-/// pair, evaluate the gradient in a generic frame, and rotate it back (`g_i = R0ᵀ g'_i`; see
-/// [`crate::frame`]). Geometries with no near-axis d/sparkle pair are bit-identical to the core.
-pub fn closed_form_gradient(
-    molecule: &Molecule,
-    params: &Pm6Parameters,
-    options: &Pm6Options,
-) -> Result<GradientResult> {
-    if !crate::frame::needs_generic_frame(molecule, params)? {
-        return closed_form_gradient_core(molecule, params, options);
-    }
-    match crate::frame::pick_generic_frame(molecule, params)? {
-        Some(r0) => {
-            let rotated = crate::frame::rotate_molecule(molecule, &r0);
-            let mut res = closed_form_gradient_core(&rotated, params, options)?;
-            // Rotate the per-atom gradient/forces back to the input frame.
-            res.gradient = crate::frame::back_rotate_gradient(&res.gradient, &r0);
-            res.forces = res.gradient.iter().map(|g| *g * -1.0).collect();
-            res.max_gradient = res
-                .gradient
-                .iter()
-                .flat_map(|g| g.to_array())
-                .fold(0.0_f64, |m, v| m.max(v.abs()));
-            // Replace the rotated-frame SCF with one converged at the input geometry so callers
-            // reading `res.scf` (density, MOs) get the original frame. Integral *values* are
-            // exact at any orientation (only their derivatives needed the rotated frame), so this
-            // SCF is correct; the extra solve only runs for the rare on-axis d/sparkle case.
-            res.scf = run_pm6(molecule, params, options)?;
-            res.energy_ev = res.scf.total_ev;
-            Ok(res)
-        }
-        // No candidate frame cleared every d-pair off the z-axis (extremely unlikely):
-        // the FD-of-energy gradient is correct at any orientation (energy values are exact).
-        None => numerical_gradient(molecule, params, options, 5.0e-4),
-    }
-}
-
 /// Add the external field's nuclear gradient, `∂E_field/∂R_A = −q_A F` (eV/Bohr).
 ///
 /// The field enters `h_core` as `F·R_A` on atom `A`'s AO diagonal and the cores contribute
@@ -248,12 +217,25 @@ fn add_field_gradient(options: &Pm6Options, scf: &Pm6Result, gradient: &mut [Vec
     }
 }
 
-fn closed_form_gradient_core(
+/// Fully closed-form Hellmann–Feynman gradient, at any orientation: see [`crate::rotations`] for the
+/// bonds along z.
+pub fn closed_form_gradient(
     molecule: &Molecule,
     params: &Pm6Parameters,
     options: &Pm6Options,
 ) -> Result<GradientResult> {
-    let scf = run_pm6(molecule, params, options)?;
+    closed_form_gradient_from(None, molecule, params, options)
+}
+
+/// [`closed_form_gradient`] of the state that `near` turns into when the atoms move a little,
+/// or without one of the state [`run_pm6`] finds.
+pub(crate) fn closed_form_gradient_from(
+    near: Option<&Pm6Result>,
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    options: &Pm6Options,
+) -> Result<GradientResult> {
+    let scf = run_pm6_from(molecule, params, options, &ScfGuess::near(near))?;
     if scf.unrestricted {
         // Open-shell: spin-resolved closed-form fixed-density (Hellmann–Feynman) gradient.
         let energy_ev = scf.total_ev;
@@ -337,16 +319,12 @@ pub fn add_correction_gradient(
     opts: crate::corrections::CorrectionOptions,
     gradient: &mut [Vec3],
 ) {
-    if opts.variant == crate::corrections::Variant::Pm6 {
+    if opts.is_empty() {
         return;
     }
     let (numbers, p0) = crate::corrections::geometry_f64(molecule);
     // One topology for every term below (see `correction_hessian`).
-    let nb = crate::corrections::CorrectionNeighbors::from_triples(
-        &p0,
-        opts.cell.as_ref(),
-        opts.cutoffs,
-    );
+    let nb = crate::corrections::CorrectionNeighbors::for_options(&p0, &opts);
     crate::corrections::term_hessian::scattered_correction_gradient(
         &numbers, &p0, opts, &nb, gradient,
     );
@@ -374,15 +352,11 @@ pub(crate) fn add_correction_gradient_per_atom(
     opts: crate::corrections::CorrectionOptions,
     gradient: &mut [Vec3],
 ) {
-    if opts.variant == crate::corrections::Variant::Pm6 {
+    if opts.is_empty() {
         return;
     }
     let (numbers, p0) = crate::corrections::geometry_f64(molecule);
-    let nb = crate::corrections::CorrectionNeighbors::from_triples(
-        &p0,
-        opts.cell.as_ref(),
-        opts.cutoffs,
-    );
+    let nb = crate::corrections::CorrectionNeighbors::for_options(&p0, &opts);
     for a in 0..molecule.atoms.len() {
         let mut pos: Vec<[Dual; 3]> = p0
             .iter()
@@ -963,5 +937,39 @@ mod tests {
         eprintln!("UHF closed-form-vs-numerical gradient max delta = {max_delta:.3e}");
         assert!(max_delta < 5.0e-5, "UHF gradient mismatch {max_delta:.3e}");
         assert!(cf.max_gradient > 1.0e-2);
+    }
+
+    /// The cross-check has to hold every term that the energy has, or refuse.
+    #[test]
+    fn the_fixed_density_gradient_is_that_of_the_energy() {
+        let params = Pm6Parameters::standard().unwrap();
+        let acetylene = "4\n\nC 0 0 0\nC 1.27 0 0\nH -1.06 0 0\nH 2.33 0 0\n";
+        let dimer =
+            "6\n\nO 0 0 0\nH .96 0 0\nH -.24 .93 0\nO 2.8 .1 0\nH 3.2 .9 .1\nH 3.2 -.4 .7\n";
+        for (xyz, variant) in [
+            (acetylene, crate::Variant::Pm6),
+            (dimer, crate::Variant::Pm6D3H4),
+        ] {
+            let mol = Molecule::from_xyz_str(xyz, 0.0).unwrap();
+            let opts = Pm6Options {
+                variant,
+                ..Pm6Options::default()
+            };
+            let fixed = analytic_gradient(&mol, &params, &opts, 5.0e-4).unwrap();
+            let closed = closed_form_gradient(&mol, &params, &opts).unwrap();
+            for (a, b) in fixed.gradient.iter().zip(&closed.gradient) {
+                assert!((*a - *b).norm() < 2.0e-5, "{a:?} {b:?}");
+            }
+            assert!(analytic_gradient(&mol, &params, &opts, 0.0).is_err());
+        }
+        let methyl = "4\n\nC 0 0 0\nH 1.08 0 0\nH -.54 .935 0\nH -.54 -.935 0\n";
+        let mol = Molecule::from_xyz_str(methyl, 0.0)
+            .unwrap()
+            .with_multiplicity(2);
+        let opts = Pm6Options {
+            multiplicity: 2,
+            ..Pm6Options::default()
+        };
+        assert!(analytic_gradient(&mol, &params, &opts, 5.0e-4).is_err());
     }
 }

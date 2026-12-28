@@ -193,6 +193,9 @@ def phonons(
     allow_undersampled_cell: bool = ...,
     eigenvectors: bool = ...,
     scf: dict[str, Any] | None = ...,
+    smearing: str | None = ...,
+    smearing_width_ev: float = ...,
+    charged_cell: str = ...,
 ) -> _Result: ...
 def band_structure(
     numbers: Sequence[int],

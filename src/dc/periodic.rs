@@ -85,7 +85,6 @@ use crate::pbc::kscf::{
 };
 use crate::pbc::Cell;
 use crate::repulsion::core_core_energy_periodic;
-use crate::scf::Reference;
 use crate::system::Molecule;
 
 use super::{partition, DcOptions, Partition};
@@ -187,7 +186,7 @@ fn raw_weight(a: bool, b: bool) -> f64 {
 /// no longer a clean factor. `T = 0` is unaffected, since `(a, b, 0)` and
 /// `(b, a, 0)` really are different elements of the home block.
 #[inline]
-fn canonical_slot(a: usize, b: usize, t: [i32; 3]) -> (usize, usize, [i32; 3]) {
+pub(crate) fn canonical_slot(a: usize, b: usize, t: [i32; 3]) -> (usize, usize, [i32; 3]) {
     if t >= [0, 0, 0] {
         (a, b, t)
     } else {
@@ -343,6 +342,23 @@ fn solve_subsystems(
     Ok(out)
 }
 
+/// How many of its electrons a level of a subsystem gives to the atoms of the home cell.
+fn core_norm(l: &LocalP, band: usize) -> f64 {
+    let ne = l.entries.len();
+    let mut acc = 0.0;
+    for (i, ei) in l.entries.iter().enumerate() {
+        if !ei.is_core {
+            continue;
+        }
+        let w = l.weight[i * ne + i];
+        for p in 0..l.norb[i] {
+            let c = l.coeff[(l.offsets[i] + p, band)];
+            acc += w * c * c;
+        }
+    }
+    acc
+}
+
 /// Electrons per cell implied by a chemical potential: the trace of `P^0` over
 /// the home cell, which only core entries contribute to.
 fn electron_count(locals: &[LocalP], mu: f64, width: f64) -> f64 {
@@ -350,38 +366,63 @@ fn electron_count(locals: &[LocalP], mu: f64, width: f64) -> f64 {
     for l in locals {
         for (band, e) in l.eps.iter().enumerate() {
             let f = occupation(*e, mu, width);
-            if f <= 1.0e-14 {
-                continue;
+            if f > 1.0e-14 {
+                n += f * core_norm(l, band);
             }
-            let ne = l.entries.len();
-            let mut acc = 0.0;
-            for (i, ei) in l.entries.iter().enumerate() {
-                if !ei.is_core {
-                    continue;
-                }
-                let w = l.weight[i * ne + i];
-                for p in 0..l.norb[i] {
-                    let c = l.coeff[(l.offsets[i] + p, band)];
-                    acc += w * c * c;
-                }
-            }
-            n += f * acc;
         }
     }
     n
 }
 
+/// Regions with a smaller gap (eV) than this are taken for parts of a metal. A larger one proves
+/// nothing: a region of a metal can have it too.
+const SMALL_GAP: f64 = 2.5;
+
+/// The gap around the Fermi level in the levels of one spin, over those that reach into a core.
+fn local_gap(locals: &[LocalP], mu: f64) -> f64 {
+    let (mut below, mut above) = (f64::NEG_INFINITY, f64::INFINITY);
+    for l in locals {
+        for (band, &e) in l.eps.iter().enumerate() {
+            if core_norm(l, band) <= 1.0e-3 {
+                continue;
+            }
+            if e <= mu {
+                below = below.max(e);
+            } else {
+                above = above.min(e);
+            }
+        }
+    }
+    above - below
+}
+
+/// `Σ f (1 − f)` over the levels of one spin: zero where each is full or empty.
+fn partly_filled(locals: &[LocalP], mu: f64, width: f64) -> f64 {
+    let mut sum = 0.0;
+    for l in locals {
+        for (band, e) in l.eps.iter().enumerate() {
+            let f = occupation(*e, mu, width);
+            if f * (1.0 - f) > 1.0e-14 {
+                sum += f * (1.0 - f) * core_norm(l, band);
+            }
+        }
+    }
+    sum
+}
+
 fn common_fermi(locals: &[LocalP], target: f64, width: f64) -> f64 {
+    // Far enough out for a channel with no electrons at any width.
+    let margin = 20.0 + 50.0 * width;
     let mut lo = locals
         .iter()
         .flat_map(|l| l.eps.iter())
         .fold(f64::INFINITY, |m, e| m.min(*e))
-        - 20.0;
+        - margin;
     let mut hi = locals
         .iter()
         .flat_map(|l| l.eps.iter())
         .fold(f64::NEG_INFINITY, |m, e| m.max(*e))
-        + 20.0;
+        + margin;
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
         if electron_count(locals, mid, width) < target {
@@ -497,7 +538,13 @@ pub fn run_pm6_dc_periodic(
                 .to_string(),
         ));
     }
+    cell.check()?;
+    cell.check_atoms(molecule)?;
+    crate::pbc::kscf::check_cutoff(options.integral_cutoff)?;
+    dc.check()?;
     crate::pbc::kscf::reject_field(&options.scf)?;
+    let (charge, _) = crate::scf::charge_and_multiplicity(molecule, &options.scf)?;
+    crate::pbc::kscf::check_charge(cell, charge, &options.electrostatics)?;
 
     // **This is not Γ sampling, despite solving in real space** — worth stating, because the
     // resemblance is close enough to invite the wrong guard, and one was written and reverted
@@ -532,33 +579,22 @@ pub fn run_pm6_dc_periodic(
     // couple strongly. Deriving the region from the block set instead caps the
     // buffer at the integral range, and then widening it changes nothing —
     // which looks exactly like a converged answer while being a truncated one.
-    let view_shifts = cell.image_shifts(dc.buffer_radius);
+    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let view_shifts = cell.image_shifts_between(&positions, dc.buffer_radius);
     let pp = build_regions(molecule, cell, &part, &view_shifts, dc.buffer_radius);
     let largest_region = pp.regions.iter().map(|r| r.len()).max().unwrap_or(0);
 
-    // Electron count per cell, and the spin split.
-    let mut z_total = 0.0;
-    for atom in &molecule.atoms {
-        z_total += params.element(atom.z)?.core_charge;
+    options.smearing.check()?;
+    if matches!(options.smearing, crate::pbc::kscf::Smearing::Gaussian { width_ev } if width_ev > dc.fermi_width_ev)
+    {
+        return Err(Pm6Error::InvalidInput(
+            "divide-and-conquer fills its levels by the Fermi-Dirac function; Gaussian smearing \
+             needs the full SCF"
+                .to_string(),
+        ));
     }
-    let n_elec = z_total - options.scf.charge;
-    let multiplicity = options.scf.multiplicity.max(1);
-    let n_unpaired = (multiplicity - 1) as f64;
-    let unrestricted = match options.scf.reference {
-        Reference::Rhf => false,
-        Reference::Uhf => true,
-        Reference::Auto => n_unpaired > 0.0,
-    };
-    let (target_alpha, target_beta) = if unrestricted {
-        (0.5 * (n_elec + n_unpaired), 0.5 * (n_elec - n_unpaired))
-    } else {
-        (0.5 * n_elec, 0.5 * n_elec)
-    };
-    if target_beta < -1.0e-9 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "multiplicity {multiplicity} needs more electrons than the cell's {n_elec}"
-        )));
-    }
+    let (unrestricted, target_alpha, target_beta) =
+        crate::pbc::kscf::spin_channels(molecule, params, basis.nao, &options.scf)?;
 
     // Neutral-atom starting density.
     let mut p_alpha = RealSpaceBlocks {
@@ -588,11 +624,10 @@ pub fn run_pm6_dc_periodic(
         dc.damping
     };
     let mut mixer = super::mixer::PulayMixer::new(8, 1.0 - damping);
-    // An explicit smearing request governs the chemical-potential search, since
-    // a caller asking for 0.1 eV of broadening means it here as much as in the
-    // zone-sampled path. `Smearing::None` falls back to the divide-and-conquer
-    // width, which exists to keep the level search differentiable rather than to
-    // model a temperature, and so must stay non-zero.
+    // A smearing wider than the divide-and-conquer width governs the chemical-potential search,
+    // since a caller asking for 0.1 eV of broadening means it here as much as in the zone-sampled
+    // path. That width exists to keep the level search differentiable rather than to model a
+    // temperature, and so must stay non-zero.
     let width = match options.smearing {
         crate::pbc::kscf::Smearing::None => dc.fermi_width_ev,
         crate::pbc::kscf::Smearing::FermiDirac { width_ev }
@@ -605,11 +640,14 @@ pub fn run_pm6_dc_periodic(
     let mut occupations: Vec<Vec<f64>> = Vec::new();
     let mut phi = vec![0.0; natoms];
     let mut converged = false;
+    let mut open = 0.0;
+    let mut gap = f64::INFINITY;
     let mut iterations = 0;
     let mut energy_prev = f64::INFINITY;
     let mut last_ratio = f64::INFINITY;
 
     for iter in 0..options.scf.max_scf {
+        crate::interrupt::check()?;
         iterations = iter + 1;
         let mut p_tot0 = p_alpha.h0.clone();
         for (v, b) in p_tot0.as_mut_slice().iter_mut().zip(p_beta.h0.as_slice()) {
@@ -655,9 +693,13 @@ pub fn run_pm6_dc_periodic(
         let loc_a = solve_subsystems(&f_alpha, &basis, &pp)?;
         let mu_a = common_fermi(&loc_a, target_alpha, width);
         let new_alpha = assemble_blocks(&loc_a, &basis, &translations, mu_a, width);
+        open = partly_filled(&loc_a, mu_a, width);
+        gap = local_gap(&loc_a, mu_a);
         let (new_beta, eps_b, mu_b) = if unrestricted {
             let loc_b = solve_subsystems(&f_beta, &basis, &pp)?;
             let mu_b = common_fermi(&loc_b, target_beta, width);
+            open += partly_filled(&loc_b, mu_b, width);
+            gap = gap.min(local_gap(&loc_b, mu_b));
             (
                 assemble_blocks(&loc_b, &basis, &translations, mu_b, width),
                 loc_b.iter().map(|l| l.eps.clone()).collect::<Vec<_>>(),
@@ -743,6 +785,17 @@ pub fn run_pm6_dc_periodic(
             error: last_ratio,
         });
     }
+    if width <= dc.fermi_width_ev {
+        super::refuse_partly_filled(open)?;
+        if gap < SMALL_GAP {
+            return Err(Pm6Error::InvalidInput(format!(
+                "divide-and-conquer needs a system with a gap, and here the levels of the regions \
+                 around the Fermi energy are only {gap:.2} eV apart. That is so in a metal, where the \
+                 energy can be tenths of an eV per atom off, and it can come from the cut ends of a \
+                 region in an insulator. Use the full SCF, or for an insulator a larger core_size."
+            )));
+        }
+    }
 
     let mut p_tot0 = p_alpha.h0.clone();
     for (v, b) in p_tot0.as_mut_slice().iter_mut().zip(p_beta.h0.as_slice()) {
@@ -784,25 +837,6 @@ pub fn run_pm6_dc_periodic(
     let total_ev = electronic + core_ev + correction_ev + long_range_ev;
     let n_atoms = natoms.max(1) as f64;
 
-    let mut homo = f64::NEG_INFINITY;
-    let mut lumo = f64::INFINITY;
-    for b in &bands {
-        for e in b {
-            if *e <= fermi && *e > homo {
-                homo = *e;
-            }
-            if *e > fermi && *e < lumo {
-                lumo = *e;
-            }
-        }
-    }
-    let homo_ev = homo.is_finite().then_some(homo);
-    let lumo_ev = lumo.is_finite().then_some(lumo);
-    let band_gap_ev = match (homo_ev, lumo_ev) {
-        (Some(h), Some(l)) if l > h => Some(l - h),
-        _ => None,
-    };
-
     let mut density_blocks = p_alpha.clone();
     for (v, b) in density_blocks
         .h0
@@ -821,12 +855,10 @@ pub fn run_pm6_dc_periodic(
     let scf = KpointResult {
         density: p_tot0,
         density_blocks,
-        // Divide-and-conquer assembles its density from local diagonalisations rather than from
-        // Bloch states, so there is no spin-resolved block set of the kind the perturbation
-        // theory wants. `None` says so; DFPT refuses a DC solution anyway.
-        density_blocks_alpha: None,
-        density_blocks_beta: None,
-        // Same reason: the divide-and-conquer level search produces one common Fermi level, not
+        // The gradient takes the exchange from these.
+        density_blocks_alpha: unrestricted.then_some(p_alpha),
+        density_blocks_beta: unrestricted.then_some(p_beta),
+        // `None`: the divide-and-conquer level search produces one common Fermi level, not
         // a per-spin chemical potential of the kind an unrestricted response fills from.
         fermi_beta_ev: None,
         bands,
@@ -861,9 +893,14 @@ pub fn run_pm6_dc_periodic(
         energy_zero_broadening_ev: total_ev,
         energy_per_atom_ev: total_ev / n_atoms,
         charges: q,
-        homo_ev,
-        lumo_ev,
-        band_gap_ev,
+        // A subsystem's levels at the edge of its buffer are not the crystal's, so the levels next
+        // to the Fermi energy are no band edges.
+        homo_ev: None,
+        lumo_ev: None,
+        // The levels are those of overlapping regions, which hold no whole number of electrons:
+        // nothing here tells a gap from the spacing of a metal's.
+        band_gap_ev: None,
+        bands_beta: None,
         iterations,
         converged,
         unrestricted,

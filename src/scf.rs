@@ -11,12 +11,14 @@
 use crate::basis::Basis;
 use crate::constants::{AU_DIPOLE_TO_DEBYE, EV_TO_KCAL};
 use crate::error::{Pm6Error, Result};
-use crate::fock::{build_fock, build_fock_spin};
+use crate::fock::add_two_electron;
 use crate::hamiltonian::{build_core_with_field, CoreHamiltonian};
-use crate::linalg::{symmetric_eigen, Matrix};
+use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm6Parameters;
 use crate::repulsion::core_core_energy;
+use crate::scf_engine::{self, Controls, Problem};
+use crate::scramble::Scrambler;
 use crate::system::Molecule;
 
 /// How far the worst of two convergence criteria is from its own tolerance, as a ratio.
@@ -95,6 +97,13 @@ pub struct Pm6Options {
     pub reference: Reference,
     /// PM6 method variant: which post-SCF corrections (D3/H4/X) to add.
     pub variant: crate::corrections::Variant,
+    /// Not a setting; see [`crate::corrections::CorrectionOptions::heat_terms`].
+    #[doc(hidden)]
+    pub heat_terms: bool,
+    /// Add MOPAC's molecular-mechanics correction to the rotation about `CO–NH` bonds
+    /// ([`crate::corrections::amide`]). `false`, the default, is MOPAC with the keyword `NOMM`;
+    /// `true` is MOPAC without it.
+    pub mm_correction: bool,
     /// How the H4 covalent selection gate is applied.
     ///
     /// [`H4Smoothing::Mopac`](crate::corrections::h4::H4Smoothing::Mopac) (the default) is
@@ -139,17 +148,15 @@ pub struct Pm6Options {
     /// `(1−λ)·P_new + λ·P_old`. Slows early-iteration charge sloshing, which —
     /// together with the level shift — keeps the SCF in the physical basin.
     pub damping: f64,
-    /// Transition-metal d-block penalty (eV) added to the metal d-orbital Fock
-    /// diagonal at iteration 0 and linearly annealed to zero over
-    /// `d_penalty_iters`. This raises the metal d orbitals early so electrons
-    /// stay on the ligands (the physical charge distribution), then relaxes to
-    /// the true Fock — steering open-shell transition-metal SCF away from the
-    /// unphysical metal-anion collapse that a plain iteration / level shift
-    /// cannot escape (the collapse fills the *low* metal-d orbitals, which a
-    /// virtual-space shift leaves untouched).
-    pub d_penalty_start: f64,
-    /// Number of iterations over which `d_penalty_start` anneals to zero.
-    pub d_penalty_iters: usize,
+    /// Look for the ground state (default `true`).
+    ///
+    /// An SCF iteration ends at a stationary point, which can be a saddle or an excited state far
+    /// above the ground state, above all at symmetric geometries and for open shells. With this on,
+    /// a state found unstable is followed downhill, and open shells and molecules with a small gap
+    /// are also started from other densities (see `scf_engine`). That takes from a few to some
+    /// hundred times as long as one SCF run. Off, the first stationary point is the answer, whatever it is,
+    /// and [`Pm6Result::stable`] is `None`.
+    pub check_stability: bool,
     /// Optional CPHF/Hessian interaction cutoff radius `r_off` (Bohr). When set,
     /// the coupled-perturbed response damps atom-pair contributions smoothly to
     /// zero between `r_off − 2` and `r_off` (a C² quintic switch), so distant
@@ -192,14 +199,15 @@ impl Default for Pm6Options {
             adiis_switch: 0.1,
             reference: Reference::Auto,
             variant: crate::corrections::Variant::Pm6,
+            heat_terms: true,
+            mm_correction: false,
             h4_smoothing: crate::corrections::h4::H4Smoothing::Mopac,
             correction_cutoffs: crate::corrections::CorrectionCutoffs::default(),
             cell: None,
             electric_field: None,
             level_shift_ev: 0.0,
             damping: 0.0,
-            d_penalty_start: 0.0,
-            d_penalty_iters: 0,
+            check_stability: true,
             hessian_cutoff: None,
             hessian_memory_mb: 1024,
             cphf_max_iterations: DEFAULT_CPHF_MAX_ITERATIONS,
@@ -219,30 +227,13 @@ impl Pm6Options {
     pub fn correction_options(&self) -> crate::corrections::CorrectionOptions {
         crate::corrections::CorrectionOptions {
             variant: self.variant,
+            heat_terms: self.heat_terms,
+            mm_correction: self.mm_correction,
             h4_smoothing: self.h4_smoothing,
             cutoffs: self.correction_cutoffs,
             cell: self.cell,
         }
     }
-}
-
-/// Apply a Saunders–Hillier level shift to a Fock matrix before diagonalization:
-/// `F' = F + shift·(I − P)`, raising the virtual space by ~`shift`. `P` is the
-/// (idempotent, orthonormal-basis) density projector for the spin channel
-/// (occupation 1 per orbital); for RHF pass `½P_tot`.
-fn level_shift(f: &Matrix, p_proj: &Matrix, shift: f64) -> Matrix {
-    if shift == 0.0 {
-        return f.clone();
-    }
-    let mut out = f.clone();
-    let n = f.rows;
-    for i in 0..n {
-        for j in 0..n {
-            let ident = if i == j { 1.0 } else { 0.0 };
-            out[(i, j)] += shift * (ident - p_proj[(i, j)]);
-        }
-    }
-    out
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +254,7 @@ pub struct Pm6Result {
     pub total_ev: f64,
     pub heat_of_formation_kcal: f64,
     pub charges: Vec<f64>,
+    /// About the centre of mass, which matters for an ion alone.
     pub dipole_debye: Vec3,
     pub dipole_magnitude: f64,
     /// Highest occupied orbital energy over **both** spin channels (eV).
@@ -285,6 +277,10 @@ pub struct Pm6Result {
     pub converged: bool,
     /// True when the UHF (open-shell) path was used.
     pub unrestricted: bool,
+    /// Whether the state is a minimum of the energy within its reference: `Some(false)` if the
+    /// energy still falls along some rotation of the orbitals, `None` if that was not checked
+    /// ([`Pm6Options::check_stability`] off). A minimum need not be the lowest one.
+    pub stable: Option<bool>,
     /// `⟨S²⟩` for the unrestricted determinant; `None` for a closed shell, where it is exactly
     /// zero by construction.
     ///
@@ -353,6 +349,7 @@ struct ScfState {
     /// meant to say "by how much" never said anything.
     error: f64,
     unrestricted: bool,
+    stable: Option<bool>,
 }
 
 /// Enable faer's multi-threaded (rayon) parallelism once per process. faer 0.24
@@ -383,6 +380,28 @@ pub enum ScfGuess {
     Unrestricted(Matrix, Matrix),
 }
 
+impl ScfGuess {
+    /// The densities of a converged state, to follow it to a geometry nearby.
+    pub(crate) fn near(state: Option<&Pm6Result>) -> Self {
+        match state {
+            None => Self::Sad,
+            Some(s) => match &s.spin_density {
+                None => Self::Restricted(s.density.clone()),
+                Some(spin) => {
+                    let half = |sign: f64| {
+                        let mut m = s.density.clone();
+                        for (v, d) in m.as_mut_slice().iter_mut().zip(spin.as_slice()) {
+                            *v = 0.5 * (*v + sign * d);
+                        }
+                        m
+                    };
+                    Self::Unrestricted(half(1.0), half(-1.0))
+                }
+            },
+        }
+    }
+}
+
 pub fn run_pm6(
     molecule: &Molecule,
     params: &Pm6Parameters,
@@ -399,19 +418,7 @@ pub fn run_pm6_from(
     guess: &ScfGuess,
 ) -> Result<Pm6Result> {
     enable_faer_parallelism();
-    let charge =
-        reconcile_scalar_metadata("charge", molecule.charge, options.charge, 0.0, 1.0e-12)?;
-    let multiplicity = reconcile_usize_metadata(
-        "multiplicity",
-        molecule.multiplicity,
-        options.multiplicity,
-        1,
-    )?;
-    if multiplicity < 1 {
-        return Err(Pm6Error::InvalidInput(
-            "multiplicity must be >= 1".to_string(),
-        ));
-    }
+    let (charge, multiplicity) = charge_and_multiplicity(molecule, options)?;
     let timing = std::env::var("PM6_TIMING").is_ok();
     let t_all = std::time::Instant::now();
     let basis = Basis::build(molecule, params)?;
@@ -424,26 +431,7 @@ pub fn run_pm6_from(
         );
     }
 
-    let mut n_elec = 0.0;
-    for atom in &molecule.atoms {
-        n_elec += params.element(atom.z)?.core_charge;
-    }
-    n_elec -= charge;
-    let n_elec_int = n_elec.round() as i64;
-    if (n_elec - n_elec_int as f64).abs() > 1.0e-6 || n_elec_int < 0 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "invalid electron count {n_elec}"
-        )));
-    }
-    let n_unpaired = (multiplicity - 1) as i64;
-    if (n_elec_int - n_unpaired) < 0 || (n_elec_int - n_unpaired) % 2 != 0 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "electron count {n_elec_int} is incompatible with multiplicity {} (need same parity)",
-            multiplicity
-        )));
-    }
-    let n_alpha = ((n_elec_int + n_unpaired) / 2) as usize;
-    let n_beta = ((n_elec_int - n_unpaired) / 2) as usize;
+    let (n_alpha, n_beta) = count_electrons(molecule, params, basis.nao, charge, multiplicity)?;
 
     // Restricted vs unrestricted: honour an explicit request, else pick by shell.
     let use_uhf = match options.reference {
@@ -458,48 +446,12 @@ pub fn run_pm6_from(
             false
         }
     };
-    // Open-shell transition-metal systems can collapse to an unphysical
-    // charge-transfer minimum without a level shift. When the caller has not
-    // set one, default to a moderate shift for the UHF path; it guides the SCF
-    // to the aufbau state and does not change the converged energy of a
-    // well-behaved case (Saunders–Hillier).
-    let has_open_d = use_uhf
-        && molecule
-            .atoms
-            .iter()
-            .any(|a| params.element(a.z).map(|e| e.has_d()).unwrap_or(false));
-    let run_scf = |shift: f64, damping: f64, d_pen: f64, d_pen_iters: usize| -> Result<ScfState> {
-        let mut opts = options.clone();
-        opts.level_shift_ev = shift;
-        opts.damping = damping;
-        opts.d_penalty_start = d_pen;
-        opts.d_penalty_iters = d_pen_iters;
-        if use_uhf {
-            uhf_loop(
-                molecule, &basis, params, &core, n_alpha, n_beta, &opts, guess,
-            )
-        } else {
-            rhf_loop(molecule, &basis, params, &core, n_alpha, &opts, guess)
-        }
-    };
-    // Open-shell transition-metal SCF collapses to an unphysical metal-anion
-    // fixed point from any guess (a genuine lower/adjacent SCF solution; the
-    // Hamiltonian itself is bit-exact vs MOPAC). A metal-d Fock penalty, held
-    // high early and annealed to zero, keeps electrons on the ligands and
-    // tracks the physical basin down to the true (penalty-free) fixed point.
-    // Level shift + damping alone cannot escape it (the collapse fills the low
-    // metal-d orbitals, which a virtual-space shift leaves untouched).
-    let state = if options.level_shift_ev != 0.0 || options.damping != 0.0 {
-        run_scf(options.level_shift_ev, options.damping, 0.0, 0)?
-    } else if has_open_d {
-        // Anneal a 60 eV metal-d penalty over 60 iterations, with mild damping.
-        // Recovers the physical basin for several open-shell TM halides; for the
-        // remainder it is at worst neutral (the penalty vanishes before
-        // convergence, so any converged result is a true fixed point).
-        run_scf(0.0, 0.3, 60.0, 60)?
+    let counts = if use_uhf {
+        vec![n_alpha, n_beta]
     } else {
-        run_scf(0.0, 0.0, 0.0, 0)?
+        vec![n_alpha]
     };
+    let state = solve(molecule, &basis, params, &core, counts, options, guess)?;
     if timing {
         eprintln!(
             "[timing] SCF ({} iters): {:.3}s",
@@ -518,6 +470,11 @@ pub fn run_pm6_from(
     let correction_ev =
         crate::corrections::correction_energy_opts(molecule, options.correction_options());
     let total_ev = state.electronic_ev + core_ev + correction_ev;
+    if !total_ev.is_finite() {
+        return Err(Pm6Error::InvalidInput(format!(
+            "the energy of this geometry is {total_ev}"
+        )));
+    }
 
     let mut e_isol_sum = 0.0;
     let mut eheat_sum = 0.0;
@@ -539,7 +496,8 @@ pub fn run_pm6_from(
     // perturbation. One definition, so the observable and the operator cannot drift apart.
     let charges = crate::dipole::net_charges(molecule, params, &basis, &state.density)?;
     let dip = crate::dipole::dipole_au(molecule, params, &basis, &state.density, &charges)?;
-    let dipole_debye = dip * AU_DIPOLE_TO_DEBYE;
+    let dipole_debye =
+        crate::dipole::about_centre_of_mass(molecule, params, dip, &charges)? * AU_DIPOLE_TO_DEBYE;
     let dipole_magnitude = dipole_debye.norm();
 
     let nao = basis.nao;
@@ -604,6 +562,7 @@ pub fn run_pm6_from(
         iterations: state.iterations,
         converged: state.converged,
         unrestricted: state.unrestricted,
+        stable: state.stable,
         spin_squared: spin_sq,
         spin_squared_exact: spin_sq_exact,
     })
@@ -649,6 +608,10 @@ fn sad_density(molecule: &Molecule, basis: &Basis, params: &Pm6Parameters) -> Re
         let elem = params.element(atom.z)?;
         let off = basis.atom_offset[ia];
         let n = basis.atom_norb[ia];
+        if n == 0 {
+            // A lanthanide sparkle: a core without orbitals.
+            continue;
+        }
         // MOPAC initial shell occupancies (ios/iop/iod), spherically averaged.
         p[(off, off)] = elem.occ_s;
         if n >= 4 {
@@ -667,17 +630,117 @@ fn sad_density(molecule: &Molecule, basis: &Basis, params: &Pm6Parameters) -> Re
     Ok(p)
 }
 
-/// Build a density `P = w Σ_{k<n_occ} c_k c_kᵀ` from MO coefficients (`w` = 2 for RHF, 1 for UHF).
-fn density_from_coeff(c: &Matrix, n_occ: usize, weight: f64) -> Matrix {
-    let nao = c.rows;
-    if nao == 0 {
-        return Matrix::zeros(0, 0);
+/// The α and β electrons of a system with this charge and multiplicity, which have to exist and to fit
+/// into `nao` orbitals.
+pub(crate) fn count_electrons(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    nao: usize,
+    charge: f64,
+    multiplicity: usize,
+) -> Result<(usize, usize)> {
+    let mut n_elec = -charge;
+    for atom in &molecule.atoms {
+        n_elec += params.element(atom.z)?.core_charge;
     }
-    if n_occ == 0 {
-        return Matrix::zeros(nao, nao);
+    let rounded = n_elec.round();
+    // Written so that a charge that is not a number fails too.
+    let whole = (n_elec - rounded).abs() <= 1.0e-6 && rounded >= 0.0;
+    if !whole {
+        return Err(Pm6Error::InvalidInput(format!(
+            "invalid electron count {n_elec} (total charge {charge})"
+        )));
     }
-    // P = weight · C_occ C_occᵀ, directly into the row-major result.
-    c.leading_columns_gram(n_occ, weight)
+    if rounded > 2.0 * nao as f64 {
+        return Err(Pm6Error::InvalidInput(format!(
+            "{rounded} electrons do not fit into {nao} orbitals (total charge {charge})"
+        )));
+    }
+    let n = rounded as usize;
+    let unpaired = multiplicity.saturating_sub(1);
+    if unpaired > n || !(n - unpaired).is_multiple_of(2) {
+        return Err(Pm6Error::InvalidInput(format!(
+            "electron count {n} is incompatible with multiplicity {multiplicity} (need same parity)"
+        )));
+    }
+    let (n_alpha, n_beta) = ((n + unpaired) / 2, (n - unpaired) / 2);
+    if n_alpha > nao {
+        return Err(Pm6Error::InvalidInput(format!(
+            "multiplicity {multiplicity} puts {n_alpha} alpha electrons into {nao} orbitals"
+        )));
+    }
+    Ok((n_alpha, n_beta))
+}
+
+/// The charge and the multiplicity of a calculation: those of the options, or of the molecule where
+/// the options leave them at their defaults. Two different settings are an error.
+pub(crate) fn charge_and_multiplicity(
+    molecule: &Molecule,
+    options: &Pm6Options,
+) -> Result<(f64, usize)> {
+    let charge =
+        reconcile_scalar_metadata("charge", molecule.charge, options.charge, 0.0, 1.0e-12)?;
+    let multiplicity = reconcile_usize_metadata(
+        "multiplicity",
+        molecule.multiplicity,
+        options.multiplicity,
+        1,
+    )?;
+    if multiplicity < 1 {
+        return Err(Pm6Error::InvalidInput(
+            "multiplicity must be >= 1".to_string(),
+        ));
+    }
+    check_positions(molecule)?;
+    let field = options.electric_field.unwrap_or_else(Vec3::zero);
+    if field.to_array().iter().any(|x| !x.is_finite()) {
+        return Err(Pm6Error::InvalidInput(
+            "a component of the electric field is not a finite number".to_string(),
+        ));
+    }
+    Ok((charge, multiplicity))
+}
+
+/// Refuse a coordinate that is no number, and two atoms in one place: without this the SCF fails for
+/// no reason that it could name.
+fn check_positions(molecule: &Molecule) -> Result<()> {
+    let at: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    if let Some(i) = at
+        .iter()
+        .position(|r| r.to_array().iter().any(|x| !x.is_finite()))
+    {
+        return Err(Pm6Error::InvalidInput(format!(
+            "a coordinate of atom {} is not a finite number",
+            i + 1
+        )));
+    }
+    for (i, a) in at.iter().enumerate() {
+        if let Some(j) = at[..i]
+            .iter()
+            .position(|b| (*a - *b).norm() < crate::neighbors::COINCIDENT)
+        {
+            return Err(Pm6Error::InvalidInput(format!(
+                "atoms {} and {} are in the same place",
+                j + 1,
+                i + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An ion in a uniform field is pulled along it for ever: it has no geometry of lowest energy.
+pub(crate) fn refuse_field_on_ion(molecule: &Molecule, options: &Pm6Options) -> Result<()> {
+    let (charge, _) = charge_and_multiplicity(molecule, options)?;
+    let field = options.electric_field.map_or(0.0, |f| f.norm());
+    if charge == 0.0 || field == 0.0 {
+        return Ok(());
+    }
+    Err(Pm6Error::InvalidInput(
+        "an ion in a uniform electric field has no stationary geometry: the field accelerates it. \
+         Optimize without the field, or a neutral system"
+            .to_string(),
+    ))
 }
 
 fn reconcile_scalar_metadata(
@@ -721,612 +784,130 @@ fn reconcile_usize_metadata(
     })
 }
 
-fn commutator(f: &Matrix, p: &Matrix) -> Matrix {
-    let fp = f.matmul(p);
-    let pf = p.matmul(f);
-    let mut e = fp;
-    for (ev, pv) in e.as_mut_slice().iter_mut().zip(pf.as_slice()) {
-        *ev -= *pv;
-    }
-    e
-}
-
-fn rms_diff(a: &Matrix, b: &Matrix) -> f64 {
-    let n = a.as_slice().len().max(1);
-    (a.as_slice()
-        .iter()
-        .zip(b.as_slice())
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f64>()
-        / n as f64)
-        .sqrt()
-}
-
-fn rhf_loop(
+/// The ground state for `counts` occupied orbitals per channel (one channel: closed shell), or, from
+/// a `guess` that is not [`ScfGuess::Sad`], the minimum next to it.
+fn solve(
     molecule: &Molecule,
     basis: &Basis,
     params: &Pm6Parameters,
     core: &CoreHamiltonian,
-    n_occ: usize,
+    counts: Vec<usize>,
     options: &Pm6Options,
     guess: &ScfGuess,
 ) -> Result<ScfState> {
-    let nao = basis.nao;
-    let mut density = match guess {
-        ScfGuess::Sad => sad_density(molecule, basis, params)?,
-        ScfGuess::Restricted(p) => p.clone(),
-        // An unrestricted guess reaching the restricted loop: the total density is the part of
-        // it this loop can represent.
-        ScfGuess::Unrestricted(pa, pb) => {
-            let mut p = pa.clone();
-            for (dst, src) in p.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-                *dst += *src;
-            }
-            p
-        }
+    let electrons = match counts[..] {
+        [n] => 2 * n,
+        _ => counts.iter().sum(),
     };
-    let mut e_old = 0.0;
-    let mut mo_energies = vec![0.0; nao];
-    let mut mo_coeff = Matrix::zeros(nao, nao);
-    let mut converged = false;
-    let mut iterations = 0;
-    // Set every iteration; what survives the loop belongs to the last one.
-    let mut worst_ratio = f64::INFINITY;
-    let mut diis_f: Vec<Matrix> = Vec::new();
-    let mut diis_e: Vec<Matrix> = Vec::new();
-    let mut diis_d: Vec<Matrix> = Vec::new();
-    let max_diis = 8;
-    let accel = if options.use_diis {
-        options.accelerator
-    } else {
-        ScfAccelerator::None
-    };
-    // Whether the density history will ever be read. Only A-DIIS looks at it.
-    let wants_adiis = matches!(accel, ScfAccelerator::AdiisCdiis);
-    let timing = std::env::var("PM6_TIMING").is_ok();
-    let (mut t_fock, mut t_eigen) = (0.0f64, 0.0f64);
-
-    for iter in 0..options.max_scf {
-        iterations = iter + 1;
-        let t0 = std::time::Instant::now();
-        let f = build_fock(molecule, basis, params, core, &density)?;
-        if timing {
-            t_fock += t0.elapsed().as_secs_f64();
-        }
-        let e_elec = 0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f));
-        let err = commutator(&f, &density);
-        let err_norm = err.as_slice().iter().map(|x| x * x).sum::<f64>().sqrt();
-
-        // History (Fock, commutator, density) for CDIIS / A-DIIS.
-        diis_f.push(f.clone());
-        diis_e.push(err);
-        // The density history is A-DIIS's alone: `diis_extrapolate` reads only the Fock and
-        // commutator histories. Keeping it unconditionally held a third of the DIIS memory —
-        // `max_diis` full `M²` matrices — for a solver that was never going to be called.
-        if wants_adiis {
-            diis_d.push(density.clone());
-        }
-        if diis_f.len() > max_diis {
-            diis_f.remove(0);
-            diis_e.remove(0);
-            if wants_adiis {
-                diis_d.remove(0);
-            }
-        }
-
-        let f_use = match accel {
-            ScfAccelerator::None => f,
-            ScfAccelerator::Cdiis => {
-                diis_extrapolate(&diis_f, &diis_e).unwrap_or_else(|| f.clone())
-            }
-            ScfAccelerator::AdiisCdiis => {
-                if err_norm > options.adiis_switch {
-                    adiis_extrapolate(&diis_d, &diis_f).unwrap_or_else(|| f.clone())
-                } else {
-                    diis_extrapolate(&diis_f, &diis_e).unwrap_or_else(|| f.clone())
-                }
-            }
-        };
-        // Level shift and damping. These were read only by `uhf_loop` until 0.2.6, so a
-        // closed-shell caller who set `level_shift_ev` or `damping` — from Rust, from Python's
-        // `scf={...}`, or from either command line — got no effect and no warning. Measured on
-        // water: the energy and the LUMO were bit-identical with `level_shift_ev = 5.0`,
-        // `damping = 0.5` and `use_diis = False`.
-        //
-        // (This also retires a supporting observation in the 0.2.5 changelog. The SrTiO₃
-        // investigation noted that "`level_shift_ev` and `damping` alter nothing, to five
-        // decimals" while ruling out a second SCF solution. They altered nothing because
-        // SrTiO₃ is closed-shell and the options were no-ops. The conclusion stands on its own
-        // evidence — a 0.517 eV step with identical slopes either side and an unchanged
-        // iteration count — but that sentence was measuring this bug.)
-        let shift = options.level_shift_ev;
-        let f_shifted = if shift != 0.0 {
-            // `level_shift` wants the spin projector (occupation 1); RHF's density carries 2.
-            let mut half = density.clone();
-            for v in half.as_mut_slice() {
-                *v *= 0.5;
-            }
-            level_shift(&f_use, &half, shift)
-        } else {
-            f_use
-        };
-        let t1 = std::time::Instant::now();
-        let (mut eps, c) = symmetric_eigen(&f_shifted)?;
-        if timing {
-            t_eigen += t1.elapsed().as_secs_f64();
-        }
-        // `F' = F + shift(I − P)` leaves the occupied eigenvalues alone and raises every
-        // virtual one by exactly `shift`, so undoing it is subtraction rather than a second
-        // diagonalization. Reporting the shifted values would make the LUMO — and the
-        // HOMO–LUMO gap, and the molden `Ene=` line — move with a convergence aid, which is
-        // precisely the defect `uhf_loop` had and this release also fixes.
-        if shift != 0.0 {
-            for e in eps.iter_mut().skip(n_occ) {
-                *e -= shift;
-            }
-        }
-        let mut p_new = density_from_coeff(&c, n_occ, 2.0);
-        if options.damping > 0.0 {
-            let lambda = options.damping;
-            let old = density.as_slice().to_vec();
-            for (new, prev) in p_new.as_mut_slice().iter_mut().zip(&old) {
-                *new = (1.0 - lambda) * *new + lambda * *prev;
-            }
-        }
-        let dp = rms_diff(&p_new, &density);
-        let de = (e_elec - e_old).abs();
-
-        mo_energies = eps;
-        mo_coeff = c;
-        density = p_new;
-        e_old = e_elec;
-        // The commutator above belongs to the *pre-extrapolation* density.  In
-        // a DIIS step it can be small even when the extrapolated Fock produces
-        // a materially different density, which falsely accepted an excited
-        // UHF fixed point.  Density self-consistency is the authoritative
-        // condition here; the next iteration evaluates its commutator.
-        // How far the worst criterion still is from its own tolerance. Recorded every
-        // iteration so the value that survives the loop belongs to the last one, which is the
-        // one the caller wants to hear about.
-        worst_ratio = tolerance_ratio(de, options.e_tol, dp, options.p_tol);
-        if iter > 0 && de < options.e_tol && dp < options.p_tol {
-            converged = true;
-            break;
-        }
-    }
-    if timing {
-        eprintln!(
-            "[timing]   RHF fock: {:.3}s  eigen: {:.3}s  ({} iters)",
-            t_fock, t_eigen, iterations
-        );
-    }
-    let f_final = build_fock(molecule, basis, params, core, &density)?;
-    let electronic_ev =
-        0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f_final));
-
-    Ok(ScfState {
-        density,
-        spin_density: None,
-        mo_energies,
-        mo_coeff,
-        beta: None,
-        n_occ,
-        electronic_ev,
-        converged,
-        iterations,
-        error: worst_ratio,
-        unrestricted: false,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn uhf_loop(
-    molecule: &Molecule,
-    basis: &Basis,
-    params: &Pm6Parameters,
-    core: &CoreHamiltonian,
-    n_alpha: usize,
-    n_beta: usize,
-    options: &Pm6Options,
-    guess: &ScfGuess,
-) -> Result<ScfState> {
-    let nao = basis.nao;
-    // Transition-metal d AOs to penalize during annealing (open-shell d collapse fix).
-    let d_pen_aos: Vec<usize> = if options.d_penalty_start > 0.0 {
-        basis
-            .aos
+    // The superposition of neutral atoms, scaled to the electrons there are: a cation started with
+    // those of the neutral atoms has an energy that A-DIIS never leaves again. It is split by the
+    // numbers of the two spins.
+    let sad = sad_density(molecule, basis, params)?;
+    let present: f64 = (0..basis.nao).map(|i| sad[(i, i)]).sum();
+    let split = |p: &Matrix, held: f64| -> Vec<Matrix> {
+        let per_orbital = if counts.len() == 1 { 2.0 } else { 1.0 };
+        counts
             .iter()
-            .enumerate()
-            .filter(|(_, ao)| {
-                ao.orb >= 4 && params.element(ao.z).map(|e| !e.main_group).unwrap_or(false)
-            })
-            .map(|(i, _)| i)
+            .map(|&n| scaled(p, per_orbital * n as f64 / held.max(1.0e-12)))
             .collect()
+    };
+    let atoms = if present > 0.0 {
+        split(&sad, present)
     } else {
-        Vec::new()
+        // Every atom gave its electrons away and some came back: spread them evenly.
+        split(&Matrix::identity(basis.nao), basis.nao as f64)
     };
-    // SAD guess split by spin population; the different α/β aufbau counts break spin symmetry.
-    let (mut pa, mut pb) = match guess {
-        ScfGuess::Unrestricted(a, b) => (a.clone(), b.clone()),
-        ScfGuess::Restricted(p) => {
-            // Halving a closed-shell density gives α = β, which is a stationary point of the
-            // unrestricted equations: the loop would never leave it. Splitting by the aufbau
-            // counts breaks that symmetry the same way the SAD guess does.
-            let n_tot = (n_alpha + n_beta).max(1) as f64;
-            let mut a = p.clone();
-            for v in a.as_mut_slice() {
-                *v *= n_alpha as f64 / n_tot;
-            }
-            let mut b = p.clone();
-            for v in b.as_mut_slice() {
-                *v *= n_beta as f64 / n_tot;
-            }
-            (a, b)
-        }
-        ScfGuess::Sad => {
-            let sad = sad_density(molecule, basis, params)?;
-            let n_tot = (n_alpha + n_beta).max(1) as f64;
-            let (fa, fb) = (n_alpha as f64 / n_tot, n_beta as f64 / n_tot);
-            let mut a = sad.clone();
-            for v in a.as_mut_slice() {
-                *v *= fa;
-            }
-            let mut b = sad;
-            for v in b.as_mut_slice() {
-                *v *= fb;
-            }
-            (a, b)
-        }
+    let near = match guess {
+        ScfGuess::Sad => None,
+        ScfGuess::Restricted(p) => Some(split(p, electrons as f64)),
+        ScfGuess::Unrestricted(a, b) if counts.len() == 1 => Some(vec![sum(a, b, 1.0)]),
+        ScfGuess::Unrestricted(a, b) => Some(vec![a.clone(), b.clone()]),
     };
-    let mut e_old = 0.0;
-    let mut eps_a = vec![0.0; nao];
-    let mut c_a = Matrix::zeros(nao, nao);
-    // The beta channel used to be diagonalized and discarded. Keeping it is what lets an
-    // open-shell molden file carry both spins, and what makes the reported HOMO/LUMO the
-    // frontier of the *system* rather than of the alpha channel alone.
-    let mut eps_b = vec![0.0; nao];
-    let mut c_b = Matrix::zeros(nao, nao);
-    let mut converged = false;
-    let mut iterations = 0;
-    // Set every iteration; what survives the loop belongs to the last one.
-    let mut worst_ratio = f64::INFINITY;
-
-    let mut hist_fa: Vec<Matrix> = Vec::new();
-    let mut hist_fb: Vec<Matrix> = Vec::new();
-    let mut hist_err: Vec<Matrix> = Vec::new();
-    let max_diis = 8;
-    // The RHF A-DIIS implementation extrapolates one density/Fock pair.  It
-    // cannot be reused for UHF without a spin-resolved energy functional.
-    // Plain UHF iterations are robust from the SAD spin guess; only an
-    // explicitly requested CDIIS mode uses the paired-Fock extrapolator.
-    let use_cdiis = options.use_diis && options.accelerator == ScfAccelerator::Cdiis;
-
-    for iter in 0..options.max_scf {
-        iterations = iter + 1;
-        let mut p_tot = pa.clone();
-        for (t, b) in p_tot.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-            *t += *b;
-        }
-        let fa = build_fock_spin(molecule, basis, params, core, &p_tot, &pa)?;
-        let fb = build_fock_spin(molecule, basis, params, core, &p_tot, &pb)?;
-
-        let e_elec = 0.5
-            * (p_tot.frobenius_dot(&core.h_core) + pa.frobenius_dot(&fa) + pb.frobenius_dot(&fb));
-
-        // Combined DIIS error = [F_a,P_a] ⊕ [F_b,P_b].
-        let ea = commutator(&fa, &pa);
-        let eb = commutator(&fb, &pb);
-        let mut err = Matrix::zeros(2 * nao, nao);
-        for i in 0..nao {
-            for j in 0..nao {
-                err[(i, j)] = ea[(i, j)];
-                err[(nao + i, j)] = eb[(i, j)];
-            }
-        }
-        let (fa_use, fb_use) = if use_cdiis {
-            hist_fa.push(fa.clone());
-            hist_fb.push(fb.clone());
-            hist_err.push(err);
-            if hist_fa.len() > max_diis {
-                hist_fa.remove(0);
-                hist_fb.remove(0);
-                hist_err.remove(0);
-            }
-            match diis_coeffs(&hist_err) {
-                Some(coeffs) => (combine(&hist_fa, &coeffs), combine(&hist_fb, &coeffs)),
-                None => (fa, fb),
-            }
+    let total = |p: &[Matrix]| match p {
+        [a, b] => sum(a, b, 1.0),
+        _ => p[0].clone(),
+    };
+    let two_electron = |p: &[Matrix], base: &Matrix| -> Result<Vec<Matrix>> {
+        let total = total(p);
+        let halved;
+        let spins = if p.len() == 1 {
+            halved = [scaled(&total, 0.5)];
+            &halved[..]
         } else {
-            (fa, fb)
+            p
         };
-
-        // Level shift (path only; the converged fixed point is unchanged).
-        let shift = options.level_shift_ev;
-        let mut fa_diag = level_shift(&fa_use, &pa, shift);
-        let mut fb_diag = level_shift(&fb_use, &pb, shift);
-        // Transition-metal d-block penalty, linearly annealed to zero (path
-        // only; vanishes before convergence so the fixed point is the true one).
-        if !d_pen_aos.is_empty() {
-            let frac = 1.0 - (iter as f64) / (options.d_penalty_iters.max(1) as f64);
-            let pen = options.d_penalty_start * frac.max(0.0);
-            if pen > 0.0 {
-                for &k in &d_pen_aos {
-                    fa_diag[(k, k)] += pen;
-                    fb_diag[(k, k)] += pen;
-                }
-            }
-        }
-        let (mut ea_eps, ca) = symmetric_eigen(&fa_diag)?;
-        let (mut eb_eps, cb) = symmetric_eigen(&fb_diag)?;
-        // Undo the shift on the reported eigenvalues. `F' = F + shift(I − P)` raises every
-        // *virtual* eigenvalue by exactly `shift` and leaves the occupied ones alone, so these
-        // are the eigenvalues of the shifted Fock, not the orbital energies — and they were
-        // what `Pm6Result::mo_energies`, `lumo_ev`, `homo_lumo_gap_ev` and the molden `Ene=`
-        // line reported. Measured on the methyl radical: `level_shift_ev = 5.0` moved the
-        // reported LUMO from 0.787419 to 5.787419 eV, exactly the shift. The comment above
-        // was right that the fixed point is unchanged, and that is a different claim from the
-        // reported spectrum being unchanged.
-        //
-        // The d-block penalty is deliberately *not* undone the same way: it is annealed to
-        // zero before convergence, so by the last iteration there is nothing to undo.
-        if shift != 0.0 {
-            for e in ea_eps.iter_mut().skip(n_alpha) {
-                *e -= shift;
-            }
-            for e in eb_eps.iter_mut().skip(n_beta) {
-                *e -= shift;
-            }
-        }
-        let mut pa_new = density_from_coeff(&ca, n_alpha, 1.0);
-        let mut pb_new = density_from_coeff(&cb, n_beta, 1.0);
-
-        let dp = rms_diff(&pa_new, &pa) + rms_diff(&pb_new, &pb);
-        // Density damping (path only): blend with the previous density.
-        let lambda = options.damping;
-        if lambda > 0.0 {
-            for (n, o) in pa_new.as_mut_slice().iter_mut().zip(pa.as_slice()) {
-                *n = (1.0 - lambda) * *n + lambda * *o;
-            }
-            for (n, o) in pb_new.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-                *n = (1.0 - lambda) * *n + lambda * *o;
-            }
-        }
-        let de = (e_elec - e_old).abs();
-        eps_a = ea_eps;
-        c_a = ca;
-        eps_b = eb_eps;
-        c_b = cb;
-        pa = pa_new;
-        pb = pb_new;
-        e_old = e_elec;
-        // See the RHF loop: `err_norm` is evaluated before DIIS extrapolation,
-        // so it must not by itself accept the newly generated density. Never
-        // accept convergence while the d-block penalty is still active.
-        let penalty_active = !d_pen_aos.is_empty() && iter < options.d_penalty_iters;
-        // How far the worst criterion still is from its own tolerance. Recorded every
-        // iteration so the value that survives the loop belongs to the last one, which is the
-        // one the caller wants to hear about.
-        worst_ratio = tolerance_ratio(de, options.e_tol, dp, options.p_tol);
-        if iter > 0 && !penalty_active && de < options.e_tol && dp < options.p_tol {
-            converged = true;
-            break;
-        }
-    }
-
-    let mut density = pa.clone();
-    for (t, b) in density.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-        *t += *b;
-    }
-    let mut spin = pa.clone();
-    for (s, b) in spin.as_mut_slice().iter_mut().zip(pb.as_slice()) {
-        *s -= *b;
-    }
-    // Final energy.
-    let fa = build_fock_spin(molecule, basis, params, core, &density, &pa)?;
-    let fb = build_fock_spin(molecule, basis, params, core, &density, &pb)?;
-    let electronic_ev =
-        0.5 * (density.frobenius_dot(&core.h_core) + pa.frobenius_dot(&fa) + pb.frobenius_dot(&fb));
-
+        spins
+            .iter()
+            .map(|spin| {
+                let mut f = base.clone();
+                add_two_electron(molecule, basis, params, core, &total, spin, &mut f)?;
+                Ok(f)
+            })
+            .collect()
+    };
+    let nothing = Matrix::zeros(basis.nao, basis.nao);
+    let scrambler = Scrambler::new(molecule, basis, params);
+    let problem = Problem {
+        scrambler: &scrambler,
+        nao: basis.nao,
+        n_occ: counts.clone(),
+        weight: if counts.len() == 1 { 2.0 } else { 1.0 },
+        h_core: &core.h_core,
+        fock: &|p| two_electron(p, &core.h_core),
+        response: &|p| two_electron(p, &nothing),
+        energy_offset: &|_| Ok(0.0),
+    };
+    let controls = Controls {
+        max_iter: options.max_scf,
+        e_tol: options.e_tol,
+        p_tol: options.p_tol,
+        accelerator: if options.use_diis {
+            options.accelerator
+        } else {
+            ScfAccelerator::None
+        },
+        adiis_switch: options.adiis_switch,
+        level_shift: options.level_shift_ev,
+        damping: options.damping,
+        check_stability: options.check_stability,
+    };
+    let mut s = scf_engine::solve_near(&problem, near, atoms, &controls)?;
+    let density = total(&s.densities);
+    let spin_density = (counts.len() == 2).then(|| sum(&s.densities[0], &s.densities[1], -1.0));
+    let beta = (counts.len() == 2).then(|| SpinOrbitals {
+        mo_energies: s.energies.remove(1),
+        mo_coeff: s.coeff.remove(1),
+        n_occ: counts[1],
+    });
     Ok(ScfState {
         density,
-        spin_density: Some(spin),
-        mo_energies: eps_a,
-        mo_coeff: c_a,
-        n_occ: n_alpha,
-        beta: Some(SpinOrbitals {
-            mo_energies: eps_b,
-            mo_coeff: c_b,
-            n_occ: n_beta,
-        }),
-        electronic_ev,
-        converged,
-        iterations,
-        error: worst_ratio,
-        unrestricted: true,
+        spin_density,
+        mo_energies: s.energies.remove(0),
+        mo_coeff: s.coeff.remove(0),
+        n_occ: counts[0],
+        unrestricted: beta.is_some(),
+        beta,
+        electronic_ev: s.energy,
+        converged: s.converged,
+        iterations: s.iterations,
+        error: s.ratio,
+        stable: s.stable,
     })
 }
 
-fn combine(fs: &[Matrix], coeffs: &[f64]) -> Matrix {
-    let (r, c) = (fs[0].rows, fs[0].cols);
-    let mut out = Matrix::zeros(r, c);
-    for (i, f) in fs.iter().enumerate() {
-        let ci = coeffs[i];
-        for (o, v) in out.as_mut_slice().iter_mut().zip(f.as_slice()) {
-            *o += ci * v;
-        }
-    }
+fn scaled(p: &Matrix, factor: f64) -> Matrix {
+    let mut out = p.clone();
+    out.as_mut_slice().iter_mut().for_each(|v| *v *= factor);
     out
 }
 
-/// Solve the Pulay DIIS coefficient system from a stack of error matrices.
-fn diis_coeffs(es: &[Matrix]) -> Option<Vec<f64>> {
-    let n = es.len();
-    if n < 2 {
-        return None;
+/// `a + sign · b`
+fn sum(a: &Matrix, b: &Matrix, sign: f64) -> Matrix {
+    let mut out = a.clone();
+    for (x, y) in out.as_mut_slice().iter_mut().zip(b.as_slice()) {
+        *x += sign * y;
     }
-    let dim = n + 1;
-    let mut b = Matrix::zeros(dim, dim);
-    for i in 0..n {
-        for j in 0..n {
-            b[(i, j)] = es[i].frobenius_dot(&es[j]);
-        }
-        b[(i, n)] = -1.0;
-        b[(n, i)] = -1.0;
-    }
-    let mut rhs = vec![0.0; dim];
-    rhs[n] = -1.0;
-    // The DIIS matrix (a small bordered saddle-point system) becomes singular near
-    // convergence when the error vectors turn linearly dependent. A pivot-guarded
-    // Gaussian elimination returns `None` there so the caller falls back to the plain
-    // Fock — faer's LU instead returns a degenerate solution that derails DIIS. The heavy
-    // O(n^3) eigendecomposition still uses faer; only this tiny solve is bespoke.
-    solve_bordered_small(&b, &rhs)
-}
-
-/// Gaussian elimination with partial pivoting for the small DIIS system; returns `None`
-/// if the matrix is (near-)singular.
-fn solve_bordered_small(a: &Matrix, b: &[f64]) -> Option<Vec<f64>> {
-    let n = a.rows;
-    let mut m = a.clone();
-    let mut rhs = b.to_vec();
-    for col in 0..n {
-        let mut pivot = col;
-        let mut best = m[(col, col)].abs();
-        for row in (col + 1)..n {
-            let v = m[(row, col)].abs();
-            if v > best {
-                best = v;
-                pivot = row;
-            }
-        }
-        if best < 1.0e-12 {
-            return None;
-        }
-        if pivot != col {
-            for j in 0..n {
-                let t = m[(col, j)];
-                m[(col, j)] = m[(pivot, j)];
-                m[(pivot, j)] = t;
-            }
-            rhs.swap(col, pivot);
-        }
-        for row in (col + 1)..n {
-            let factor = m[(row, col)] / m[(col, col)];
-            if factor == 0.0 {
-                continue;
-            }
-            for j in col..n {
-                let v = m[(col, j)];
-                m[(row, j)] -= factor * v;
-            }
-            rhs[row] -= factor * rhs[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for col in (0..n).rev() {
-        let mut sum = rhs[col];
-        for j in (col + 1)..n {
-            sum -= m[(col, j)] * x[j];
-        }
-        x[col] = sum / m[(col, col)];
-    }
-    Some(x)
-}
-
-fn diis_extrapolate(fs: &[Matrix], es: &[Matrix]) -> Option<Matrix> {
-    let coeffs = diis_coeffs(es)?;
-    Some(combine(fs, &coeffs))
-}
-
-fn mat_sub(a: &Matrix, b: &Matrix) -> Matrix {
-    let mut o = a.clone();
-    for (ov, bv) in o.as_mut_slice().iter_mut().zip(b.as_slice()) {
-        *ov -= *bv;
-    }
-    o
-}
-
-/// A-DIIS (Hu & Yang 2010): minimize `f(c) = 2 Σ c_i ⟨D_i−D_n|F_n⟩ + Σ c_i c_j ⟨D_i−D_n|F_j−F_n⟩`
-/// over the simplex `{c ≥ 0, Σc = 1}`, then return the extrapolated Fock `Σ c_i F_i`.
-/// Robust far from convergence (nonnegative weights prevent the runaway extrapolation that
-/// plain DIIS can produce with a poor initial guess).
-fn adiis_extrapolate(densities: &[Matrix], focks: &[Matrix]) -> Option<Matrix> {
-    let n = densities.len();
-    if n < 2 {
-        return None;
-    }
-    let dn = &densities[n - 1];
-    let fnl = &focks[n - 1];
-    let dd: Vec<Matrix> = densities.iter().map(|d| mat_sub(d, dn)).collect();
-    let ff: Vec<Matrix> = focks.iter().map(|f| mat_sub(f, fnl)).collect();
-    let d: Vec<f64> = dd.iter().map(|ddi| ddi.frobenius_dot(fnl)).collect();
-    let mut s = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            s[i][j] = dd[i].frobenius_dot(&ff[j]);
-        }
-    }
-    let c = solve_adiis_simplex(&d, &s);
-    Some(combine(focks, &c))
-}
-
-/// Projected-gradient minimization of the A-DIIS quadratic on the probability simplex.
-fn solve_adiis_simplex(d: &[f64], s: &[Vec<f64>]) -> Vec<f64> {
-    let n = d.len();
-    // Lipschitz estimate for the step size from (S + Sᵀ).
-    let mut l: f64 = 1.0e-12;
-    for (i, s_i) in s.iter().enumerate().take(n) {
-        let mut row = 0.0;
-        for (j, &s_ij) in s_i.iter().enumerate().take(n) {
-            row += (s_ij + s[j][i]).abs();
-        }
-        l = l.max(row);
-    }
-    let lr = 1.0 / l;
-    // Start from the latest point (all weight on the newest Fock/density).
-    let mut c = vec![0.0; n];
-    c[n - 1] = 1.0;
-    for _ in 0..400 {
-        // grad_k = 2 d_k + Σ_j (s_kj + s_jk) c_j
-        let mut g = vec![0.0; n];
-        for k in 0..n {
-            let mut acc = 2.0 * d[k];
-            for j in 0..n {
-                acc += (s[k][j] + s[j][k]) * c[j];
-            }
-            g[k] = acc;
-        }
-        let trial: Vec<f64> = (0..n).map(|i| c[i] - lr * g[i]).collect();
-        let proj = simplex_project(&trial);
-        let mut delta = 0.0;
-        for i in 0..n {
-            delta += (proj[i] - c[i]).abs();
-        }
-        c = proj;
-        if delta < 1.0e-12 {
-            break;
-        }
-    }
-    c
-}
-
-/// Euclidean projection of `v` onto the probability simplex `{c ≥ 0, Σc = 1}`.
-fn simplex_project(v: &[f64]) -> Vec<f64> {
-    let mut u = v.to_vec();
-    u.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    let mut css = 0.0;
-    let mut rho = 0;
-    let mut theta = 0.0;
-    for (j, &uj) in u.iter().enumerate() {
-        css += uj;
-        let t = (css - 1.0) / (j as f64 + 1.0);
-        if uj - t > 0.0 {
-            rho = j + 1;
-            theta = t;
-        }
-    }
-    let _ = rho;
-    v.iter().map(|&vi| (vi - theta).max(0.0)).collect()
+    out
 }
 
 #[cfg(test)]

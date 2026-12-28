@@ -10,6 +10,8 @@ pub type Result<T> = std::result::Result<T, Pm6Error>;
 /// non-convergence is reported on the density residual.
 #[derive(Debug)]
 pub enum Pm6Error {
+    /// Stopped from outside through [`crate::interrupt::Token`].
+    Interrupted,
     Io(std::io::Error),
     Parse {
         line: usize,
@@ -65,6 +67,7 @@ pub enum Pm6Error {
 impl fmt::Display for Pm6Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Interrupted => write!(f, "the calculation was interrupted"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Parse { line, message } => write!(f, "parse error at line {line}: {message}"),
             Self::InvalidInput(msg) => write!(f, "{msg}"),
@@ -95,8 +98,11 @@ impl fmt::Display for Pm6Error {
                 // Two different failures wear the same words otherwise. A solve that stopped
                 // within an order or two of its target ran out of iterations; one that stalled
                 // decades away has a conditioning problem, and more iterations will not help.
-                let advice = if *tolerance > 0.0 && *residual < 100.0 * *tolerance {
-                    "it was close — raise `max_iterations` (a dense 3-D cell routinely needs \
+                let advice = if *iterations < 50 {
+                    "allow more of them (`cphf_max_iterations`, or `max_iterations` of the \
+                     perturbation theory)"
+                } else if *tolerance > 0.0 && *residual < 100.0 * *tolerance {
+                    "it was close — allow more of them, `cphf_max_iterations` (a dense 3-D cell routinely needs \
                      more than the default)"
                 } else {
                     "it stalled rather than ran out — tighten the SCF it is built on, or use \

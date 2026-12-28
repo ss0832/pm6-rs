@@ -54,14 +54,14 @@ const LORB: [usize; 9] = [0, 1, 1, 1, 2, 2, 2, 2, 2];
 
 /// Standard packed pair index `indx(a,b) = a(a-1)/2 + b` (1-based, a≥b).
 #[inline]
-fn indx(a: usize, b: usize) -> usize {
+pub(crate) fn indx(a: usize, b: usize) -> usize {
     let (h, l) = if a >= b { (a, b) } else { (b, a) };
     h * (h - 1) / 2 + l
 }
 
 /// Column-major lower-triangle pair index `indexd(i,j)` (1-based, 9 rows).
 #[inline]
-fn indexd(i: usize, j: usize) -> usize {
+pub(crate) fn indexd(i: usize, j: usize) -> usize {
     let (hi, lo) = if i >= j { (i, j) } else { (j, i) };
     // -(lo*(lo-1))/2 + hi + 9*(lo-1)
     (hi + 9 * (lo - 1)) - (lo * (lo - 1)) / 2
@@ -423,7 +423,10 @@ pub fn pair_two_electron_spd<S: Scalar>(
     // model, which differs from the MNDO-d point-charge model; MOPAC computes
     // that block via `reppd` and uses the d-multipole kernel only for
     // d-involving integrals. Seed the s/p block from the validated s/p path.
-    // (Skip for a zero-orbital partner, e.g. a lanthanide sparkle.)
+    // The electron-core attraction
+    // of the s/p block has its own additive terms (`spcore`), also opposite a partner without
+    // orbitals, a lanthanide sparkle.
+    core_attraction_sp(ei, ej, dvec, na, nb, &mut e1b, &mut e2a);
     if na == 0 || nb == 0 {
         return PairTwoElecG::with_attraction(na, nb, w, npair_j, e1b, e2a);
     }
@@ -441,18 +444,73 @@ pub fn pair_two_electron_spd<S: Scalar>(
             }
         }
     }
-    for a in 0..spi {
-        for b in 0..spi {
-            e1b[a * na + b] = sp.e1b(a, b);
-        }
-    }
-    for a in 0..spj {
-        for b in 0..spj {
-            e2a[a * nb + b] = sp.e2a(a, b);
-        }
-    }
 
     PairTwoElecG::with_attraction(na, nb, w, npair_j, e1b, e2a)
+}
+
+/// The attraction of the s and p electrons of each atom to the core of the other (MOPAC `spcore`
+/// and the s/p part of `elenuc`), written over the s/p corner of `e1b` (`na × na`) and `e2a`
+/// (`nb × nb`).
+///
+/// It is not a column of the two-electron integrals: the core has an additive term of its own,
+/// `po[9]`, and the electrons take theirs from `po`, not from `rho1` and `rho2`. Helium's p orbitals
+/// feel no core at all in MOPAC (`ni >= 3`), and so they do not here.
+pub(crate) fn core_attraction_sp<S: Scalar>(
+    ei: &Pm6Element,
+    ej: &Pm6Element,
+    dvec: [S; 3],
+    na: usize,
+    nb: usize,
+    e1b: &mut [S],
+    e2a: &mut [S],
+) {
+    let r2 = dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2];
+    let r = r2.sqrt();
+    let inv = r.recip();
+    // From the atom that holds the electrons towards the core.
+    let one = |e: &Pm6Element, core: &Pm6Element, n: usize, sign: f64, out: &mut [S]| {
+        if n == 0 {
+            return;
+        }
+        let ac = core.po[9];
+        let z = -core.core_charge * PM6_EV;
+        let k = |x2: S, rho: f64| (x2 + rho * rho).sqrt().recip();
+        out[0] = k(r2, e.po[1] + ac) * z;
+        if n < 4 {
+            return;
+        }
+        let zero = S::cst(0.0);
+        let (mut sp, mut sigma, mut pi) = (zero, zero, zero);
+        if e.z >= 3 {
+            let da = S::cst(e.ddp[2]);
+            let q = S::cst(2.0_f64.sqrt() * e.ddp[3]);
+            let (a_ss, a_dip, a_quad) = (e.po[7] + ac, e.po[2] + ac, e.po[3] + ac);
+            sp = (k((r - da) * (r - da), a_dip) - k((r + da) * (r + da), a_dip)) * (0.5 * z);
+            let even = k(r2, a_ss) - k(r2, a_quad) * 0.5;
+            let along = k((r - q) * (r - q), a_quad) + k((r + q) * (r + q), a_quad);
+            sigma = (even + along * 0.25) * z;
+            pi = (even + k(r2 + q * q, a_quad) * 0.5) * z;
+        }
+        let u = [
+            dvec[0] * inv * sign,
+            dvec[1] * inv * sign,
+            dvec[2] * inv * sign,
+        ];
+        for a in 0..3 {
+            let v = sp * u[a];
+            out[a + 1] = v;
+            out[(a + 1) * n] = v;
+            for b in 0..3 {
+                let mut v = (sigma - pi) * u[a] * u[b];
+                if a == b {
+                    v = v + pi;
+                }
+                out[(a + 1) * n + b + 1] = v;
+            }
+        }
+    };
+    one(ei, ej, na, 1.0, e1b);
+    one(ej, ei, nb, -1.0, e2a);
 }
 
 #[inline]

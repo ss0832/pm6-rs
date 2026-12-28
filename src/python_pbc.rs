@@ -31,6 +31,7 @@ use crate::pbc::kgradient::kpoint_gradient;
 use crate::pbc::kpoints::KMesh;
 use crate::pbc::kscf::{run_pm6_kpoints, KpointOptions, Smearing};
 use crate::pbc::Cell;
+use crate::python::run;
 use crate::scf::{run_pm6, Pm6Options};
 use crate::system::Molecule;
 use pyo3::exceptions::PyValueError;
@@ -62,7 +63,7 @@ pub(crate) fn parse_cell(
              for a molecule",
         ));
     }
-    Ok(Some(c))
+    Ok(Some(c.completed().map_err(err)?))
 }
 
 /// [`parse_cell`] for the entry points that *require* a cell.
@@ -89,6 +90,9 @@ fn parse_charged(s: &str) -> PyResult<ChargedCellCorrection> {
 
 fn parse_smearing(smearing: Option<&str>, width_ev: f64) -> PyResult<Smearing> {
     match smearing.unwrap_or("").to_ascii_lowercase().as_str() {
+        "" if width_ev != 0.01 => Err(PyValueError::new_err(
+            "smearing_width_ev is the width of a smearing that was asked for: set `smearing` too",
+        )),
         "" => Ok(Smearing::default()),
         "none" | "sharp" => Ok(Smearing::None),
         "fermi-dirac" | "fermi" | "fd" => Ok(Smearing::FermiDirac { width_ev }),
@@ -125,36 +129,6 @@ pub(crate) fn parse_dc(dc: Option<&Bound<'_, PyDict>>) -> PyResult<Option<DcOpti
     Ok(Some(o))
 }
 
-/// A Monkhorst–Pack grid dense enough that the real-space density matrix can
-/// decay within the integral cutoff.
-///
-/// `Γ` is not a safe default and cannot be made one. With a single k-point
-/// `P^T = P^Γ` for every translation, so an atom exchanges with its own periodic
-/// image using the full on-site density; for a cell smaller than the integral
-/// cutoff the error is electron volts. The Γ-only entry point refuses such a
-/// cell outright, but the zone-sampled path has no reason to — sampling is
-/// exactly what fixes it — so defaulting it to one point would hand back a
-/// plausible and badly wrong number.
-///
-/// Sampling an `n × n × n` mesh is equivalent to a supercell of that size, so
-/// the mesh needs `n_i · w_i ≥ cutoff` along each periodic axis, where `w_i` is
-/// the perpendicular width. Non-periodic axes get one point.
-fn automatic_mesh(cell: &Cell, cutoff: f64) -> [usize; 3] {
-    let mut grid = [1usize; 3];
-    for (i, n) in grid.iter_mut().enumerate() {
-        if !cell.pbc[i] {
-            continue;
-        }
-        let w = cell.perpendicular_width(i);
-        *n = if w > 0.0 {
-            (cutoff / w).ceil().max(1.0) as usize
-        } else {
-            1
-        };
-    }
-    grid
-}
-
 /// The molecular SCF settings a periodic entry point runs under, including the `scf` dict.
 ///
 /// The dict used to be unreachable from every periodic entry point: they all called
@@ -182,6 +156,7 @@ fn periodic_scf_options(
 
 /// Build the k-point options for a periodic run.
 pub(crate) fn kpoint_options(
+    molecule: &Molecule,
     cell: &Cell,
     scf: Pm6Options,
     kpts: Option<Vec<usize>>,
@@ -190,8 +165,14 @@ pub(crate) fn kpoint_options(
     charged_cell: &str,
     allow_undersampled_cell: bool,
 ) -> PyResult<KpointOptions> {
+    cell.check_atoms(molecule).map_err(err)?;
     let grid = match kpts {
-        None => automatic_mesh(cell, crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF),
+        // Never Γ alone where that is not enough: a primitive cell needs the zone.
+        None => crate::pbc::kpoints::automatic_mesh(
+            molecule,
+            cell,
+            crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+        ),
         Some(k) if k.len() == 3 => [k[0].max(1), k[1].max(1), k[2].max(1)],
         Some(_) => {
             return Err(PyValueError::new_err(
@@ -205,6 +186,30 @@ pub(crate) fn kpoint_options(
     o.electrostatics.charged = parse_charged(charged_cell)?;
     o.allow_undersampled_cell = allow_undersampled_cell;
     Ok(o)
+}
+
+/// Run `calculation` on the mesh of `options`, and where the caller named none on a denser one as
+/// long as it turns out too coarse.
+fn on_a_mesh<T: Send>(
+    py: Python<'_>,
+    automatic: bool,
+    cell: &Cell,
+    options: &mut KpointOptions,
+    calculation: impl Fn(&KpointOptions) -> crate::error::Result<T> + Send + Sync,
+) -> PyResult<T> {
+    run(py, || loop {
+        let out = calculation(options);
+        let next = match &out {
+            Err(e) if automatic => {
+                crate::pbc::kscf::denser_mesh(cell, options.mesh.grid, options.integral_cutoff, e)
+            }
+            _ => None,
+        };
+        match next {
+            Some(grid) => options.mesh = KMesh::monkhorst_pack(cell, grid, true),
+            None => return out,
+        }
+    })
 }
 
 /// Everything the bindings might want to report, from whichever engine ran.
@@ -255,6 +260,8 @@ pub(crate) struct Computed {
     pub iterations: usize,
     pub converged: bool,
     pub unrestricted: bool,
+    /// `⟨S²⟩` and its value for a pure spin state, of an unrestricted molecule.
+    pub spin_squared: Option<(f64, f64)>,
     pub engine: &'static str,
     /// Divide-and-conquer diagnostics, when that path ran.
     pub subsystems: Option<usize>,
@@ -271,13 +278,14 @@ pub(crate) struct Computed {
 
 /// Run whichever engine the arguments select, with gradients if asked.
 #[allow(clippy::too_many_arguments)]
-/// A periodic run is a cell **and** the sampling to use with it.
+/// A periodic run is a cell **and** the sampling to use with it, and whether that is automatic.
 ///
 /// One argument rather than two `Option`s, because "cell without k-point options" is not a state
 /// this function can do anything with: it used to be an `expect()` in both periodic arms.
-pub(crate) type Periodic = (Cell, KpointOptions);
+pub(crate) type Periodic = (Cell, KpointOptions, bool);
 
 pub(crate) fn compute(
+    py: Python<'_>,
     molecule: &Molecule,
     params: &Pm6Parameters,
     scf: Pm6Options,
@@ -293,7 +301,7 @@ pub(crate) fn compute(
     match (periodic, dc) {
         (None, None) => {
             if want_gradient {
-                let g = closed_form_gradient(molecule, params, &scf).map_err(err)?;
+                let g = run(py, || closed_form_gradient(molecule, params, &scf))?;
                 let sanity =
                     crate::sanity::check_molecular(molecule, params, &scf, &g.scf, &limits)
                         .map_err(err)?;
@@ -314,13 +322,14 @@ pub(crate) fn compute(
                     iterations: g.scf.iterations,
                     converged: g.scf.converged,
                     unrestricted: g.scf.unrestricted,
+                    spin_squared: g.scf.spin_squared.zip(g.scf.spin_squared_exact),
                     engine: "molecular",
                     subsystems: None,
                     largest_region: None,
                     sanity,
                 })
             } else {
-                let r = run_pm6(molecule, params, &scf).map_err(err)?;
+                let r = run(py, || run_pm6(molecule, params, &scf))?;
                 let sanity = crate::sanity::check_molecular(molecule, params, &scf, &r, &limits)
                     .map_err(err)?;
                 Ok(Computed {
@@ -340,6 +349,7 @@ pub(crate) fn compute(
                     iterations: r.iterations,
                     converged: r.converged,
                     unrestricted: r.unrestricted,
+                    spin_squared: r.spin_squared.zip(r.spin_squared_exact),
                     engine: "molecular",
                     subsystems: None,
                     largest_region: None,
@@ -349,11 +359,11 @@ pub(crate) fn compute(
         }
         (None, Some(d)) => {
             let (r, gradient) = if want_gradient {
-                let g = dc_gradient(molecule, params, &scf, &d).map_err(err)?;
+                let g = run(py, || dc_gradient(molecule, params, &scf, &d))?;
                 (g.scf, g.gradient)
             } else {
                 (
-                    run_pm6_dc(molecule, params, &scf, &d).map_err(err)?,
+                    run(py, || run_pm6_dc(molecule, params, &scf, &d))?,
                     Vec::new(),
                 )
             };
@@ -382,6 +392,7 @@ pub(crate) fn compute(
                 iterations: r.iterations,
                 converged: r.converged,
                 unrestricted: r.unrestricted,
+                spin_squared: None,
                 engine: "divide-and-conquer",
                 subsystems: Some(r.subsystems),
                 largest_region: Some(r.largest_region),
@@ -390,15 +401,26 @@ pub(crate) fn compute(
                 // per-atom populations — are statements about a matrix divide-and-conquer never
                 // forms. Reporting the checks that *do* apply is better than reporting none,
                 // and better than pretending the rest were run.
-                sanity: crate::sanity::check_geometry(molecule, &limits),
+                sanity: {
+                    let mut report = crate::sanity::check_geometry(molecule, &limits);
+                    let part = crate::dc::partition(molecule, &d);
+                    let divided = !crate::dc::undivided(&part, molecule.atoms.len());
+                    if divided {
+                        report.note_divided();
+                    }
+                    report
+                },
             })
         }
-        (Some((c, o)), None) => {
+        (Some((c, mut o, automatic)), None) => {
             if want_gradient {
-                let g = kpoint_gradient(molecule, params, &c, &o).map_err(err)?;
+                let g = on_a_mesh(py, automatic, &c, &mut o, |o| {
+                    kpoint_gradient(molecule, params, &c, o)
+                })?;
                 periodic_result(
                     molecule,
                     params,
+                    &c,
                     &o,
                     g.scf,
                     g.gradient,
@@ -406,31 +428,36 @@ pub(crate) fn compute(
                     "k-points",
                 )
             } else {
-                let r = run_pm6_kpoints(molecule, params, &c, &o).map_err(err)?;
-                periodic_result(molecule, params, &o, r, Vec::new(), None, "k-points")
+                let r = on_a_mesh(py, automatic, &c, &mut o, |o| {
+                    run_pm6_kpoints(molecule, params, &c, o)
+                })?;
+                periodic_result(molecule, params, &c, &o, r, Vec::new(), None, "k-points")
             }
         }
-        (Some((c, o)), Some(d)) => {
+        (Some((c, o, _)), Some(d)) => {
             if want_gradient {
-                let g = dc_periodic_gradient(molecule, params, &c, &o, &d).map_err(err)?;
+                let g = run(py, || dc_periodic_gradient(molecule, params, &c, &o, &d))?;
                 let mut out = periodic_result(
                     molecule,
                     params,
+                    &c,
                     &o,
                     g.scf,
                     g.gradient,
                     Some(g.stress),
                     "divide-and-conquer PBC",
                 )?;
-                out.subsystems = None;
+                out.subsystems = Some(crate::dc::partition(molecule, &d).len());
+                out.sanity.note_divided();
                 Ok(out)
             } else {
-                let r = run_pm6_dc_periodic(molecule, params, &c, &o, &d).map_err(err)?;
+                let r = run(py, || run_pm6_dc_periodic(molecule, params, &c, &o, &d))?;
                 let subs = r.subsystems;
                 let largest = r.largest_region;
                 let mut out = periodic_result(
                     molecule,
                     params,
+                    &c,
                     &o,
                     r.scf,
                     Vec::new(),
@@ -439,15 +466,18 @@ pub(crate) fn compute(
                 )?;
                 out.subsystems = Some(subs);
                 out.largest_region = Some(largest);
+                out.sanity.note_divided();
                 Ok(out)
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn periodic_result(
     molecule: &Molecule,
     params: &Pm6Parameters,
+    cell: &Cell,
     options: &KpointOptions,
     r: crate::pbc::kscf::KpointResult,
     gradient: Vec<Vec3>,
@@ -455,8 +485,13 @@ fn periodic_result(
     engine: &'static str,
 ) -> PyResult<Computed> {
     let limits = crate::sanity::SanityLimits::default();
-    let sanity =
+    let mut sanity =
         crate::sanity::check_periodic(molecule, params, options, &r, &limits).map_err(err)?;
+    if engine == "k-points" {
+        sanity
+            .check_shared_electrons(molecule, params, cell, options, &r)
+            .map_err(err)?;
+    }
     Ok(Computed {
         energy_ev: r.total_ev,
         gradient,
@@ -479,6 +514,7 @@ fn periodic_result(
         iterations: r.iterations,
         converged: r.converged,
         unrestricted: r.unrestricted,
+        spin_squared: None,
         engine,
         subsystems: None,
         largest_region: None,
@@ -510,12 +546,14 @@ pub fn periodic_hessian(
     charged_cell: &str,
     allow_undersampled_cell: bool,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
     let c = parse_cell_required(cell, pbc)?;
-    let kopts = kpoint_options(
+    let automatic = kpts.is_none();
+    let mut kopts = kpoint_options(
+        &mol,
         &c,
         scf,
         kpts,
@@ -526,7 +564,9 @@ pub fn periodic_hessian(
     )?;
     // One entry point for both: the k-point routine reduces to the Γ one on a 1x1x1 mesh, so
     // routing by mesh size here would be two code paths agreeing by inspection.
-    let h = crate::pbc::hessian::kpoint_hessian(&mol, &params, &c, &kopts).map_err(err)?;
+    let h = on_a_mesh(py, automatic, &c, &mut kopts, |o| {
+        crate::pbc::hessian::kpoint_hessian(&mol, &params, &c, o)
+    })?;
 
     let n = h.hessian.rows;
     let rows: Vec<Vec<f64>> = (0..n)
@@ -560,7 +600,9 @@ fn dc_dipole(
     charges: &[f64],
 ) -> PyResult<[f64; 3]> {
     let basis = crate::basis::Basis::build(molecule, params).map_err(err)?;
-    let mu = crate::dipole::dipole_au(molecule, params, &basis, density, charges).map_err(err)?;
+    let mu = crate::dipole::dipole_au(molecule, params, &basis, density, charges)
+        .and_then(|mu| crate::dipole::about_centre_of_mass(molecule, params, mu, charges))
+        .map_err(err)?;
     Ok((mu * crate::constants::AU_DIPOLE_TO_DEBYE).to_array())
 }
 
@@ -604,6 +646,11 @@ pub(crate) fn fill_common(d: &Bound<'_, PyDict>, c: &Computed) -> PyResult<()> {
     d.set_item("iterations", c.iterations)?;
     d.set_item("converged", c.converged)?;
     d.set_item("unrestricted", c.unrestricted)?;
+    if let Some((s2, exact)) = c.spin_squared {
+        d.set_item("spin_squared", s2)?;
+        d.set_item("spin_squared_exact", exact)?;
+        d.set_item("spin_contamination", s2 - exact)?;
+    }
     d.set_item("engine", c.engine)?;
     if let Some(s) = c.subsystems {
         d.set_item("subsystems", s)?;
@@ -684,12 +731,14 @@ pub fn stress(
     allow_undersampled_cell: bool,
     dc: Option<&Bound<'_, PyDict>>,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
     let c = parse_cell_required(cell, pbc)?;
+    let automatic = kpts.is_none();
     let kopts = kpoint_options(
+        &mol,
         &c,
         scf.clone(),
         kpts,
@@ -698,7 +747,15 @@ pub fn stress(
         charged_cell,
         allow_undersampled_cell,
     )?;
-    let out = compute(&mol, &params, scf, Some((c, kopts)), parse_dc(dc)?, true)?;
+    let out = compute(
+        py,
+        &mol,
+        &params,
+        scf,
+        Some((c, kopts, automatic)),
+        parse_dc(dc)?,
+        true,
+    )?;
     let s = out
         .stress
         .ok_or_else(|| PyValueError::new_err("no stress available for this system"))?;
@@ -757,14 +814,16 @@ pub fn relax_cell(
     fmax: f64,
     smax: f64,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     use crate::pbc::relax::{relax_periodic, RelaxMode, RelaxOptions};
 
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf_opts = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
     let c = parse_cell_required(cell, pbc)?;
-    let kopts = kpoint_options(
+    let automatic = kpts.is_none();
+    let mut kopts = kpoint_options(
+        &mol,
         &c,
         scf_opts,
         kpts,
@@ -800,7 +859,9 @@ pub fn relax_cell(
         history: 8,
         cell_mask: mask,
     };
-    let out = relax_periodic(&mol, &params, &c, &kopts, &opts).map_err(err)?;
+    let out = on_a_mesh(py, automatic, &c, &mut kopts, |o| {
+        relax_periodic(&mol, &params, &c, o, &opts)
+    })?;
 
     let coords: Vec<[f64; 3]> = out
         .molecule
@@ -856,6 +917,7 @@ pub fn relax_cell(
     // shell of images crosses the integral cutoff, and this says the relaxation walked over
     // one. See `pm6_rs::pbc::relax`.
     d.set_item("cutoff_shell_crossed", out.cutoff_shell_crossed)?;
+    d.set_item("kpts_needed", out.mesh_needed)?;
     Ok(d.into())
 }
 
@@ -875,7 +937,8 @@ pub fn relax_cell(
     numbers, positions, cell, pbc=(true, true, true), supercell=(2, 2, 2),
     qpoints=None, charge=0.0, multiplicity=1, reference="auto", method="pm6",
     kpts=None, displacement_bohr=0.01, temperature_k=298.15,
-    allow_undersampled_cell=false, eigenvectors=false, scf=None
+    allow_undersampled_cell=false, eigenvectors=false, scf=None,
+    smearing=None, smearing_width_ev=0.01, charged_cell="background"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn phonons(
@@ -896,7 +959,10 @@ pub fn phonons(
     allow_undersampled_cell: bool,
     eigenvectors: bool,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+    smearing: Option<&str>,
+    smearing_width_ev: f64,
+    charged_cell: &str,
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
@@ -906,6 +972,7 @@ pub fn phonons(
         if c.pbc[1] { supercell.1.max(1) } else { 1 },
         if c.pbc[2] { supercell.2.max(1) } else { 1 },
     ];
+    parse_smearing(smearing, smearing_width_ev)?;
     // The supercell sets the range of Φ(T); the zone sampling sets how well the
     // electronic structure is converged at each displacement. They are separate
     // choices. If the caller named a k-mesh, fold it onto the supercell and use
@@ -923,10 +990,16 @@ pub fn phonons(
                 "kpts must be a sequence of three integers",
             ))
         }
-        Some(g) if g.iter().any(|&n| n > 1) => {
+        // Fractional occupations exist only in the zone-sampled SCF, so asking for a smearing
+        // goes there too, with the one k-point.
+        named if smearing.is_some() || named.iter().flatten().any(|&n| n > 1) => {
+            let g = named.clone().unwrap_or_else(|| vec![1; 3]);
             let grid = [g[0].max(1), g[1].max(1), g[2].max(1)];
             let mut base = KpointOptions::new(KMesh::gamma());
             base.scf = scf.clone();
+            base.allow_undersampled_cell = allow_undersampled_cell;
+            base.smearing = parse_smearing(smearing, smearing_width_ev)?;
+            base.electrostatics.charged = parse_charged(charged_cell)?;
             crate::pbc::phonon::PhononSampling::from_primitive_mesh(
                 &base, &sc_cell, grid, n_rep, true,
             )
@@ -939,19 +1012,24 @@ pub fn phonons(
                 // override here too, or the flag would work on one periodic entry point and
                 // silently not on another.
                 allow_undersampled_cell,
+                electrostatics: crate::repulsion::PeriodicElectrostatics {
+                    charged: parse_charged(charged_cell)?,
+                    ..Default::default()
+                },
                 ..crate::pbc::scf::PeriodicOptions::default()
             }))
         }
     };
-    let fc = crate::pbc::phonon::force_constants_sampled(
-        &mol,
-        &params,
-        &c,
-        &sampling,
-        n_rep,
-        displacement_bohr,
-    )
-    .map_err(err)?;
+    let fc = run(py, || {
+        crate::pbc::phonon::force_constants_sampled(
+            &mol,
+            &params,
+            &c,
+            &sampling,
+            n_rep,
+            displacement_bohr,
+        )
+    })?;
     // Thermodynamics need a q-mesh, not a single point: the zero-point energy is
     // an integral over the zone, and taking it at Γ alone would miss every
     // branch's dispersion.
@@ -972,7 +1050,7 @@ pub fn phonons(
                 "each q point must have three fractional components",
             ));
         }
-        let modes = fc.modes([q[0], q[1], q[2]]).map_err(err)?;
+        let modes = run(py, || fc.modes([q[0], q[1], q[2]]))?;
         freqs.push(modes.frequencies_cm);
         if eigenvectors {
             let (vre, vim) = modes.vectors;
@@ -996,19 +1074,24 @@ pub fn phonons(
     }
     d.set_item(
         "acoustic_residual_cm",
-        crate::pbc::phonon::acoustic_residual_cm(&fc).map_err(err)?,
+        run(py, || crate::pbc::phonon::acoustic_residual_cm(&fc))?,
     )?;
     // How far the force constants have decayed at the supercell boundary. Small
     // means the interpolation between commensurate q is trustworthy; near 1
     // means the supercell is too small and the branches between them are not.
     d.set_item("decay_ratio", fc.decay_ratio())?;
-    d.set_item(
-        "zero_point_energy_ev",
-        crate::pbc::phonon::zero_point_energy(&fc, &qmesh).map_err(err)?,
-    )?;
+    let (zero_point, skipped) = run(py, || {
+        crate::pbc::phonon::zero_point_energy_reported(&fc, &qmesh)
+    })?;
+    d.set_item("zero_point_energy_ev", zero_point)?;
+    // An imaginary mode has no such energies, and is left out of both sums.
+    d.set_item("n_imaginary_skipped", skipped.count)?;
+    d.set_item("lowest_imaginary_cm", skipped.worst_cm)?;
     d.set_item(
         "vibrational_free_energy_ev",
-        crate::pbc::phonon::vibrational_free_energy(&fc, &qmesh, temperature_k).map_err(err)?,
+        run(py, || {
+            crate::pbc::phonon::vibrational_free_energy(&fc, &qmesh, temperature_k)
+        })?,
     )?;
     d.set_item("temperature_k", temperature_k)?;
     d.set_item("qmesh", [qmesh.grid[0], qmesh.grid[1], qmesh.grid[2]])?;
@@ -1040,12 +1123,14 @@ pub fn band_structure(
     charged_cell: &str,
     allow_undersampled_cell: bool,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
     let c = parse_cell_required(cell, pbc)?;
-    let kopts = kpoint_options(
+    let automatic = kpts.is_none();
+    let mut kopts = kpoint_options(
+        &mol,
         &c,
         scf,
         kpts,
@@ -1066,11 +1151,15 @@ pub fn band_structure(
             }
         })
         .collect::<PyResult<_>>()?;
-    let bands =
-        crate::pbc::kscf::bands_along_path(&mol, &params, &c, &kopts, &frac).map_err(err)?;
+    let bands = on_a_mesh(py, automatic, &c, &mut kopts, |o| {
+        crate::pbc::kscf::bands_along_path(&mol, &params, &c, o, &frac)
+    })?;
     let d = PyDict::new(py);
     d.set_item("path", path)?;
     d.set_item("bands_ev", bands.bands)?;
+    if let Some(beta) = bands.bands_beta {
+        d.set_item("bands_beta_ev", beta)?;
+    }
     d.set_item("fermi_ev", bands.fermi_ev)?;
     d.set_item("band_gap_ev", bands.band_gap_ev)?;
     Ok(d.into())
@@ -1112,7 +1201,7 @@ pub fn phonons_dfpt(
     long_range: &str,
     eigenvectors: bool,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
@@ -1124,9 +1213,15 @@ pub fn phonons_dfpt(
                 "kpts must be a sequence of three integers",
             ))
         }
-        None => automatic_mesh(&c, crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF),
+        None => crate::pbc::kpoints::automatic_mesh(
+            &mol,
+            &c,
+            crate::pbc::hamiltonian::DEFAULT_INTEGRAL_CUTOFF,
+        ),
     };
-    let opts = kpoint_options(
+    let automatic = kpts.is_none();
+    let mut opts = kpoint_options(
+        &mol,
         &c,
         scf,
         Some(grid.to_vec()),
@@ -1163,20 +1258,27 @@ pub fn phonons_dfpt(
             ));
         }
     }
+    if automatic {
+        on_a_mesh(py, automatic, &c, &mut opts, |o| {
+            run_pm6_kpoints(&mol, &params, &c, o)
+        })?;
+    }
     // Prepare once. The SCF, the pair list, the core and Fock blocks and the classical
     // correction Hessian are all q-independent; this loop used to rebuild every one of them per
     // q-point, which for a corrected variant meant repeating the slowest computation in the
     // library once per point of the dispersion curve.
-    let ctx = crate::pbc::dfpt::DfptContext::prepare(&mol, &params, &c, &opts).map_err(err)?;
+    let ctx = run(py, || {
+        crate::pbc::dfpt::DfptContext::prepare(&mol, &params, &c, &opts)
+    })?;
 
     let out = PyList::empty(py);
     let mut all_converged = true;
     let mut worst_residual = 0.0_f64;
     for q in &qpoints {
-        let r = ctx.at_q([q[0], q[1], q[2]], &dfpt).map_err(err)?;
+        let r = run(py, || ctx.at_q([q[0], q[1], q[2]], &dfpt))?;
         all_converged &= r.converged;
         worst_residual = worst_residual.max(r.residual);
-        let modes = r.modes().map_err(err)?;
+        let modes = run(py, || r.modes())?;
         let entry = PyDict::new(py);
         entry.set_item("q", vec![q[0], q[1], q[2]])?;
         // At the zone centre, how far the acoustic modes are from zero.
@@ -1202,9 +1304,7 @@ pub fn phonons_dfpt(
                     .partial_cmp(&b.abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            f.iter()
-                .take(c.dimensionality().max(1))
-                .fold(0.0_f64, |m, v| m.max(v.abs()))
+            f.iter().take(3).fold(0.0_f64, |m, v| m.max(v.abs()))
         });
         entry.set_item("acoustic_residual_cm", acoustic)?;
         entry.set_item("frequencies_cm", modes.frequencies_cm)?;
@@ -1271,12 +1371,14 @@ pub fn response_properties(
     properties: Option<Vec<String>>,
     origin_sensitivity: bool,
     scf: Option<&Bound<'_, PyDict>>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mol = crate::python::build_molecule_pub(&numbers, &positions, charge, multiplicity)?;
     let params = Pm6Parameters::standard().map_err(err)?;
     let scf_opts = periodic_scf_options(charge, multiplicity, reference, method, scf)?;
     let c = parse_cell_required(cell, pbc)?;
-    let opts = kpoint_options(
+    let automatic = kpts.is_none();
+    let mut opts = kpoint_options(
+        &mol,
         &c,
         scf_opts,
         kpts,
@@ -1299,11 +1401,18 @@ pub fn response_properties(
         }
     }
 
+    if automatic {
+        on_a_mesh(py, automatic, &c, &mut opts, |o| {
+            run_pm6_kpoints(&mol, &params, &c, o)
+        })?;
+    }
     let d = PyDict::new(py);
     d.set_item("engine", "response")?;
 
     if wanted.iter().any(|w| w == "born") {
-        let z = crate::pbc::response::born_charges(&mol, &params, &c, &opts).map_err(err)?;
+        let z = run(py, || {
+            crate::pbc::response::born_charges(&mol, &params, &c, &opts)
+        })?;
         let rows: Vec<Vec<Vec<f64>>> = z
             .iter()
             .map(|t| t.iter().map(|r| r.to_vec()).collect())
@@ -1322,8 +1431,9 @@ pub fn response_properties(
         .any(|w| w == "polarizability" || w == "dielectric");
     if need_alpha {
         if wanted.iter().any(|w| w == "dielectric") {
-            let (alpha, eps) =
-                crate::pbc::hessian::dielectric_tensor(&mol, &params, &c, &opts).map_err(err)?;
+            let (alpha, eps) = run(py, || {
+                crate::pbc::hessian::dielectric_tensor(&mol, &params, &c, &opts)
+            })?;
             d.set_item(
                 "polarizability_bohr3",
                 alpha.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
@@ -1333,8 +1443,9 @@ pub fn response_properties(
                 eps.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
             )?;
         } else {
-            let alpha =
-                crate::pbc::response::polarizability(&mol, &params, &c, &opts).map_err(err)?;
+            let alpha = run(py, || {
+                crate::pbc::response::polarizability(&mol, &params, &c, &opts)
+            })?;
             d.set_item(
                 "polarizability_bohr3",
                 alpha.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
@@ -1342,16 +1453,18 @@ pub fn response_properties(
         }
         d.set_item(
             "polarizability_asymmetry_bohr3",
-            crate::pbc::response::polarizability_asymmetry(&mol, &params, &c, &opts)
-                .map_err(err)?,
+            run(py, || {
+                crate::pbc::response::polarizability_asymmetry(&mol, &params, &c, &opts)
+            })?,
         )?;
         if origin_sensitivity {
             // Off by default: it costs one extra polarizability per periodic axis, and it is a
             // diagnostic rather than an output.
             d.set_item(
                 "origin_sensitivity",
-                crate::pbc::hessian::polarizability_origin_sensitivity(&mol, &params, &c, &opts)
-                    .map_err(err)?,
+                run(py, || {
+                    crate::pbc::hessian::polarizability_origin_sensitivity(&mol, &params, &c, &opts)
+                })?,
             )?;
         }
     }

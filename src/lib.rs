@@ -27,8 +27,8 @@
 //! CSV headers. MOPAC is also the validation oracle for every milestone.
 //!
 //! Internal units: eV energies, Bohr distances, 2018-CODATA MOPAC model
-//! constants ([`constants`]). Public Rust/Python-native APIs speak atomic
-//! units (Hartree/Bohr); the ASE calculator speaks eV/Å.
+//! constants ([`constants`]). The Rust API speaks these units, the
+//! Python-native one atomic units (Hartree/Bohr), and the ASE calculator eV/Å.
 
 pub mod basis;
 pub mod constants;
@@ -40,13 +40,15 @@ pub mod dual;
 pub mod dual2;
 pub mod error;
 pub mod fock;
-pub mod frame;
+#[cfg(test)]
+mod frame;
 pub mod gradient;
 pub mod gto;
 pub mod hamiltonian;
 pub mod hessian;
 pub mod integrals;
 pub mod integrals_d;
+pub mod interrupt;
 pub mod lbfgs;
 pub mod linalg;
 pub mod math;
@@ -58,12 +60,16 @@ pub mod overlap;
 pub mod overlap_numeric;
 pub mod params;
 pub mod pbc;
+#[cfg(kani)]
+mod proofs;
 pub mod repulsion;
 pub mod response;
 pub mod rotations;
 pub mod saddle;
 pub mod sanity;
 pub mod scf;
+mod scf_engine;
+mod scramble;
 pub mod stability;
 pub mod system;
 

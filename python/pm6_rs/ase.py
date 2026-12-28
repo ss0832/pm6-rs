@@ -25,6 +25,7 @@ standard ASE properties and are computed lazily, on demand, via
 from __future__ import annotations
 
 import copy
+import warnings
 
 import numpy as np
 
@@ -42,8 +43,25 @@ from . import native
 _DEBYE_TO_E_ANGSTROM = 0.2081943
 
 
+def _whole(value):
+    """An integer setting; ``int`` alone would turn a charge of 0.5 into 0 without a word."""
+    if float(value) != int(value):
+        raise ValueError(f"expected a whole number, got {value!r}")
+    return int(value)
+
+
+def _one_of(name, value, *known):
+    """``value`` if the native layer knows it; for a molecule nothing else would look at it."""
+    if str(value).lower().replace("_", "-") not in known:
+        raise ValueError(f"{name} must be one of {', '.join(known[:3])}, got {value!r}")
+    return value
+
+
 class PM6(Calculator):
     """PM6 semiempirical calculator (ASE units: eV, eV/Å, Å, eV/Å²).
+
+    What the checks of the last calculation noticed is in ``sanity``, and a new finding is also a
+    Python warning.
 
     Parameters
     ----------
@@ -51,10 +69,17 @@ class PM6(Calculator):
         Total (formal) molecular charge.
     multiplicity : int
         Spin multiplicity (2S+1); 1 = singlet, 2 = doublet, …
+
+        Both come from here alone. The initial charges and magnetic moments that ASE keeps on
+        the atoms are not read.
     reference : {"auto", "rhf", "uhf"}
         Restricted/unrestricted SCF reference (default "auto").
     method : {"pm6", "pm6-d3", "pm6-d3h4", "pm6-d3h4x"}
         PM6 correction variant (default "pm6").
+    mm_correction : bool
+        Add MOPAC's molecular-mechanics correction to the rotation about ``CO-NH`` bonds
+        (default ``False``, which is MOPAC with the keyword ``NOMM``). The same as
+        ``scf={"mm_correction": True}``.
 
     ``results`` is populated with ``energy`` (eV), ``forces`` (eV/Å),
     ``charges`` (Mulliken, e), ``dipole`` (e·Å) and ``heat_of_formation_kcal``
@@ -86,14 +111,17 @@ class PM6(Calculator):
     # `__init__` and `set` both go through this table, so `PM6(kpts=(2,2,2))` and
     # `calc.set(kpts=(2,2,2))` store the same thing and cannot drift apart.
     _SETTINGS = {
-        "charge": int,
-        "multiplicity": int,
+        "charge": _whole,
+        "multiplicity": _whole,
         "reference": str,
         "method": str,
-        "kpts": lambda v: None if v is None else [int(k) for k in v],
-        "smearing": lambda v: v,
+        # MOPAC's correction to the rotation about CO-NH bonds. Off, as with its keyword NOMM.
+        "mm_correction": bool,
+        "kpts": lambda v: None if v is None else native._mesh("kpts", v),
+        "smearing": lambda v: None if v is None else _one_of(
+            "smearing", v, "none", "fermi-dirac", "gaussian", "", "sharp", "fermi", "fd", "gauss"),
         "smearing_width_ev": float,
-        "charged_cell": str,
+        "charged_cell": lambda v: _one_of("charged_cell", v, "background", "makov-payne", "none", "", "makovpayne", "forbid"),
         # Proceed even when the k-mesh is Gamma-only on a cell whose nearest image lies
         # inside the integral cutoff. Off by default: such a cell does not give a slightly
         # worse answer but a different one — measured at -3777.7 eV against a converged
@@ -107,7 +135,7 @@ class PM6(Calculator):
         # V/Å is the matching field unit, so no conversion happens at this boundary.
         "electric_field": lambda v: None if v is None else [float(x) for x in v],
         # SCF controls: `max_scf`, `e_tol`, `p_tol`, `use_diis`, `level_shift_ev`, `damping`,
-        # `hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`. The native layer refuses
+        # `check_stability`, `hessian_memory_mb`, `hessian_cutoff`, `h4_smoothing`. The native layer refuses
         # unknown keys and names the valid ones, so they are not re-listed here.
         #
         # Reachable from the calculator because `h4_smoothing="c2"` is the setting the docs
@@ -133,6 +161,7 @@ class PM6(Calculator):
         electric_field=None,
         scf=None,
         strict: bool = False,
+        mm_correction: bool = False,
         **kwargs,
     ):
         # Derived products, keyed by (name, arguments, system fingerprint). See `_cached`.
@@ -140,6 +169,7 @@ class PM6(Calculator):
         self._derived: dict = {}
         # The settings the last completed `calculate` ran under. See `check_state`.
         self._state_key = None
+        self.sanity: list = []
         super().__init__(**kwargs)
         self.set(
             charge=charge,
@@ -155,6 +185,7 @@ class PM6(Calculator):
             electric_field=electric_field,
             scf=scf,
             strict=strict,
+            mm_correction=mm_correction,
         )
 
     def set(self, **kwargs):
@@ -181,6 +212,35 @@ class PM6(Calculator):
             setattr(self, key, value)
         return changed
 
+    def _scf(self):
+        """The ``scf`` dict that the native layer gets, with ``mm_correction`` in it."""
+        if not self.mm_correction:
+            return self.scf
+        scf = self.scf or {}
+        if not scf.get("mm_correction", True):
+            raise ValueError(
+                "mm_correction=True and scf={'mm_correction': False} contradict each other"
+            )
+        return {**scf, "mm_correction": True}
+
+    def get_property(self, name, atoms=None, allow_calculation=True):
+        """ASE's, with a usable message when there are no atoms."""
+        return super().get_property(name, self._resolve(atoms), allow_calculation)
+
+    @staticmethod
+    def _standard_masses(atoms, what):
+        """Refuse masses that were set on the atoms: vibrations use those of the elements."""
+        from ase.data import atomic_masses
+
+        if atoms.has("masses") and not np.allclose(
+            atoms.get_masses(), atomic_masses[atoms.numbers], rtol=0, atol=0.02
+        ):
+            raise NotImplementedError(
+                f"{what} uses the standard masses of the elements, and these atoms have others. "
+                "ase.vibrations.Vibrations and ase.phonons.Phonons read them, on the forces of "
+                "this calculator"
+            )
+
     def check_state(self, atoms, tol=1e-15):
         """ASE's system check, plus the settings.
 
@@ -201,8 +261,8 @@ class PM6(Calculator):
         return tuple(
             (
                 key,
-                tuple(value)
-                if isinstance(value, list)
+                tuple(np.ravel(value).tolist())
+                if isinstance(value, (list, np.ndarray))
                 else tuple(sorted(value.items()))
                 if isinstance(value, dict)
                 else value,
@@ -281,6 +341,52 @@ class PM6(Calculator):
         """
         return {} if self.electric_field is None else {"electric_field": self.electric_field}
 
+    def _molecular(self, atoms, what):
+        """Keywords for a molecular native call, after refusing what it cannot honour.
+
+        These entry points know no cell and no divide-and-conquer. Handing them the atoms of a
+        crystal would answer for one isolated cell of it, which is a different system.
+        """
+        if any(atoms.get_pbc()):
+            raise NotImplementedError(
+                f"{what} is molecular; these atoms are periodic. Clear `atoms.pbc` if one "
+                "isolated cell is what you mean"
+            )
+        self._no_dc(what)
+        return {"scf": self._scf(), **self._field()}
+
+    def _no_dc(self, what):
+        if self.dc is not None:
+            raise NotImplementedError(
+                f"{what} has no divide-and-conquer form; set `dc=None` to use the full "
+                "calculation"
+            )
+
+    def _crystal(self, atoms, what):
+        """Positional and keyword arguments of a native call that needs a cell."""
+        cell, pbc = self._cell_args(atoms)
+        if cell is None:
+            raise ValueError(f"{what} needs a periodic cell")
+        self._no_dc(what)
+        if self.electric_field is not None:
+            raise ValueError(
+                "an external electric field is molecular-only: a uniform potential is not "
+                "lattice-periodic"
+            )
+        return (atoms.get_atomic_numbers(), atoms.get_positions(), cell), dict(
+            pbc=pbc,
+            charge=self.charge,
+            multiplicity=self.multiplicity,
+            reference=self.reference,
+            method=self.method,
+            kpts=self.kpts,
+            smearing=self.smearing,
+            smearing_width_ev=self.smearing_width_ev,
+            charged_cell=self.charged_cell,
+            allow_undersampled_cell=self.allow_undersampled_cell,
+            scf=self._scf(),
+        )
+
     def _cell_args(self, atoms):
         """Cell and periodicity as the native layer wants them, or ``None``.
 
@@ -302,20 +408,27 @@ class PM6(Calculator):
 
     def _kwargs(self, atoms):
         cell, pbc = self._cell_args(atoms)
-        return dict(
-            cell=cell,
-            pbc=pbc,
+        # One calculator may serve a crystal and a molecule; these are for the crystal.
+        crystal = {} if cell is None else dict(
             kpts=self.kpts,
             smearing=self.smearing,
             smearing_width_ev=self.smearing_width_ev,
             charged_cell=self.charged_cell,
+        )
+        return dict(
+            cell=cell,
+            pbc=pbc,
+            **crystal,
             allow_undersampled_cell=self.allow_undersampled_cell,
             dc=self.dc,
-            scf=self.scf,
+            scf=self._scf(),
             strict=self.strict,
         )
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        if system_changes:
+            # ASE clears these before it calls; a direct call must not leave those of other atoms.
+            self.results = {}
         super().calculate(atoms, properties, system_changes)
         # What `check_state` compares against, so that changing a setting between two
         # calls on the same geometry recomputes instead of returning the first answer.
@@ -325,9 +438,16 @@ class PM6(Calculator):
         periodic = kw["cell"] is not None
         want_forces = "forces" in properties or "stress" in properties
 
+        # Another system gets its warnings again.
+        known = set() if "numbers" in system_changes else {f["check"] for f in self.sanity}
+        self.sanity = []
         r = native.calculate(
             *self._args(self.atoms), forces=want_forces, **kw, **self._field()
         )
+        self.sanity = r["sanity"]
+        for f in self.sanity:
+            if f["check"] not in known:
+                warnings.warn(f"{f['check']}: {f['detail']}", stacklevel=2)
         energy_ev = r["energy_ev"]
         if want_forces:
             self.results["forces"] = np.asarray(r["forces_ev_per_angstrom"], dtype=float)
@@ -360,21 +480,8 @@ class PM6(Calculator):
             if "hessian" in properties:
                 # The periodic analytic Hessian at q = 0, in ASE units. This used to raise:
                 # the capability existed in the Rust crate and had no Python binding.
-                h = native.periodic_hessian(
-                    self.atoms.get_atomic_numbers(),
-                    self.atoms.get_positions(),
-                    kw["cell"],
-                    pbc=kw["pbc"],
-                    kpts=self.kpts,
-                    charge=self.charge,
-                    multiplicity=self.multiplicity,
-                    reference=self.reference,
-                    method=self.method,
-                    smearing=self.smearing,
-                    smearing_width_ev=self.smearing_width_ev,
-                    charged_cell=self.charged_cell,
-                    allow_undersampled_cell=self.allow_undersampled_cell,
-                )
+                system, settings = self._crystal(self.atoms, "the Hessian")
+                h = native.periodic_hessian(*system, **settings)
                 hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
                 self.results["hessian"] = hess * (Hartree / Bohr**2)
             return
@@ -393,7 +500,9 @@ class PM6(Calculator):
         # Lazy: the Hessian is only built when explicitly requested (never during a plain
         # energy/forces cycle), then cached in `results` like any other ASE property.
         if "hessian" in properties:
-            h = native.hessian(*self._args(self.atoms), **self._field())
+            h = native.hessian(
+                *self._args(self.atoms), **self._molecular(self.atoms, "this Hessian")
+            )
             hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
             self.results["hessian"] = hess * (Hartree / Bohr**2)  # Hartree/Bohr² → eV/Å²
 
@@ -449,11 +558,8 @@ class PM6(Calculator):
         animating a supercell mode meant going through DFPT.
         """
         atoms = self._resolve(atoms)
-        cell, pbc = self._cell_args(atoms)
-        if cell is None:
-            raise ValueError(
-                "get_phonons needs a periodic cell; use get_frequencies for a molecule"
-            )
+        self._standard_masses(atoms, "phonons")
+        system, settings = self._crystal(atoms, "get_phonons")
         key = (
             "phonons",
             tuple(int(s) for s in supercell),
@@ -465,28 +571,20 @@ class PM6(Calculator):
             bool(eigenvectors),
         )
         return self._cached(atoms, key, lambda: native.phonons(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            cell,
-            pbc=pbc,
+            *system,
             supercell=tuple(int(s) for s in supercell),
             qpoints=None if qpoints is None else [list(q) for q in qpoints],
-            charge=self.charge,
-            multiplicity=self.multiplicity,
-            reference=self.reference,
-            method=self.method,
-            kpts=self.kpts,
             displacement_bohr=float(displacement_bohr),
             temperature_k=float(temperature_k),
-            allow_undersampled_cell=self.allow_undersampled_cell,
             eigenvectors=bool(eigenvectors),
+            **settings,
         ))
 
     def get_phonons_dfpt(
         self,
         qpoints,
         atoms=None,
-        max_iterations: int = 80,
+        max_iterations: int = 250,
         tolerance: float = 1.0e-10,
         mixing: float = 0.5,
     ):
@@ -511,9 +609,8 @@ class PM6(Calculator):
         Never touched by an energy or force cycle.
         """
         atoms = self._resolve(atoms)
-        cell, pbc = self._cell_args(atoms)
-        if cell is None:
-            raise ValueError("get_phonons_dfpt needs a periodic cell")
+        self._standard_masses(atoms, "phonons")
+        system, settings = self._crystal(atoms, "get_phonons_dfpt")
         key = (
             "phonons_dfpt",
             tuple(tuple(float(x) for x in q) for q in qpoints),
@@ -522,30 +619,27 @@ class PM6(Calculator):
             float(mixing),
         )
         return self._cached(atoms, key, lambda: native.phonons_dfpt(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            cell,
+            *system,
             [list(q) for q in qpoints],
-            pbc=pbc,
-            charge=self.charge,
-            multiplicity=self.multiplicity,
-            reference=self.reference,
-            method=self.method,
-            kpts=self.kpts,
-            smearing=self.smearing,
-            smearing_width_ev=self.smearing_width_ev,
-            charged_cell=self.charged_cell,
-            allow_undersampled_cell=self.allow_undersampled_cell,
             max_iterations=int(max_iterations),
             tolerance=float(tolerance),
             mixing=float(mixing),
+            **settings,
         ))
+
+    @staticmethod
+    def _unconstrained(atoms, what):
+        if atoms.constraints:
+            raise NotImplementedError(
+                f"{what} moves every atom and these have constraints; use an optimizer from "
+                "ase.optimize, which applies them"
+            )
 
     def optimize(self, atoms=None, relax: str = "ions", cell_mask=None):
         """L-BFGS geometry optimization on the analytic gradient; updates ``atoms``.
 
         ASE has its own optimizers and they are often the better choice — they apply
-        constraints and write trajectories. This exists so the ASE surface is not missing
+        constraints and write trajectories. Constrained atoms are refused here. This exists so the ASE surface is not missing
         something the native one has, and because it works directly on the analytic
         gradient and stress with no ASE round trip.
 
@@ -559,33 +653,37 @@ class PM6(Calculator):
         parameter, and that flag says whether the relaxation walked over a step.
         """
         atoms = self._resolve(atoms)
-        cell, pbc = self._cell_args(atoms)
+        self._unconstrained(atoms, "optimize")
+        cell, _ = self._cell_args(atoms)
         if cell is None:
-            res = native.optimize(*self._args(atoms), **self._field())
-            atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
-            self.reset()
+            if relax != "ions" or cell_mask is not None:
+                raise ValueError("`relax` and `cell_mask` are for a periodic system")
+            res = native.optimize(
+                *self._args(atoms), dc=self.dc, scf=self._scf(), **self._field()
+            )
+            self._moved(atoms, res["positions_angstrom"])
             return res
-        res = native.relax_cell(
-            atoms.get_atomic_numbers(),
-            atoms.get_positions(),
-            cell,
-            pbc=pbc,
-            relax=relax,
-            cell_mask=cell_mask,
-            charge=self.charge,
-            multiplicity=self.multiplicity,
-            reference=self.reference,
-            method=self.method,
-            kpts=self.kpts,
-            smearing=self.smearing,
-            smearing_width_ev=self.smearing_width_ev,
-            charged_cell=self.charged_cell,
-            allow_undersampled_cell=self.allow_undersampled_cell,
-        )
-        atoms.set_cell(np.asarray(res["cell_angstrom"], dtype=float))
-        atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
-        self.reset()
+        system, settings = self._crystal(atoms, "a cell relaxation")
+        res = native.relax_cell(*system, relax=relax, cell_mask=cell_mask, **settings)
+        held = relax.lower() in ("ions", "atoms", "positions")
+        self._moved(atoms, res["positions_angstrom"], None if held else res["cell_angstrom"])
         return res
+
+    def export_properties(self):
+        """ASE's typed properties. ASE knows no heat of formation, which stays in ``results``."""
+        from ase.outputs import Properties, all_outputs
+
+        known = {k: v for k, v in self.results.items() if k in all_outputs}
+        return Properties(known)
+
+    def _moved(self, atoms, positions, cell=None):
+        """Put ``atoms`` where an optimizer left them, and keep them as the system to ask about."""
+        if cell is not None:
+            atoms.set_cell(np.asarray(cell, dtype=float))
+        atoms.set_positions(np.asarray(positions, dtype=float))
+        self.reset()
+        self.sanity = []
+        self.atoms = atoms.copy()
 
     def get_orbitals(self, atoms=None):
         """Molecular orbital energies (eV), coefficients and occupations.
@@ -594,10 +692,11 @@ class PM6(Calculator):
         orbitals over both. Coefficients are in NDDO's orthonormal minimal basis.
         """
         atoms = self._resolve(atoms)
+        molecular = self._molecular(atoms, "get_orbitals")
         return self._cached(
             atoms,
             ("orbitals",),
-            lambda: native.orbitals(*self._args(atoms), **self._field()),
+            lambda: native.orbitals(*self._args(atoms), **molecular),
         )
 
     def get_stability(
@@ -620,20 +719,16 @@ class PM6(Calculator):
         when that is lower -- recorded in ``switched_to_uhf`` and ``warnings``, since an
         unrestricted energy is not comparable with a restricted one.
 
-        **This does not change what the calculator reports.** ``get_potential_energy`` and
-        the rest still come from the plain SCF; this is a separate question asked about it.
-        To *use* a repaired solution, take ``energy_ev`` from what this returns.
+        The SCF behind every energy already looks for a lower solution and reports a minimum,
+        unless ``scf={"check_stability": False}`` turned that off. So expect a saddle here only
+        with that setting, or in the external channel.
 
         Periodic systems are not supported -- the analysis is molecular.
 
         See :func:`pm6_rs.native.stability` for the full key list.
         """
         atoms = self._resolve(atoms)
-        if getattr(atoms, "pbc", None) is not None and any(atoms.pbc):
-            raise NotImplementedError(
-                "stability analysis is molecular; a periodic cell has no occupied-virtual "
-                "rotation space of this kind"
-            )
+        molecular = self._molecular(atoms, "get_stability")
         return self._cached(
             atoms,
             ("stability", bool(follow), bool(external), int(max_follows)),
@@ -642,7 +737,7 @@ class PM6(Calculator):
                 follow=bool(follow),
                 external=bool(external),
                 max_follows=int(max_follows),
-                **self._field(),
+                **molecular,
             ),
         )
 
@@ -655,12 +750,15 @@ class PM6(Calculator):
         d shell) or ``"sto"`` (the exact Slater primitives, which cannot represent d).
         """
         atoms = self._resolve(atoms)
+        if vibrations:
+            self._standard_masses(atoms, "get_molden(vibrations=True)")
+        molecular = self._molecular(atoms, "get_molden")
         return self._cached(
             atoms,
             ("molden", bool(vibrations), str(basis), int(primitives)),
             lambda: native.molden(
                 *self._args(atoms), vibrations=bool(vibrations),
-                basis=str(basis), primitives=int(primitives), **self._field()
+                basis=str(basis), primitives=int(primitives), **molecular
             ),
         )
 
@@ -684,8 +782,10 @@ class PM6(Calculator):
         """
         atoms = self._resolve(atoms)
 
+        molecular = self._molecular(atoms, "get_dipole_derivatives")
+
         def build():
-            r = native.dipole_derivatives(*self._args(atoms), **self._field())
+            r = native.dipole_derivatives(*self._args(atoms), **molecular)
             r["dipole_derivatives_e"] = np.asarray(
                 r["dipole_derivatives_e"], dtype=float
             )
@@ -703,9 +803,12 @@ class PM6(Calculator):
         both come from the same analytic Hessian.
         """
         atoms = self._resolve(atoms)
+        self._standard_masses(atoms, "an infrared spectrum")
+
+        molecular = self._molecular(atoms, "get_ir_spectrum")
 
         def build():
-            r = native.ir_spectrum(*self._args(atoms), **self._field())
+            r = native.ir_spectrum(*self._args(atoms), **molecular)
             for key in ("dipole_derivatives_e", "mode_vectors", "transition_dipoles"):
                 r[key] = np.asarray(r[key], dtype=float)
             return r
@@ -723,8 +826,10 @@ class PM6(Calculator):
         """
         atoms = self._resolve(atoms)
 
+        molecular = self._molecular(atoms, "get_orbital_response")
+
         def build():
-            r = native.orbital_response(*self._args(atoms), **self._field())
+            r = native.orbital_response(*self._args(atoms), **molecular)
             r["u"] = np.asarray(r["u"], dtype=float)
             return r
 
@@ -733,28 +838,11 @@ class PM6(Calculator):
     def get_band_structure(self, path, atoms=None):
         """Electronic bands (eV) along a path of fractional k points."""
         atoms = self._resolve(atoms)
-        cell, pbc = self._cell_args(atoms)
-        if cell is None:
-            raise ValueError("get_band_structure needs a periodic cell")
+        system, settings = self._crystal(atoms, "get_band_structure")
         return self._cached(
             atoms,
             ("band_structure", tuple(tuple(float(x) for x in q) for q in path)),
-            lambda: native.band_structure(
-                atoms.get_atomic_numbers(),
-                atoms.get_positions(),
-                cell,
-                [list(q) for q in path],
-                pbc=pbc,
-                charge=self.charge,
-                multiplicity=self.multiplicity,
-                reference=self.reference,
-                method=self.method,
-                kpts=self.kpts,
-                smearing=self.smearing,
-                smearing_width_ev=self.smearing_width_ev,
-                charged_cell=self.charged_cell,
-                allow_undersampled_cell=self.allow_undersampled_cell,
-            ),
+            lambda: native.band_structure(*system, [list(q) for q in path], **settings),
         )
 
     def get_hessian(self, atoms=None):
@@ -771,7 +859,7 @@ class PM6(Calculator):
         (and cached) — the coupled-perturbed SCF Hessian plus the classical D3/H4/X second
         derivatives for the correction variants. Never built during an energy/forces cycle.
         """
-        return self.get_property("hessian", atoms)
+        return self.get_property("hessian", self._resolve(atoms))
 
     # ---- lazy accessors for properties outside the standard ASE property set ----
 
@@ -789,6 +877,8 @@ class PM6(Calculator):
         frequencies *first* and the spectrum second therefore still builds two Hessians.
         Asking in the other order builds one.
         """
+        self._standard_masses(atoms, "a vibrational analysis")
+        molecular = self._molecular(atoms, "a vibrational analysis")
         if self._derived_key == self._fingerprint(atoms):
             cached = self._derived.get(("ir_spectrum",))
             if cached is not None:
@@ -796,7 +886,7 @@ class PM6(Calculator):
         return self._cached(
             atoms,
             ("vibrations",),
-            lambda: native.frequencies(*self._args(atoms), **self._field()),
+            lambda: native.frequencies(*self._args(atoms), **molecular),
         )
 
     def get_projected_hessian(self, atoms=None):
@@ -807,9 +897,12 @@ class PM6(Calculator):
         gradient-proportional eigenvalues.
         """
         atoms = self._resolve(atoms)
+        self._standard_masses(atoms, "the projection of a Hessian")
+
+        molecular = self._molecular(atoms, "get_projected_hessian")
 
         def build():
-            h = native.hessian(*self._args(atoms), projected=True, **self._field())
+            h = native.hessian(*self._args(atoms), projected=True, **molecular)
             hess = np.asarray(h["hessian_hartree_per_bohr2"], dtype=float)
             return hess * (Hartree / Bohr**2)
 
@@ -849,15 +942,16 @@ class PM6(Calculator):
         The starting geometry must already be a reasonable transition-state guess.
         """
         atoms = self._resolve(atoms)
+        molecular = self._molecular(atoms, "optimize_transition_state")
+        self._unconstrained(atoms, "optimize_transition_state")
         res = native.optimize_transition_state(
             *self._args(atoms),
             max_iter=max_iter,
             gtol=gtol,
             follow_mode=follow_mode,
-            **self._field(),
+            **molecular,
         )
-        atoms.set_positions(np.asarray(res["positions_angstrom"], dtype=float))
-        self.reset()
+        self._moved(atoms, res["positions_angstrom"])
         return res
 
 

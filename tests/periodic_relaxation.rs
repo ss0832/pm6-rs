@@ -36,7 +36,7 @@ fn polyethylene(c_angstrom: f64) -> (Molecule, Cell) {
 
 fn options(cell: &Cell) -> KpointOptions {
     // 8 x 2.55 A = 38.5 Bohr, past the 30 Bohr integral cutoff.
-    KpointOptions::new(KMesh::monkhorst_pack(cell, [1, 1, 8], true))
+    KpointOptions::new(KMesh::monkhorst_pack(cell, [1, 1, 10], true))
 }
 
 #[test]

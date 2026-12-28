@@ -43,7 +43,11 @@ pub fn diatom_overlap_spd<S: Scalar>(
         1 => e.zeta_p,
         _ => e.zeta_d,
     };
-    let n_of = |e: &Pm6Element, l: u8| if l < 2 { e.n_s } else { e.n_d };
+    let n_of = |e: &Pm6Element, l: u8| match l {
+        0 => e.n_s,
+        1 => e.n_p,
+        _ => e.n_d,
+    };
 
     // Local-frame overlaps (nonzero only for matching signed m).
     let mut s_local = [[S::cst(0.0); 9]; 9];
@@ -260,7 +264,10 @@ mod spd_overlap_tests {
 /// [`Dual`]/[`crate::dual2::Dual2`] (seeding `r` on the displacement) for the exact first/second
 /// radial derivatives. Products are ordered to keep the scalar on the left of any `f64` factor.
 fn overlap_locals<S: Scalar>(ea: &Pm6Element, eb: &Pm6Element, r: S) -> Result<[S; 5]> {
+    // The noble gases have their p shell one above their s shell, which no closed form covers.
+    let split = |e: &Pm6Element| e.has_p() && e.n_p != e.n_s;
     let jcall = match (ea.n, eb.n) {
+        _ if split(ea) || split(eb) => 0,
         (1, 1) => 2,
         (2, 1) => 3,
         (2, 2) => 4,
@@ -274,6 +281,13 @@ fn overlap_locals<S: Scalar>(ea: &Pm6Element, eb: &Pm6Element, r: S) -> Result<[
 
     let za = [ea.zeta_s, ea.zeta_p];
     let zb = [eb.zeta_s, eb.zeta_p];
+
+    // Atoms far enough apart that `exp((ζ_A − ζ_B)r/2)` leaves the range of a double. The overlap
+    // it multiplies, `exp(−ζ_B r)`, is nothing by then.
+    let widest = |z: [f64; 2]| z[0].max(z[1]);
+    if r.val() * 0.5 * widest(za).max(widest(zb)) > 600.0 {
+        return Ok([S::cst(0.0); 5]);
+    }
 
     // A/B auxiliary integrals for each (zeta_a-shell, zeta_b-shell) pair.
     let a111 = aintgs(r * (0.5 * (za[0] + zb[0])));
@@ -297,7 +311,13 @@ fn overlap_locals<S: Scalar>(ea: &Pm6Element, eb: &Pm6Element, r: S) -> Result<[
             // Heavy elements (n >= 4): the general numerical Slater overlap, now differentiated
             // analytically through the quadrature (r is carried as the scalar type S).
             let (a, b, c, d, e) = crate::overlap_numeric::slater_locals_numeric::<S>(
-                ea.n, ea.zeta_s, ea.zeta_p, eb.n, eb.zeta_s, eb.zeta_p, r,
+                [ea.n_s, ea.n_p],
+                ea.zeta_s,
+                ea.zeta_p,
+                [eb.n_s, eb.n_p],
+                eb.zeta_s,
+                eb.zeta_p,
+                r,
             );
             s111 = a;
             s211 = b;
@@ -487,7 +507,13 @@ pub(crate) fn diatom_overlap_forced_numeric(
         (ej, ei, dir * -1.0, true)
     };
     let (s111, s211, s121, s221, s222) = crate::overlap_numeric::slater_locals_numeric(
-        ea.n, ea.zeta_s, ea.zeta_p, eb.n, eb.zeta_s, eb.zeta_p, r,
+        [ea.n_s, ea.n_p],
+        ea.zeta_s,
+        ea.zeta_p,
+        [eb.n_s, eb.n_p],
+        eb.zeta_s,
+        eb.zeta_p,
+        r,
     );
     let di = build_di_g::<f64>(
         [s111, s211, s121, s221, s222],

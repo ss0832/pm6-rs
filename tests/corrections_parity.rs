@@ -43,6 +43,27 @@ const CASES: &[(&str, f64, [f64; 3])] = &[
         -20.591_053_05,
         [-0.144_596_47, 1.221_372_71, 1.221_372_71],
     ),
+    // Halogen bonds, where the X term is not zero, and the dispersion of a sparkle.
+    (
+        "tools/oracle/molecules/chloromethane_water.xyz",
+        -69.38126670,
+        [-0.71631817, 10.14385903, 10.52284310],
+    ),
+    (
+        "tools/oracle/molecules/bromomethane_ammonia.xyz",
+        -16.36481387,
+        [-1.02811531, 14.97415208, 21.05983214],
+    ),
+    (
+        "tools/oracle/molecules/iodomethane_water.xyz",
+        -49.83901708,
+        [-0.90437793, 10.10790469, 11.88657827],
+    ),
+    (
+        "tools/oracle/molecules/gdf3_water.xyz",
+        -80.38216131,
+        [-1.46763606, 4.34741504, 4.34741504],
+    ),
 ];
 
 fn hof(path: &str, variant: Variant) -> f64 {

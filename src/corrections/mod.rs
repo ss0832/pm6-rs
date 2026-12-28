@@ -11,9 +11,11 @@
 //! coordination-number coupling included, since the coordination numbers are computed in the same
 //! generic arithmetic.
 
+pub mod amide;
 pub mod d3;
 pub mod d3_hessian;
 pub mod h4;
+pub mod heat;
 pub mod hx;
 pub mod term_hessian;
 
@@ -92,14 +94,33 @@ impl Default for CorrectionCutoffs {
 /// the one knob that trades a controlled, narrow energy deviation for a
 /// differentiable surface — see [`h4::H4Smoothing`] for why the MOPAC surface is
 /// not differentiable everywhere.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CorrectionOptions {
     pub variant: Variant,
+    /// Not a setting: every PM6 energy has the terms of [`heat`], and only the internal routines
+    /// that difference the electronic part alone leave them out.
+    #[doc(hidden)]
+    pub heat_terms: bool,
+    /// MOPAC's correction to the barrier of a `CO–NH` bond; see [`amide`]. Off by default.
+    pub mm_correction: bool,
     pub h4_smoothing: h4::H4Smoothing,
     pub cutoffs: CorrectionCutoffs,
     /// Periodic cell, or `None` for a molecule. When set, every correction is
     /// evaluated as a lattice sum over images.
     pub cell: Option<crate::pbc::Cell>,
+}
+
+impl Default for CorrectionOptions {
+    fn default() -> Self {
+        Self {
+            variant: Variant::default(),
+            heat_terms: true,
+            mm_correction: false,
+            h4_smoothing: h4::H4Smoothing::default(),
+            cutoffs: CorrectionCutoffs::default(),
+            cell: None,
+        }
+    }
 }
 
 impl CorrectionOptions {
@@ -108,6 +129,11 @@ impl CorrectionOptions {
             variant,
             ..Self::default()
         }
+    }
+
+    /// Nothing at all to add.
+    pub fn is_empty(&self) -> bool {
+        self.variant == Variant::Pm6 && !self.heat_terms && !self.mm_correction
     }
 }
 
@@ -164,6 +190,22 @@ impl CorrectionNeighbors {
     }
 }
 
+impl CorrectionNeighbors {
+    /// The lists the terms of `opts` read. Plain PM6 needs only pairs within bonding reach, so
+    /// it does not pay for the 95 Bohr dispersion list.
+    pub fn for_options(pos: &[[f64; 3]], opts: &CorrectionOptions) -> Self {
+        let mut cutoffs = opts.cutoffs;
+        if opts.variant == Variant::Pm6 {
+            cutoffs.dispersion = 0.0;
+            cutoffs.coordination = 0.0;
+            cutoffs.short_range = heat::REACH;
+        } else {
+            cutoffs.short_range = cutoffs.short_range.max(heat::REACH);
+        }
+        Self::from_triples(pos, opts.cell.as_ref(), cutoffs)
+    }
+}
+
 impl From<Variant> for CorrectionOptions {
     fn from(variant: Variant) -> Self {
         Self::new(variant)
@@ -178,7 +220,7 @@ pub fn correction_energy_g<S: Scalar>(
     opts: impl Into<CorrectionOptions>,
 ) -> S {
     let opts = opts.into();
-    if opts.variant == Variant::Pm6 {
+    if opts.is_empty() {
         return S::cst(0.0);
     }
     // The neighbour topology is fixed by the reference geometry; AD perturbs it
@@ -189,7 +231,7 @@ pub fn correction_energy_g<S: Scalar>(
         .iter()
         .map(|p| [p[0].val(), p[1].val(), p[2].val()])
         .collect();
-    let nb = CorrectionNeighbors::from_triples(&values, opts.cell.as_ref(), opts.cutoffs);
+    let nb = CorrectionNeighbors::for_options(&values, &opts);
     correction_energy_nb_g(numbers, pos, opts, &nb)
 }
 
@@ -258,6 +300,12 @@ pub fn correction_energy_no_dispersion_g<S: Scalar>(
     if opts.variant.wants_x() {
         e = e + hx::hx_energy_g(numbers, pos, nb);
     }
+    if opts.heat_terms {
+        e = e + heat::heat_energy_g(numbers, pos, nb);
+    }
+    if opts.mm_correction {
+        e = e + amide::amide_energy_g(numbers, pos, nb);
+    }
     e
 }
 
@@ -302,11 +350,15 @@ pub struct CorrectionEnergies {
     /// H–H repulsion (`energy_corr_hh_rep`), added for the D3H4 family.
     pub hh_ev: f64,
     pub hx_ev: f64,
+    /// The C≡C and planar-nitrogen terms of [`heat`], present in every variant.
+    pub heat_ev: f64,
+    /// The `CO–NH` term of [`amide`]; zero unless it is asked for.
+    pub mm_ev: f64,
 }
 
 impl CorrectionEnergies {
     pub fn total(&self) -> f64 {
-        self.d3_ev + self.h4_ev + self.hh_ev + self.hx_ev
+        self.d3_ev + self.h4_ev + self.hh_ev + self.hx_ev + self.heat_ev + self.mm_ev
     }
 }
 
@@ -320,7 +372,7 @@ pub fn correction_energies(
 ) -> CorrectionEnergies {
     let opts = opts.into();
     let (numbers, pos) = geometry_f64(mol);
-    let nb = CorrectionNeighbors::from_triples(&pos, opts.cell.as_ref(), opts.cutoffs);
+    let nb = CorrectionNeighbors::for_options(&pos, &opts);
     let mut c = CorrectionEnergies::default();
     match opts.variant {
         Variant::Pm6 => {}
@@ -336,6 +388,12 @@ pub fn correction_energies(
     }
     if opts.variant.wants_x() {
         c.hx_ev = hx::hx_energy_g::<f64>(&numbers, &pos, &nb);
+    }
+    if opts.heat_terms {
+        c.heat_ev = heat::heat_energy_g::<f64>(&numbers, &pos, &nb);
+    }
+    if opts.mm_correction {
+        c.mm_ev = amide::amide_energy_g::<f64>(&numbers, &pos, &nb);
     }
     c
 }

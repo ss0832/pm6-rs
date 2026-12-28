@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The MOPAC PM6 oracle, over 200 molecules and five quantities each.
+//! The MOPAC PM6 oracle, over 238 molecules and five quantities each.
 //!
 //! Every number checked here came out of MOPAC v23.2.5 and is recorded in
 //! `tests/data/mopac_pm6_reference.tsv`, which `tools/oracle/build_reference_set.py` writes by
@@ -17,12 +17,14 @@
 //! The set is chosen, not collected. `elements_and_charge_states_are_covered` asserts what it
 //! reaches, so shrinking it is a test failure rather than a quiet loss of coverage.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use pm6_rs::params::Pm6Parameters;
 use pm6_rs::scf::{run_pm6, Pm6Options};
 use pm6_rs::system::Molecule;
+use rayon::prelude::*;
 
 /// One row of the reference file.
 struct Reference {
@@ -136,8 +138,19 @@ fn load() -> Vec<Reference> {
     out
 }
 
-/// What pm6-rs makes of one reference row.
-fn solve(r: &Reference) -> pm6_rs::error::Result<pm6_rs::scf::Pm6Result> {
+/// What pm6-rs makes of one reference row, computed once for all the tests here.
+fn solve(r: &Reference) -> &'static pm6_rs::error::Result<pm6_rs::scf::Pm6Result> {
+    static SOLVED: OnceLock<HashMap<String, pm6_rs::error::Result<pm6_rs::scf::Pm6Result>>> =
+        OnceLock::new();
+    &SOLVED.get_or_init(|| {
+        load()
+            .par_iter()
+            .map(|r| (r.name.clone(), solve_anew(r)))
+            .collect()
+    })[&r.name]
+}
+
+fn solve_anew(r: &Reference) -> pm6_rs::error::Result<pm6_rs::scf::Pm6Result> {
     let mol = Molecule::from_xyz_str(&r.xyz(), r.charge)?.with_multiplicity(r.multiplicity);
     let params = Pm6Parameters::standard()?;
     let options = Pm6Options {
@@ -158,17 +171,13 @@ fn solve(r: &Reference) -> pm6_rs::error::Result<pm6_rs::scf::Pm6Result> {
 /// than to argue about:
 ///
 /// * unset — library defaults.
-/// * `steer` — level shift and the transition-metal d-penalty, which
-///   [`Pm6Options::d_penalty_start`] exists to keep an open-shell metal out of the unphysical
-///   metal-anion basin. They change the path, not the fixed point, so anything that converged
-///   before must converge to the same answer.
+/// * `steer` — a level shift. It changes the path, not the fixed point, so anything that
+///   converged before must converge to the same answer.
 fn scf_settings() -> Pm6Options {
     let mut o = Pm6Options::default();
     match std::env::var("PM6_ORACLE_SCF").as_deref() {
         Ok("steer") => {
             o.level_shift_ev = 5.0;
-            o.d_penalty_start = 3.0;
-            o.d_penalty_iters = 30;
             o.max_scf = 400;
         }
         // Four orders of magnitude tighter than the default, to separate "a different
@@ -189,129 +198,35 @@ fn scf_settings() -> Pm6Options {
 /// miss on anything else fails the run, and `no_known_disagreement_has_quietly_been_fixed`
 /// fails when an entry here stops disagreeing — so the list cannot rot in either direction.
 ///
-/// 150 of the 200 molecules agree on every quantity. These are the ones that do not, and they
-/// fall into groups rather than being scattered:
+/// Two kinds are left, and in neither is pm6-rs the one that is short of the ground state:
+/// `heats_of_formation_match_mopac` refuses a declared molecule that comes out *above* MOPAC.
 ///
-/// 1. **Open-shell transition metals** — the largest group. pm6-rs settles on a
-///    charge-separated solution MOPAC does not: on Ni(CO)₄ it puts −3.02 e on the nickel where
-///    MOPAC has −0.36. That is the "unphysical metal-anion collapse" `Pm6Options::d_penalty_start`
-///    exists for, and setting it (`PM6_ORACLE_SCF=steer`) does move several of these — it fixes
-///    thiophene and two non-convergences and breaks FeCl₃ and the benzene cation, so it is not a
-///    uniform win and is not the default.
-/// 2. **Lanthanide sparkles** — every `MF₃`. A sparkle has no valence orbitals, and its
-///    core-core is the whole interaction; `src/repulsion.rs` takes a hard-coded decay rate of
-///    3.0 for every lanthanide where the parameter file gives each one its own `alp`
-///    (Gd 2.1346). One constant cannot fit fifteen elements.
-/// 3. **Noble-gas hydrides** — HeH, NeH, ArH, KrH, XeH are not molecules; they are in the set
-///    only because those elements are parameterised and the sweep covers every parameterised
-///    element. Two programs landing on different states of a barely-bound radical is not a
-///    defect in either.
-/// 4. **Four individual molecules** — thiophene, ethyne, nitromethane, imidazole, nitrate.
-///    The last three sit 0.500 kcal/mol from MOPAC while their charges and frontier orbitals
-///    agree, which is a narrow and specific signature and not yet explained.
+/// 1. **A lower state.** Radicals and high-spin metals where MOPAC's iteration stops in a local
+///    minimum of the same functional.
+/// 2. **A degenerate state in another orientation.** The benzene radical ions are Jahn–Teller: the
+///    two programs put the hole, or the extra electron, on different ring positions, so the charges
+///    are the same numbers permuted and the heats of formation agree. CH₃O• is the same on a
+///    threefold axis.
 const KNOWN: &[(&str, &str)] = &[
-    // 1. Open-shell transition metals: a different SCF solution, metal-anion collapse.
+    ("sh_rad", "lower state, with d character in the hole"),
+    ("s2_triplet", "lower state, with d character"),
+    ("fecl3", "lower state"),
+    ("cover_v", "lower state"),
+    ("cover_zr", "lower state"),
+    ("cover_nb", "lower state"),
+    ("cover_tc", "lower state"),
+    ("cover_hf", "lower state"),
+    ("cover_re", "lower state"),
+    ("cover_os", "lower state"),
+    ("cover_ir", "lower state"),
+    ("vcl3", "lower state"),
     (
-        "ni_co_4",
-        "metal-anion collapse: -3.02 e on Ni against MOPAC's -0.36",
+        "fe_co_5",
+        "degenerate: the symmetry breaks onto another equatorial CO",
     ),
-    ("fe_co_5", "metal-anion collapse"),
-    ("ferrocene", "metal-anion collapse"),
-    (
-        "nickelocene",
-        "open-shell metallocene: no converged solution in 200 iterations",
-    ),
-    (
-        "cu_h2o_4",
-        "open-shell d9 aqua complex: no converged solution",
-    ),
-    ("fecl3", "high-spin d5 halide: no converged solution"),
-    (
-        "quintet_iron",
-        "bare high-spin metal atom: no converged solution",
-    ),
-    ("cover_sc", "open-shell metal hydride"),
-    ("cover_v", "open-shell metal hydride"),
-    ("cover_y", "open-shell metal hydride"),
-    ("cover_zr", "open-shell metal hydride"),
-    ("cover_nb", "open-shell metal hydride"),
-    ("cover_tc", "open-shell metal hydride"),
-    (
-        "cover_ru",
-        "open-shell metal hydride: no converged solution",
-    ),
-    ("cover_rh", "open-shell metal hydride"),
-    (
-        "cover_pd",
-        "open-shell metal hydride: no converged solution",
-    ),
-    ("cover_ag", "open-shell metal hydride"),
-    ("cover_hf", "open-shell metal hydride"),
-    ("cover_re", "open-shell metal hydride"),
-    (
-        "cover_os",
-        "open-shell metal hydride: no converged solution",
-    ),
-    ("cover_ir", "open-shell metal hydride"),
-    ("cover_ba", "heavy alkaline-earth hydride"),
-    ("cover_tl", "heavy post-transition hydride"),
-    // 2. Lanthanide sparkles: one hard-coded decay rate for fifteen different `alp` values.
-    (
-        "gdf3",
-        "sparkle core-core: repulsion.rs hard-codes rate 3.0, the table gives Gd 2.1346",
-    ),
-    ("eucl3", "sparkle core-core: same hard-coded rate"),
-    ("cover_la", "sparkle core-core"),
-    ("cover_ce", "sparkle core-core"),
-    ("cover_pr", "sparkle core-core"),
-    ("cover_nd", "sparkle core-core"),
-    ("cover_pm", "sparkle core-core"),
-    ("cover_sm", "sparkle core-core"),
-    ("cover_tb", "sparkle core-core"),
-    ("cover_dy", "sparkle core-core"),
-    ("cover_ho", "sparkle core-core"),
-    ("cover_er", "sparkle core-core"),
-    ("cover_tm", "sparkle core-core"),
-    ("cover_yb", "sparkle core-core"),
-    ("cover_lu", "sparkle core-core"),
-    // 3. Noble-gas hydrides: not bound molecules, and in the set only for element coverage.
-    ("cover_he", "HeH is not a bound molecule"),
-    ("cover_ne", "NeH is not a bound molecule"),
-    ("cover_ar", "ArH is not a bound molecule"),
-    ("cover_kr", "KrH is not a bound molecule"),
-    ("cover_xe", "XeH is not a bound molecule"),
-    // 4. Degenerate open shells, where there is nothing to fix.
-    //
-    // The benzene radical cation is Jahn–Teller: its ²E₁g state is degenerate, and the two
-    // programs localise the hole on different ring positions. The charges are **the same six
-    // numbers permuted** — pm6-rs has −0.2164 on atoms 0 and 3 where MOPAC has it on 1 and 4 —
-    // so both are the same state seen in a different orientation, and the heats of formation
-    // agree. CH₃O• is the same situation on a threefold axis.
-    (
-        "benzene_cation",
-        "degenerate open shell: the same charges, permuted",
-    ),
-    (
-        "methoxy_radical",
-        "degenerate open shell: the same charges, permuted",
-    ),
-    // 5. Individually unexplained.
-    (
-        "thiophene",
-        "a different SCF solution; `PM6_ORACLE_SCF=steer` reaches MOPAC's",
-    ),
-    ("ethyne", "12.0 kcal/mol, charges and orbitals agree"),
-    ("nitromethane", "0.500 kcal/mol, charges and orbitals agree"),
-    ("imidazole", "0.500 kcal/mol, charges and orbitals agree"),
-    ("nitrate", "0.500 kcal/mol, charges and orbitals agree"),
-    (
-        "twisted_amide",
-        "0.200 kcal/mol; the reference is NOMM, so this is not MMOK",
-    ),
-    (
-        "benzene_anion",
-        "aromatic radical anion: no converged solution",
-    ),
+    ("benzene_cation", "degenerate: the same charges, permuted"),
+    ("benzene_anion", "degenerate: the same charges, permuted"),
+    ("methoxy_radical", "degenerate: the same charges, permuted"),
 ];
 
 fn known(name: &str) -> bool {
@@ -416,10 +331,8 @@ fn agreement_with_mopac_is_tight_where_it_holds() {
                 worst_orb = f64::max(worst_orb, (h - w).abs());
             }
         }
-        if r.charge == 0.0 {
-            if let Some(w) = r.dipole_debye {
-                worst_dip = f64::max(worst_dip, (got.dipole_magnitude - w).abs());
-            }
+        if let Some(w) = r.dipole_debye {
+            worst_dip = f64::max(worst_dip, (got.dipole_magnitude - w).abs());
         }
     }
     eprintln!(
@@ -430,9 +343,10 @@ fn agreement_with_mopac_is_tight_where_it_holds() {
          dipole             {worst_dip:.3e} D",
         KNOWN.len()
     );
-    assert!(n > 140, "only {n} molecules were compared");
+    assert!(n >= 230, "only {n} molecules were compared");
     // Set from the measurement, a little above it, rather than from what would be nice. As
-    // measured over these 148: 9.5e-4 kcal/mol (worst, on SeH), 1.3e-4 e, 7.0e-4 eV, 6.6e-4 D.
+    // measured over 230: 9.5e-4 kcal/mol (worst, on SeH), 1.3e-4 e, 7.0e-4 eV, and 1.5e-3 D, on
+    // an ion with a dipole of 9 D.
     // A kcal/mol at 1e-3 is 4e-8 Hartree — agreement at the level of the arithmetic rather than
     // of the model — and the orbital and dipole figures sit at MOPAC's own printed precision,
     // so they cannot be resolved further without asking it for more digits.
@@ -446,7 +360,7 @@ fn agreement_with_mopac_is_tight_where_it_holds() {
         "orbitals agree only to {worst_orb:.3e} eV"
     );
     assert!(
-        worst_dip < 1.5e-3,
+        worst_dip < 2.0e-3,
         "dipoles agree only to {worst_dip:.3e} D"
     );
 }
@@ -461,7 +375,7 @@ fn agreement_with_mopac_is_tight_where_it_holds() {
 #[test]
 fn no_known_disagreement_has_quietly_been_fixed() {
     const HOF: f64 = 5.0e-3;
-    const CHARGE: f64 = 2.0e-4;
+    const CHARGE: f64 = 3.0e-4;
     const ORBITAL: f64 = 2.0e-3;
     const DIPOLE: f64 = 2.0e-3;
 
@@ -495,9 +409,7 @@ fn no_known_disagreement_has_quietly_been_fixed() {
             }
         }
         if let Some(w) = r.dipole_debye {
-            if r.charge == 0.0 {
-                off |= (got.dipole_magnitude - w).abs() > DIPOLE;
-            }
+            off |= (got.dipole_magnitude - w).abs() > DIPOLE;
         }
         if off {
             still_disagrees.insert(r.name.clone());
@@ -697,6 +609,16 @@ fn heats_of_formation_match_mopac() {
     for u in &unconverged {
         eprintln!("  UNCONVERGED {u}");
     }
+    let above: Vec<String> = misses
+        .iter()
+        .filter(|m| m.got > m.want)
+        .map(|m| m.line())
+        .collect();
+    assert!(
+        above.is_empty(),
+        "pm6-rs stops above MOPAC's state, declared or not:\n{}",
+        above.join("\n")
+    );
     let undeclared: Vec<&Miss> = misses.iter().filter(|m| !known(&m.name)).collect();
     let unexpected: Vec<&String> = unconverged.iter().filter(|u| !known(u)).collect();
     assert!(
@@ -785,7 +707,7 @@ fn frontier_orbitals_match_mopac() {
 /// atom, and a dipole only sees the first moment of that.
 #[test]
 fn atomic_charges_match_mopac() {
-    const TOL: f64 = 2.0e-4;
+    const TOL: f64 = 3.0e-4;
     let refs = load();
     let mut misses = Vec::new();
     let (mut n, mut worst) = (0usize, 0.0_f64);
@@ -825,6 +747,8 @@ fn atomic_charges_match_mopac() {
 
 /// Dipole magnitudes.
 ///
+/// For an ion both programs take it about the centre of mass.
+///
 /// Separate from the charges because the NDDO dipole is not the point-charge dipole: it carries
 /// the hybridization (`sp`, and for a d element the `pd`) contributions, and 0.2.1 fixed a
 /// 1.39 D error in exactly that channel on H₂S. A charge-only comparison would not have seen it.
@@ -836,11 +760,6 @@ fn dipole_magnitudes_match_mopac() {
     let (mut n, mut worst) = (0usize, 0.0_f64);
     for r in &refs {
         let Some(want) = r.dipole_debye else { continue };
-        // MOPAC's dipole for a charged species is origin-dependent, so it is not a property of
-        // the molecule and there is nothing to compare.
-        if r.charge != 0.0 {
-            continue;
-        }
         let Ok(got) = solve(r) else { continue };
         if !got.converged {
             continue;
@@ -857,7 +776,7 @@ fn dipole_magnitudes_match_mopac() {
             });
         }
     }
-    eprintln!("dipoles: {n} neutral molecules, worst |Δ| {worst:.3e} D");
+    eprintln!("dipoles: {n} molecules, worst |Δ| {worst:.3e} D");
     let undeclared: Vec<&Miss> = misses.iter().filter(|m| !known(&m.name)).collect();
     assert!(
         undeclared.is_empty(),

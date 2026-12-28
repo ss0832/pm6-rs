@@ -72,64 +72,10 @@ pub struct SaddleResult {
     pub scf: Pm6Result,
     pub converged: bool,
     pub iterations: usize,
-    /// Negative eigenvalue count at the final geometry; a genuine transition state has `1`.
+    /// Negative eigenvalue count at the final geometry; a genuine transition state has `1`. Where
+    /// `converged` is false it is that of the last step, one move before the final geometry.
     pub n_negative: usize,
     pub trajectory: Vec<SaddleStep>,
-}
-
-/// Orthonormal translation/rotation basis in **plain Cartesian** coordinates (no mass weighting):
-/// the P-RFO step is taken in Cartesians, so the subspace to remove is the unweighted one.
-fn trans_rot_basis(positions: &[Vec3]) -> Vec<Vec<f64>> {
-    let nat = positions.len();
-    let ndof = 3 * nat;
-    let mut centroid = Vec3::zero();
-    for p in positions {
-        centroid += *p;
-    }
-    if nat > 0 {
-        centroid = centroid / nat as f64;
-    }
-    let mut raw: Vec<Vec<f64>> = Vec::with_capacity(6);
-    for alpha in 0..3 {
-        let mut v = vec![0.0; ndof];
-        for a in 0..nat {
-            v[3 * a + alpha] = 1.0;
-        }
-        raw.push(v);
-    }
-    for alpha in 0..3 {
-        let mut v = vec![0.0; ndof];
-        for a in 0..nat {
-            let d = positions[a] - centroid;
-            let c = match alpha {
-                0 => Vec3::new(0.0, -d.z, d.y),
-                1 => Vec3::new(d.z, 0.0, -d.x),
-                _ => Vec3::new(-d.y, d.x, 0.0),
-            };
-            v[3 * a] = c.x;
-            v[3 * a + 1] = c.y;
-            v[3 * a + 2] = c.z;
-        }
-        raw.push(v);
-    }
-    // Modified Gram–Schmidt; drop numerically dependent vectors (linear molecules, single atoms).
-    let mut ortho: Vec<Vec<f64>> = Vec::with_capacity(6);
-    for mut v in raw {
-        for u in &ortho {
-            let dot: f64 = v.iter().zip(u).map(|(a, b)| a * b).sum();
-            for (vi, ui) in v.iter_mut().zip(u) {
-                *vi -= dot * ui;
-            }
-        }
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1.0e-6 {
-            for vi in v.iter_mut() {
-                *vi /= norm;
-            }
-            ortho.push(v);
-        }
-    }
-    ortho
 }
 
 /// Remove the span of `basis` from a vector.
@@ -194,6 +140,13 @@ pub fn optimize_saddle(
             "saddle-point optimization needs at least 3 atoms".to_owned(),
         ));
     }
+    crate::scf::refuse_field_on_ion(molecule, scf_options)?;
+    if !(opt.min_trust_radius > 0.0 && opt.min_trust_radius <= opt.max_trust_radius) {
+        return Err(Pm6Error::InvalidInput(format!(
+            "the trust radius needs 0 < min_trust_radius <= max_trust_radius, got {} and {}",
+            opt.min_trust_radius, opt.max_trust_radius
+        )));
+    }
     let mut mol = molecule.clone();
     let mut trust = opt
         .trust_radius
@@ -207,7 +160,7 @@ pub fn optimize_saddle(
     let mut n_negative = 0;
 
     for iter in 0..opt.max_iter {
-        iterations = iter;
+        iterations = iter + 1;
         let grad_res = closed_form_gradient(&mol, params, scf_options)?;
         let energy = grad_res.energy_ev;
 
@@ -233,7 +186,12 @@ pub fn optimize_saddle(
             g.push(v.z);
         }
         let positions: Vec<Vec3> = mol.atoms.iter().map(|a| a.position).collect();
-        let basis = trans_rot_basis(&positions);
+        // Unweighted: the P-RFO step is taken in plain Cartesians.
+        let basis = crate::hessian::rigid_body_basis(
+            &positions,
+            &vec![1.0; nat],
+            scf_options.electric_field,
+        );
         project_vec(&mut g, &basis);
         let max_grad = g.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
 
@@ -242,6 +200,14 @@ pub fn optimize_saddle(
             hessian = Some(analytic_hessian(&mol, params, scf_options, 1.0e-3)?);
         }
         let h_raw = hessian.as_ref().expect("hessian present");
+        let modes = ndof - basis.len();
+        if opt.follow_mode >= modes {
+            return Err(Pm6Error::InvalidInput(format!(
+                "follow_mode counts the vibrations from the softest, 0 to {}; got {}",
+                modes.saturating_sub(1),
+                opt.follow_mode
+            )));
+        }
         // Lift trans/rot far above the vibrational spectrum (eV/Bohr²).
         let h = project_hessian(h_raw, &basis, 1.0e3);
         let (eigs, vecs) = symmetric_eigen(&h)?;

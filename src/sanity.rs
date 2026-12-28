@@ -92,6 +92,66 @@ pub struct SanityReport {
 }
 
 impl SanityReport {
+    /// What divide-and-conquer cannot tell of a system that it cut into parts.
+    pub fn note_divided(&mut self) {
+        self.push(
+            "divided_state",
+            Severity::Suspicion,
+            "divide-and-conquer does not search for the ground state. Stretched bonds, radicals \
+             and ions can end in a higher one, electron volts too high, and a metal can pass \
+             for an insulator: check such a system against the full SCF"
+                .to_string(),
+        );
+    }
+
+    /// Whether the closed shells of a cell of separate molecules can be their state.
+    pub fn check_shared_electrons(
+        &mut self,
+        molecule: &Molecule,
+        params: &Pm6Parameters,
+        cell: &crate::pbc::Cell,
+        options: &crate::pbc::kscf::KpointOptions,
+        result: &crate::pbc::kscf::KpointResult,
+    ) -> Result<()> {
+        // A partly filled band is what a metal has. In a cell of separate molecules it is a radical
+        // without its multiplicity, or a level such as that of O2 that closed shells have to share.
+        let electrons: f64 = molecule
+            .atoms
+            .iter()
+            .map(|a| params.element(a.z).map(|e| e.core_charge))
+            .sum::<Result<f64>>()?
+            - crate::scf::charge_and_multiplicity(molecule, &options.scf)?.0;
+        let separate = (options.smearing.width() <= 0.02
+            && crate::pbc::kpoints::whole_molecules(molecule, cell).is_some())
+        .then(|| (0.5 * electrons.round()).fract() > 0.25);
+        match separate {
+            Some(true) if !result.unrestricted => self.push(
+                "odd_electrons",
+                Severity::Suspicion,
+                "no bonds lead from cell to cell, and the cell has an odd number of electrons in \
+             closed shells. Unless it is a metal, it holds a radical, and this state is electron \
+             volts too high: give the multiplicity, and compare the energies if in doubt"
+                    .to_string(),
+            ),
+            Some(false)
+                if !result.unrestricted
+                    && !result.band_gap_ev.is_some_and(|gap| gap >= 1.0e-3)
+                    && electrons > 0.0 =>
+            {
+                self.push(
+                "shared_level",
+                Severity::Suspicion,
+                "the cell holds separate molecules in closed shells, and yet they share electrons \
+                 between levels, as singlet O2 can: that is electron volts above the state of the \
+                 molecules. Try a triplet, another k-mesh or a larger cell"
+                    .to_string(),
+            );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn push(&mut self, check: &'static str, severity: Severity, detail: String) {
         self.findings.push(Finding {
             check,
@@ -448,21 +508,28 @@ pub fn check_molecular(
         &basis,
         &result.density,
         &result.charges,
-        options.charge,
+        crate::scf::charge_and_multiplicity(molecule, options)?.0,
         &orbitals,
         &occupations,
         occupancy,
         limits,
     )?;
 
-    // The frontier orbitals must be ordered. A LUMO below the HOMO means the filling does not
-    // match the spectrum it was derived from.
-    if let (Some(homo), Some(lumo)) = (result.homo_ev, result.lumo_ev) {
+    // The frontier orbitals of one spin are ordered, but for a few converged states that no change
+    // of the filling lowers (Zn and Cd anions among them). Across the spins there is no such rule: the
+    // multiplicity fixes how many electrons each holds, whatever the levels of the other.
+    for (spin, homo, lumo) in [
+        ("alpha", result.homo_alpha_ev, result.lumo_alpha_ev),
+        ("beta", result.homo_beta_ev, result.lumo_beta_ev),
+    ] {
+        let (Some(homo), Some(lumo)) = (homo, lumo) else {
+            continue;
+        };
         if lumo < homo - limits.identity_tolerance {
             report.push(
                 "frontier_order",
-                Severity::Violation,
-                format!("LUMO {lumo:.6} eV lies below HOMO {homo:.6} eV"),
+                Severity::Suspicion,
+                format!("the {spin} LUMO {lumo:.6} eV lies below the HOMO {homo:.6} eV"),
             );
         }
     }
@@ -508,7 +575,7 @@ pub fn check_periodic(
         &basis,
         &result.density,
         &result.charges,
-        options.scf.charge,
+        crate::scf::charge_and_multiplicity(molecule, &options.scf)?.0,
         &bands,
         &occupations,
         1.0,

@@ -35,6 +35,8 @@ fn solve(
         e_tol: 1.0e-12,
         p_tol: 1.0e-11,
         max_scf: 400,
+        // The plain iteration: what the SCF's own search returns has no saddle left to find.
+        check_stability: false,
         ..Pm6Options::default()
     };
     let scf = run_pm6(&mol, &params, &options).unwrap();

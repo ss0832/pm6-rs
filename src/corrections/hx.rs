@@ -6,8 +6,9 @@
 //! `E_X = Σ_{X, A} a_X[X,A]·exp(b_X[X,A]·R_XA)` over halogen atoms
 //! `X ∈ {Cl, Br, I}` and acceptor atoms `A ∈ {N, O, S}` (Å, kcal/mol).
 //!
-//! PROVENANCE: J. Řezáč, P. Hobza, *Chem. Phys. Lett.* **506**, 286 (2011);
-//! parameters via MOPAC (Apache-2.0). See THIRD_PARTY_NOTICES.md.
+//! PROVENANCE: J. Řezáč, P. Hobza, *Chem. Phys. Lett.* **506**, 286 (2011) for the form;
+//! P. S. Brahmkshatriya et al., *Curr. Comput.-Aided Drug Des.* **9**, 118 (2013), table 2, for the
+//! parameters, via MOPAC (Apache-2.0). See THIRD_PARTY_NOTICES.md.
 
 use super::{CorrectionCutoffs, CorrectionNeighbors};
 use crate::constants::{BOHR_TO_ANGSTROM, KCAL_TO_EV};
@@ -34,17 +35,17 @@ fn acceptor_index(z: u8) -> Option<usize> {
     }
 }
 
-// a_X[halogen][acceptor] (kcal/mol) and b_X[halogen][acceptor] (Å⁻¹),
-// disp_DnX.F90 first parameter set. S entries present only for I.
+// a_X[halogen][acceptor] (kcal/mol) and b_X[halogen][acceptor] (Å⁻¹): the set of the D3H4X method,
+// the `else` branch of disp_DnX.F90. The other one there belongs to PM6-DH2X. S only with I.
 const A_X: [[f64; 3]; 3] = [
-    [1.0489e12, 4.6783e8, 0.0],     // Cl - N, Cl - O, Cl - S
-    [1.0226e5, 9.6021e3, 0.0],      // Br - N, Br - O, Br - S
-    [1.2751e12, 6.0912e5, 1.051e6], // I - N, I - O, I - S
+    [1.049e12, 1.871e9, 0.0],    // Cl - N, Cl - O, Cl - S
+    [5.560e4, 2.160e4, 0.0],     // Br - N, Br - O, Br - S
+    [5.237e8, 2.436e6, 1.051e6], // I - N, I - O, I - S
 ];
 const B_X: [[f64; 3]; 3] = [
-    [-9.946, -6.867, 0.0],
-    [-3.236, -2.900, 0.0],
-    [-9.534, -4.154, -3.82],
+    [-9.95, -7.44, 0.0],
+    [-3.04, -3.30, 0.0],
+    [-6.77, -4.71, -3.82],
 ];
 
 /// Halogen-bond correction energy (eV), f64 entry point.

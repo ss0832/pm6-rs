@@ -222,6 +222,9 @@ pub struct OrbitalResponse {
     pub n_vir: usize,
     /// Orbital energies (eV), so the caller can form denominators without a second SCF.
     pub mo_energies: Vec<f64>,
+    /// The orbitals (one per column) that `u` refers to: their signs, and their mixture within a
+    /// degenerate level, are those of this run.
+    pub mo_coeff: Matrix,
 }
 
 /// Retain the CPHF response coefficients the Hessian normally discards.
@@ -262,6 +265,7 @@ pub fn nuclear_orbital_response(
             n_occ,
             n_vir: nvir,
             mo_energies: scf.mo_energies,
+            mo_coeff: scf.mo_coeff,
         });
     }
 
@@ -309,6 +313,7 @@ pub fn nuclear_orbital_response(
         n_occ,
         n_vir: nvir,
         mo_energies: scf.mo_energies,
+        mo_coeff: scf.mo_coeff,
     })
 }
 
@@ -333,7 +338,7 @@ fn unrestricted_dipole_derivatives(
     if crate::gradient::has_d_atom(molecule, params)? {
         return Err(Pm6Error::InvalidInput(
             "open-shell dipole derivatives are s/p only: the unrestricted skeleton derivative \
-             Fock does not carry d orbitals, exactly as the open-shell analytic Hessian does not"
+             Fock does not carry d orbitals"
                 .to_string(),
         ));
     }
@@ -351,7 +356,8 @@ fn unrestricted_dipole_derivatives(
 
     let (n_occ_a, n_occ_b) = (scf.n_occ, beta.n_occ);
     let (nvir_a, nvir_b) = (nao - n_occ_a, nao - n_occ_b);
-    if n_occ_a == 0 || nvir_a == 0 || n_occ_b == 0 || nvir_b == 0 {
+    // One spin alone may have nothing to respond with; the other still does.
+    if (n_occ_a == 0 || nvir_a == 0) && (n_occ_b == 0 || nvir_b == 0) {
         let mut apt = vec![[0.0; 3]; 3 * nat];
         for (a, &q) in charges.iter().enumerate() {
             for b in 0..3 {
@@ -441,7 +447,7 @@ fn unrestricted_dipole_derivatives(
 /// The atomic polar tensor `∂µ/∂R`, by coupled-perturbed theory in the field.
 ///
 /// Closed **and** open shell. The unrestricted case solves the coupled α/β response
-/// (`unrestricted_dipole_derivatives`); like the open-shell analytic Hessian it is s/p only,
+/// (`unrestricted_dipole_derivatives`); it is s/p only,
 /// and says so rather than returning a restricted answer for an unrestricted system.
 pub fn dipole_derivatives(
     molecule: &Molecule,

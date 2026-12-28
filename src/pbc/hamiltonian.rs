@@ -146,9 +146,30 @@ impl PeriodicPairs {
         cell: Option<&Cell>,
         cutoff: f64,
     ) -> Result<Self> {
+        Self::build_at(None, molecule, params, cell, cutoff)
+    }
+
+    /// [`PeriodicPairs::build`] with the pairs in range in the crystal `at`, if given.
+    pub(crate) fn build_at(
+        at: Option<&crate::neighbors::PairsOf>,
+        molecule: &Molecule,
+        params: &Pm6Parameters,
+        cell: Option<&Cell>,
+        cutoff: f64,
+    ) -> Result<Self> {
         use rayon::prelude::*;
         let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-        let list = NeighborList::build(&positions, cell, cutoff);
+        let list = NeighborList::build_at(at, &positions, cell, cutoff);
+        if let Some((i, j)) = list.coincident() {
+            return Err(crate::error::Pm6Error::InvalidInput(format!(
+                "atoms {i} and {j} are in the same place{}",
+                if cell.is_some() {
+                    ", counting the periodic images: a site on the cell boundary must be given once"
+                } else {
+                    ""
+                }
+            )));
+        }
         let computed: Vec<PeriodicPair> = list
             .pairs()
             .par_iter()
@@ -208,7 +229,21 @@ pub fn build_core_periodic(
     cell: Option<&Cell>,
     cutoff: f64,
 ) -> Result<PeriodicCore> {
-    let pairs = PeriodicPairs::build(molecule, params, cell, cutoff)?;
+    core_of_pairs(
+        molecule,
+        basis,
+        params,
+        PeriodicPairs::build(molecule, params, cell, cutoff)?,
+    )
+}
+
+/// [`build_core_periodic`] from the image pairs.
+pub(crate) fn core_of_pairs(
+    molecule: &Molecule,
+    basis: &Basis,
+    params: &Pm6Parameters,
+    pairs: PeriodicPairs,
+) -> Result<PeriodicCore> {
     let mut h = Matrix::zeros(basis.nao, basis.nao);
 
     // Diagonal U_ss / U_pp / U_dd — one-centre, unaffected by periodicity.

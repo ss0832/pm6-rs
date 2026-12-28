@@ -25,9 +25,11 @@ use crate::error::{Pm6Error, Result};
 use crate::linalg::{symmetric_eigen, Matrix};
 use crate::params::Pm6Parameters;
 use crate::pbc::fock::{build_fock_spin_periodic, long_range_potential, net_atomic_charges};
-use crate::pbc::hamiltonian::{build_core_periodic, PeriodicCore, DEFAULT_INTEGRAL_CUTOFF};
+use crate::pbc::hamiltonian::{
+    core_of_pairs, PeriodicCore, PeriodicPairs, DEFAULT_INTEGRAL_CUTOFF,
+};
 use crate::pbc::Cell;
-use crate::repulsion::{core_core_energy_periodic, PeriodicElectrostatics};
+use crate::repulsion::{core_core_energy_periodic_at, PeriodicElectrostatics};
 use crate::scf::{Pm6Options, Reference};
 use crate::system::Molecule;
 
@@ -45,6 +47,8 @@ pub struct PeriodicOptions {
     /// slightly worse answer; it gives a badly wrong one (hundreds of kcal/mol),
     /// so returning it silently would be a trap.
     pub allow_undersampled_cell: bool,
+    /// Take the image pairs that are in range in this crystal, not in the one calculated.
+    pub pairs_as_at: Option<std::sync::Arc<crate::neighbors::PairsOf>>,
 }
 
 impl Default for PeriodicOptions {
@@ -54,6 +58,7 @@ impl Default for PeriodicOptions {
             integral_cutoff: DEFAULT_INTEGRAL_CUTOFF,
             electrostatics: PeriodicElectrostatics::default(),
             allow_undersampled_cell: false,
+            pairs_as_at: None,
         }
     }
 }
@@ -117,15 +122,6 @@ fn density_from_coeff(c: &Matrix, n_occ: usize, weight: f64) -> Matrix {
     p
 }
 
-/// Electron count for the cell: total core charge minus the net charge.
-fn electron_count(molecule: &Molecule, params: &Pm6Parameters, charge: f64) -> Result<f64> {
-    let mut z = 0.0;
-    for atom in &molecule.atoms {
-        z += params.element(atom.z)?.core_charge;
-    }
-    Ok(z - charge)
-}
-
 /// Run a Γ-point periodic SCF.
 ///
 /// # When Γ-only sampling is valid
@@ -136,8 +132,8 @@ fn electron_count(molecule: &Molecule, params: &Pm6Parameters, charge: f64) -> R
 /// density block, which is a large spurious interaction whenever an image lies
 /// close enough for the two-electron integrals to be appreciable.
 ///
-/// The criterion is sharp: Γ-only is valid exactly when **no periodic image
-/// falls inside the integral cutoff**. Measured on a water molecule in a cubic
+/// Γ-only is valid when **no bonded atom meets its own image inside the integral
+/// cutoff** ([`coarsest_mesh`](crate::pbc::kpoints::coarsest_mesh) is `[1, 1, 1]`). Measured on a water molecule in a cubic
 /// cell with a 30 Bohr cutoff, `L = 40` Bohr reproduces the molecular energy to
 /// 4e-4 eV, while `L = 30` — the first size at which images enter — is wrong by
 /// 18 eV, and `L = 12` fails to converge at all.
@@ -163,52 +159,39 @@ pub fn run_pm6_periodic(
                 .to_string(),
         ));
     }
+    cell.check()?;
+    cell.check_atoms(molecule)?;
+    crate::pbc::kscf::check_cutoff(options.integral_cutoff)?;
     crate::pbc::kscf::reject_field(&options.scf)?;
-    let image_distance = min_image_distance(cell);
-    if !options.allow_undersampled_cell && image_distance < options.integral_cutoff {
+    let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, &options.scf)?;
+    crate::pbc::kscf::check_charge(cell, charge, &options.electrostatics)?;
+    let needed = crate::pbc::kpoints::coarsest_mesh(molecule, cell, options.integral_cutoff);
+    if !options.allow_undersampled_cell && needed != [1; 3] {
         return Err(Pm6Error::InvalidInput(format!(
-            "Gamma-only sampling is invalid for this cell: the nearest periodic image is \
-             {image_distance:.1} Bohr away, inside the {:.1} Bohr integral cutoff. With one \
-             k-point the density matrix does not decay between cells, so an atom exchanges \
-             with its own image using the full on-site density -- an error of order 10 eV, \
-             not a small one. Use a supercell at least {:.1} Bohr across, or k-point \
-             sampling, or set allow_undersampled_cell to override.",
-            options.integral_cutoff, options.integral_cutoff
+            "Gamma-only sampling is invalid for this cell: its nearest periodic image is \
+             {:.1} Bohr away and the integrals reach {:.1} Bohr, which it has to clear by the \
+             extent of a bonded group. With one k-point the density \
+             matrix does not decay between cells, so bonded atoms interact a second time with \
+             their own images -- an error of order 10 eV, not a small one. Use k-point sampling \
+             ({needed:?} or denser), or a supercell repeated that often, or set \
+             allow_undersampled_cell to override.",
+            min_image_distance(cell),
+            options.integral_cutoff
         )));
     }
     let basis = Basis::build(molecule, params)?;
-    let core = build_core_periodic(
-        molecule,
-        &basis,
-        params,
-        Some(cell),
-        options.integral_cutoff,
-    )?;
+    let at = options.pairs_as_at.as_deref();
+    let pairs = PeriodicPairs::build_at(at, molecule, params, Some(cell), options.integral_cutoff)?;
+    let core = core_of_pairs(molecule, &basis, params, pairs)?;
 
-    let charge = options.scf.charge;
-    let n_elec = electron_count(molecule, params, charge)?;
-    if n_elec < 0.0 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "cell charge {charge} removes more electrons than the cell has"
-        )));
-    }
-    let multiplicity = options.scf.multiplicity.max(1);
-    let n_unpaired = multiplicity - 1;
-    let total = n_elec.round() as i64;
-    if ((total as f64) - n_elec).abs() > 1.0e-6 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "cell electron count {n_elec} is not an integer"
-        )));
-    }
-    if (total as usize % 2) != (n_unpaired % 2) {
-        return Err(Pm6Error::InvalidInput(format!(
-            "electron count {total} is incompatible with multiplicity {multiplicity} \
-             (need same parity)"
-        )));
-    }
-    let n_alpha = ((total as usize) + n_unpaired) / 2;
-    let n_beta = (total as usize) - n_alpha;
+    let (n_alpha, n_beta) =
+        crate::scf::count_electrons(molecule, params, basis.nao, charge, multiplicity)?;
     let unrestricted = match options.scf.reference {
+        Reference::Rhf if n_alpha != n_beta => {
+            return Err(Pm6Error::InvalidInput(
+                "RHF requested for an open-shell cell; use UHF or Auto".to_string(),
+            ))
+        }
         Reference::Rhf => false,
         Reference::Uhf => true,
         Reference::Auto => n_alpha != n_beta,
@@ -229,7 +212,8 @@ pub fn run_pm6_periodic(
     // Core-core repulsion: a plain image sum inside the integral cutoff. Its
     // long-range tail belongs to the net-charge Ewald below, not to a
     // core-charge Ewald here — see `core_core_energy_periodic`.
-    let core_ev = core_core_energy_periodic(molecule, params, cell, options.integral_cutoff)?;
+    let core_ev =
+        core_core_energy_periodic_at(at, molecule, params, cell, options.integral_cutoff)?;
 
     // Classical corrections as a lattice sum.
     let mut corr_opts = options.scf.correction_options();
@@ -257,8 +241,37 @@ pub fn run_pm6_periodic(
         )));
     }
 
-    let homo_ev = (n_alpha > 0).then(|| state.mo_energies[n_alpha - 1]);
-    let lumo_ev = state.mo_energies.get(n_alpha).copied();
+    // A run that is a step away from another one leaves the check to that one.
+    if !options.allow_undersampled_cell && options.pairs_as_at.is_none() {
+        crate::pbc::kscf::refuse_shared_images(
+            molecule,
+            params,
+            cell,
+            [1; 3],
+            None,
+            options.integral_cutoff,
+            |spin, _, i, j| {
+                let sign = if spin == 0 { 0.5 } else { -0.5 };
+                let polarized = state.spin_density.as_ref().map_or(0.0, |s| s[(i, j)]);
+                0.5 * state.density[(i, j)] + sign * polarized
+            },
+        )?;
+    }
+
+    // Over both spins: the highest β level lies above the α one in a radical anion.
+    let mut homo_ev: Option<f64> = None;
+    let mut lumo_ev: Option<f64> = None;
+    for (levels, n) in [
+        (&state.mo_energies, n_alpha),
+        (&state.mo_energies_beta, n_beta),
+    ] {
+        if n > 0 {
+            homo_ev = Some(homo_ev.map_or(levels[n - 1], |h| h.max(levels[n - 1])));
+        }
+        if let Some(&e) = levels.get(n) {
+            lumo_ev = Some(lumo_ev.map_or(e, |l| l.min(e)));
+        }
+    }
 
     Ok(PeriodicResult {
         density: state.density,
@@ -336,6 +349,7 @@ struct State {
     density: Matrix,
     spin_density: Option<Matrix>,
     mo_energies: Vec<f64>,
+    mo_energies_beta: Vec<f64>,
     mo_coeff: Matrix,
     electronic_ev: f64,
     converged: bool,
@@ -432,6 +446,7 @@ fn scf_loop(
     };
     let mut energy_prev = f64::INFINITY;
     let mut mo_energies = vec![0.0; nao];
+    let mut mo_energies_beta: Vec<f64> = Vec::new();
     let mut mo_coeff = Matrix::zeros(nao, nao);
     let mut converged = false;
     let mut last_ratio = f64::INFINITY;
@@ -443,6 +458,7 @@ fn scf_loop(
     let trace = std::env::var("PM6_SCF_TRACE").is_ok();
 
     for iter in 0..options.scf.max_scf {
+        crate::interrupt::check()?;
         iterations = iter + 1;
         // Long-range monopole potential from the current charges.
         let q = net_atomic_charges(molecule, basis, params, &p_tot)?;
@@ -500,18 +516,15 @@ fn scf_loop(
 
         let (eps_a, c_a) = symmetric_eigen(&f_alpha)?;
         let new_alpha = density_from_coeff(&c_a, n_alpha, 1.0);
-        let (new_beta, eps_use, c_use) = if unrestricted {
-            let (_eps_b, c_b) = symmetric_eigen(&f_beta)?;
-            (
-                density_from_coeff(&c_b, n_beta, 1.0),
-                eps_a.clone(),
-                c_a.clone(),
-            )
+        let (new_beta, eps_b) = if unrestricted {
+            let (eps_b, c_b) = symmetric_eigen(&f_beta)?;
+            (density_from_coeff(&c_b, n_beta, 1.0), eps_b)
         } else {
-            (new_alpha.clone(), eps_a.clone(), c_a.clone())
+            (new_alpha.clone(), eps_a.clone())
         };
-        mo_energies = eps_use;
-        mo_coeff = c_use;
+        mo_energies = eps_a;
+        mo_energies_beta = eps_b;
+        mo_coeff = c_a;
 
         // The SCF residual, `‖P_out − P_in‖`, measured before the update. This is the quantity
         // that is zero at a fixed point; the energy is not, and a density sloshing between two
@@ -578,6 +591,7 @@ fn scf_loop(
             density: p_tot,
             spin_density,
             mo_energies,
+            mo_energies_beta,
             mo_coeff,
             electronic_ev,
             converged,

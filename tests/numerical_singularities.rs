@@ -194,9 +194,9 @@ fn a_d_element_bond_along_z_has_a_correct_periodic_gradient() {
         0.0,
     )
     .unwrap();
-    // 17 Å is 32 Bohr, past the 30 Bohr integral cutoff, so Γ-only sampling is legitimate here
-    // rather than merely intended to be. At 14 Å it was not, and `run_pm6_kpoints` now says so.
-    let cell = Cell::orthorhombic(17.0 * ANG, 17.0 * ANG, 17.0 * ANG);
+    // 19 Å is 36 Bohr, past the 30 Bohr integral cutoff and the length of a bond, so Γ-only
+    // sampling is legitimate here rather than merely intended to be.
+    let cell = Cell::orthorhombic(19.0 * ANG, 19.0 * ANG, 19.0 * ANG);
     let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [1, 1, 1], true));
     opts.smearing = Smearing::FermiDirac { width_ev: 0.1 };
 

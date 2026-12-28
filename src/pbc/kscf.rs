@@ -47,7 +47,7 @@ use crate::pbc::fock::{long_range_potential, net_atomic_charges};
 use crate::pbc::hamiltonian::{PeriodicPairs, DEFAULT_INTEGRAL_CUTOFF};
 use crate::pbc::kpoints::{KMesh, KPoint};
 use crate::pbc::Cell;
-use crate::repulsion::{core_core_energy_periodic, PeriodicElectrostatics};
+use crate::repulsion::{core_core_energy_periodic_at, PeriodicElectrostatics};
 use crate::scf::{Pm6Options, Reference};
 use crate::system::Molecule;
 
@@ -73,7 +73,7 @@ impl Default for Smearing {
 }
 
 impl Smearing {
-    fn width(self) -> f64 {
+    pub(crate) fn width(self) -> f64 {
         match self {
             Smearing::None => 0.0,
             Smearing::FermiDirac { width_ev } | Smearing::Gaussian { width_ev } => {
@@ -138,28 +138,139 @@ impl Smearing {
         }
     }
 
-    /// `−T·S` per state, so that `E − T·S` is variational and `E₀ = (E + F)/2`
+    /// `−T·S` of a level at energy `e`, so that `E − T·S` is variational and `E₀ = (E + F)/2`
     /// is the usual extrapolation to zero broadening.
-    fn entropy_term(self, f: f64) -> f64 {
+    fn entropy_term(self, e: f64, fermi: f64) -> f64 {
+        let w = self.width();
+        if w <= 0.0 {
+            return 0.0;
+        }
         match self {
             Smearing::None => 0.0,
-            Smearing::FermiDirac { width_ev } => {
+            Smearing::FermiDirac { .. } => {
+                let f = self.occupation(e, fermi);
                 if f <= 1.0e-12 || f >= 1.0 - 1.0e-12 {
                     0.0
                 } else {
-                    width_ev * (f * f.ln() + (1.0 - f) * (1.0 - f).ln())
+                    w * (f * f.ln() + (1.0 - f) * (1.0 - f).ln())
                 }
             }
-            // The Gaussian entropy has a different closed form; the leading
-            // behaviour is the same and is only used for reporting.
-            Smearing::Gaussian { width_ev } => {
-                if f <= 1.0e-12 || f >= 1.0 - 1.0e-12 {
-                    0.0
+            // Not the Fermi–Dirac expression in another `f`: the entropy is what makes `F`
+            // stationary in the occupations, `d(−TS)/df = −(ε − µ)`, and for `f = ½ erfc(x)`
+            // that integrates to this.
+            Smearing::Gaussian { .. } => {
+                let x = (e - fermi) / w;
+                -w / (2.0 * std::f64::consts::PI.sqrt()) * (-x * x).exp()
+            }
+        }
+    }
+
+    /// Refuse a width that is not a width.
+    pub(crate) fn check(self) -> Result<()> {
+        match self {
+            Smearing::None => Ok(()),
+            Smearing::FermiDirac { width_ev } | Smearing::Gaussian { width_ev } => {
+                if width_ev.is_finite() && width_ev >= 0.0 {
+                    Ok(())
                 } else {
-                    width_ev * (f * f.ln() + (1.0 - f) * (1.0 - f).ln())
+                    Err(Pm6Error::InvalidInput(format!(
+                        "the smearing width must be zero or positive, not {width_ev} eV"
+                    )))
                 }
             }
         }
+    }
+}
+
+/// The electrons per cell of the α and β channels, and whether the two are kept apart.
+///
+/// A closed-shell cell may hold an odd number of electrons: a metal with half a band filled does.
+/// Asking for a number of unpaired electrons that the count cannot give is an error.
+pub(crate) fn spin_channels(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    nao: usize,
+    scf: &Pm6Options,
+) -> Result<(bool, f64, f64)> {
+    let (charge, multiplicity) = crate::scf::charge_and_multiplicity(molecule, scf)?;
+    let mut n_elec = -charge;
+    for atom in &molecule.atoms {
+        n_elec += params.element(atom.z)?.core_charge;
+    }
+    if n_elec.is_nan() || (n_elec - n_elec.round()).abs() > 1.0e-6 || n_elec < -1.0e-6 {
+        return Err(Pm6Error::InvalidInput(format!(
+            "a cell cannot hold {n_elec} electrons (charge {charge})"
+        )));
+    }
+    let n_elec = n_elec.round();
+    let n_unpaired = (multiplicity - 1) as f64;
+    let unrestricted = match scf.reference {
+        Reference::Rhf => false,
+        Reference::Uhf => true,
+        Reference::Auto => multiplicity > 1,
+    };
+    if multiplicity > 1 {
+        if !unrestricted {
+            return Err(Pm6Error::InvalidInput(format!(
+                "RHF requested for a cell of multiplicity {multiplicity}; use UHF or Auto"
+            )));
+        }
+        if n_unpaired > n_elec || (n_elec - n_unpaired).rem_euclid(2.0) != 0.0 {
+            return Err(Pm6Error::InvalidInput(format!(
+                "{n_elec} electrons per cell cannot have multiplicity {multiplicity}"
+            )));
+        }
+    }
+    let (alpha, beta) = (0.5 * (n_elec + n_unpaired), 0.5 * (n_elec - n_unpaired));
+    if alpha > nao as f64 {
+        return Err(Pm6Error::InvalidInput(format!(
+            "{n_elec} electrons per cell with multiplicity {multiplicity} do not fit into {nao} \
+             orbitals"
+        )));
+    }
+    Ok((unrestricted, alpha, beta))
+}
+
+/// Frontier levels and gap of the sampled bands, over every spin channel given.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Frontier {
+    pub(crate) homo: Option<f64>,
+    pub(crate) lumo: Option<f64>,
+    pub(crate) gap: Option<f64>,
+}
+
+/// Each channel is its bands, its Fermi level and its electrons per cell.
+///
+/// There is a gap only where the electrons fill a whole number of bands and the top of those lies
+/// below the bottom of the rest **over the whole mesh**. The nearest levels on either side of the
+/// Fermi level are always apart on a finite mesh, in a metal as well, so their distance is no gap.
+pub(crate) fn frontier(channels: &[(&[Vec<f64>], f64, f64)]) -> Frontier {
+    let (mut homo, mut lumo) = (f64::NEG_INFINITY, f64::INFINITY);
+    let (mut top, mut bottom) = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut whole = true;
+    for (bands, fermi, electrons) in channels {
+        let filled = electrons.round();
+        whole &= (electrons - filled).abs() < 1.0e-6;
+        for b in *bands {
+            for (n, &e) in b.iter().enumerate() {
+                if e <= *fermi {
+                    homo = homo.max(e);
+                } else {
+                    lumo = lumo.min(e);
+                }
+                if (n as f64) < filled {
+                    top = top.max(e);
+                } else {
+                    bottom = bottom.min(e);
+                }
+            }
+        }
+    }
+    let gapped = whole && top.is_finite() && bottom.is_finite() && bottom > top;
+    Frontier {
+        homo: homo.is_finite().then_some(homo),
+        lumo: lumo.is_finite().then_some(lumo),
+        gap: gapped.then(|| bottom - top),
     }
 }
 
@@ -178,6 +289,8 @@ pub struct KpointOptions {
     ///
     /// [`PeriodicOptions::allow_undersampled_cell`]: crate::pbc::scf::PeriodicOptions::allow_undersampled_cell
     pub allow_undersampled_cell: bool,
+    /// As [`PeriodicOptions::pairs_as_at`](crate::pbc::scf::PeriodicOptions::pairs_as_at).
+    pub pairs_as_at: Option<std::sync::Arc<crate::neighbors::PairsOf>>,
 }
 
 impl KpointOptions {
@@ -189,6 +302,7 @@ impl KpointOptions {
             electrostatics: PeriodicElectrostatics::default(),
             smearing: Smearing::default(),
             allow_undersampled_cell: false,
+            pairs_as_at: None,
         }
     }
 }
@@ -211,8 +325,10 @@ pub struct KpointResult {
     pub density_blocks_alpha: Option<RealSpaceBlocks>,
     /// The β-spin real-space blocks; `None` under the same condition.
     pub density_blocks_beta: Option<RealSpaceBlocks>,
-    /// Band energies per k-point, ascending.
+    /// Band energies per k-point, ascending; those of the α spin in an unrestricted solution.
     pub bands: Vec<Vec<f64>>,
+    /// The β-spin band energies; `None` for a restricted solution, where they are the same.
+    pub bands_beta: Option<Vec<Vec<f64>>>,
     /// Occupations matching `bands`.
     pub occupations: Vec<Vec<f64>>,
     pub fermi_ev: f64,
@@ -233,8 +349,11 @@ pub struct KpointResult {
     pub energy_zero_broadening_ev: f64,
     pub energy_per_atom_ev: f64,
     pub charges: Vec<f64>,
+    /// The levels nearest the Fermi level on the mesh, over both spins.
     pub homo_ev: Option<f64>,
     pub lumo_ev: Option<f64>,
+    /// `None` for a metal: a cell whose electrons do not fill a whole number of bands, or whose
+    /// filled and empty bands overlap in energy.
     pub band_gap_ev: Option<f64>,
     pub iterations: usize,
     pub converged: bool,
@@ -259,6 +378,23 @@ impl RealSpaceBlocks {
                 .map(|t| (*t, Matrix::zeros(nao, nao)))
                 .collect(),
         }
+    }
+
+    fn scale(&mut self, by: f64) {
+        for v in self.h0.as_mut_slice() {
+            *v *= by;
+        }
+        for (_, m) in &mut self.ht {
+            for v in m.as_mut_slice() {
+                *v *= by;
+            }
+        }
+    }
+
+    pub(crate) fn scaled(&self, by: f64) -> Self {
+        let mut out = self.clone();
+        out.scale(by);
+        out
     }
 
     fn index_of(&self, t: [i32; 3]) -> Option<usize> {
@@ -578,6 +714,58 @@ type SolvedChannel = (
     Vec<(KPoint, Matrix, Matrix)>,
 );
 
+pub(crate) fn check_cutoff(bohr: f64) -> Result<()> {
+    if bohr.is_finite() && bohr > 0.0 {
+        return Ok(());
+    }
+    Err(Pm6Error::InvalidInput(format!(
+        "the integral cutoff must be a positive length, not {bohr} Bohr"
+    )))
+}
+
+/// Whether an SCF run has put whole electrons into levels that it found shared.
+#[derive(Clone, Copy, PartialEq)]
+enum Split {
+    NotYet,
+    /// Every k-point holds the same whole number of electrons, from this iteration on.
+    Since(usize),
+    Done,
+}
+
+/// Up to this width (eV) smearing is there to help the SCF along, not to model a temperature.
+const SHARP_WIDTH: f64 = 0.02;
+/// A run that shares a level and has not settled by this iteration does not wait for it.
+const SPLIT_AT_THE_LATEST: usize = 60;
+const SPLIT_FOR_AT_MOST: usize = 100;
+
+/// Whether electrons share a level that is the same at every k-point, as in a radical in a box with
+/// half an electron in each of two degenerate orbitals.
+///
+/// That is a solution of the smeared equations, but eV above the one with a whole electron in one of
+/// the two, which is the state of the molecule. A band with a slope may be partly filled: a metal is.
+fn shares_a_level(eps: &[Vec<f64>], occ: &[Vec<f64>], weights: &[f64], target: f64) -> bool {
+    const FLAT: f64 = 0.1;
+    if (target - target.round()).abs() > 1.0e-6 {
+        return false;
+    }
+    let held: f64 = occ
+        .iter()
+        .zip(weights)
+        .map(|(o, w)| w * o.iter().sum::<f64>())
+        .sum();
+    let miscounted = (held - target).abs() > 1.0e-3;
+    let bands = eps.first().map_or(0, Vec::len);
+    (0..bands).any(|n| {
+        let partly = occ.iter().any(|o| o[n].min(1.0 - o[n]) > 1.0e-2);
+        let (low, high) = eps
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), e| {
+                (l.min(e[n]), h.max(e[n]))
+            });
+        (partly || miscounted) && high - low < FLAT
+    })
+}
+
 /// Reader for `P^T` at an arbitrary (possibly negative) translation.
 fn block_for(blocks: &RealSpaceBlocks, t: [i32; 3]) -> impl Fn(usize, usize) -> f64 + '_ {
     // The slot is resolved once, when the closure is built, rather than on every element it is
@@ -609,6 +797,33 @@ pub(crate) fn find_fermi(
     smearing: Smearing,
     target: f64,
 ) -> f64 {
+    // Far enough out that a channel with no electrons, or with no level left empty, comes out so
+    // at any width.
+    let margin = 10.0 + 50.0 * smearing.width();
+    let mut lo = bands
+        .iter()
+        .flat_map(|b| b.iter())
+        .fold(f64::INFINITY, |m, e| m.min(*e))
+        - margin;
+    if target <= 1.0e-9 {
+        return lo;
+    }
+    // In a gap far wider than the smearing any level gives the same filling. Take the middle, as
+    // without smearing, and not where the search happens to end.
+    let filled = target.round() as usize;
+    if smearing.width() > 0.0 && (target - filled as f64).abs() < 1.0e-9 {
+        let edge = |n: usize, start: f64, pick: fn(f64, f64) -> f64| {
+            bands
+                .iter()
+                .filter_map(|b| b.get(n))
+                .fold(start, |m, e| pick(m, *e))
+        };
+        let top = edge(filled - 1, f64::NEG_INFINITY, f64::max);
+        let bottom = edge(filled, f64::INFINITY, f64::min);
+        if bottom.is_finite() && bottom - top > 100.0 * smearing.width() {
+            return 0.5 * (top + bottom);
+        }
+    }
     if smearing.width() <= 0.0 {
         let mut levels: Vec<(f64, f64)> = Vec::new();
         for (b, w) in bands.iter().zip(weights) {
@@ -642,16 +857,11 @@ pub(crate) fn find_fermi(
             .map(|(b, w)| w * b.iter().map(|e| smearing.occupation(*e, mu)).sum::<f64>())
             .sum()
     };
-    let mut lo = bands
-        .iter()
-        .flat_map(|b| b.iter())
-        .fold(f64::INFINITY, |m, e| m.min(*e))
-        - 10.0;
     let mut hi = bands
         .iter()
         .flat_map(|b| b.iter())
         .fold(f64::NEG_INFINITY, |m, e| m.max(*e))
-        + 10.0;
+        + margin;
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
         if count(mid) < target {
@@ -761,6 +971,31 @@ pub(crate) fn reject_field(scf: &Pm6Options) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a charged cell where the caller forbids one, and a correction where it does not exist.
+pub(crate) fn check_charge(
+    cell: &Cell,
+    charge: f64,
+    electrostatics: &crate::repulsion::PeriodicElectrostatics,
+) -> Result<()> {
+    use crate::pbc::ChargedCellCorrection;
+    if charge.abs() < 1.0e-6 || cell.dimensionality() == 0 {
+        return Ok(());
+    }
+    let message = match electrostatics.charged {
+        ChargedCellCorrection::Forbid => {
+            "this cell has a net charge, and charged cells are forbidden here (charged_cell \
+             \"none\"). Its energy per cell exists only with a neutralising background, which \
+             \"background\" adds."
+        }
+        ChargedCellCorrection::MakovPayne if cell.dimensionality() < 3 => {
+            "the Makov-Payne correction is for cells that are periodic along three axes. Use \
+             \"background\" for a slab or a chain."
+        }
+        _ => return Ok(()),
+    };
+    Err(Pm6Error::InvalidInput(message.to_string()))
+}
+
 /// How much of the charge-transfer channel survives Kerker preconditioning.
 ///
 /// Kerker's `q²/(q² + q₀²)` tends to zero as `q → 0`; this is the same statement for the one
@@ -821,6 +1056,8 @@ pub enum ScfStage {
     KerkerDamped,
     /// The above, plus a wider smearing width. Entered when the decay is merely slow.
     Smeared,
+    /// Back at the requested smearing width, from the density the wider one settled on.
+    Restored,
 }
 
 impl ScfStage {
@@ -832,6 +1069,10 @@ impl ScfStage {
                  short step)"
             }
             ScfStage::Smeared => "Kerker-preconditioned mixing with a widened smearing width",
+            ScfStage::Restored => {
+                "Kerker-preconditioned mixing at the requested smearing width, started from a \
+                 density converged with a wider one"
+            }
         }
     }
 }
@@ -1016,10 +1257,8 @@ fn diagnose(history: &[ScfTrace], options: &KpointOptions, n_bands: usize, p_tol
                 .max(0.0);
             s.push_str(&format!(
                 "Taking {r:.4} per step at face value, it needs about {remaining:.0} more \
-                 iterations to reach p_tol = {p_tol:.1e} -- max_scf around {}. Stiffness at \
-                 this level is what a preconditioned mixer exists to fix; this SCF has a Pulay \
-                 mixer and no Kerker-style preconditioner, so a long-wavelength density error \
-                 decays slowly.",
+                 iterations to reach p_tol = {p_tol:.1e} -- max_scf around {}. A wider \
+                 smearing or another mesh often helps more than waiting.",
                 (n as f64 + remaining).ceil() as usize
             ));
         }
@@ -1059,18 +1298,403 @@ fn diagnose(history: &[ScfTrace], options: &KpointOptions, n_bands: usize, p_tol
 /// Unlike [`crate::pbc::scf::run_pm6_periodic`] this places no restriction on
 /// cell size: sampling the Brillouin zone is precisely what lets the real-space
 /// density matrix decay, so a primitive cell is usable.
+///
+/// Radicals that lie in the cell as whole molecules are run again from two other densities, and the
+/// lowest state is returned: that of [`run_pm6`](crate::scf::run_pm6) for the molecules alone, and
+/// one with whole electrons in the orbitals that the molecules have in the field of the crystal.
+/// From the density of neutral atoms the electrons of a degenerate level can end up in one orbital
+/// at some k-points and in the other at the rest, eV above the state of the molecule.
 pub fn run_pm6_kpoints(
     molecule: &Molecule,
     params: &Pm6Parameters,
     cell: &Cell,
     options: &KpointOptions,
 ) -> Result<KpointResult> {
+    let scf = run_to_the_lowest(molecule, params, cell, options)?;
+    refuse_double_counting(molecule, params, cell, options, &scf)?;
+    Ok(scf)
+}
+
+fn run_to_the_lowest(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    options: &KpointOptions,
+) -> Result<KpointResult> {
+    let mut best = run_from(molecule, params, cell, options, None);
+    if matches!(best, Err(Pm6Error::Interrupted)) || options.smearing.width() > SHARP_WIDTH {
+        return best;
+    }
+    let open_shell = |scf: &Pm6Options| {
+        crate::scf::charge_and_multiplicity(molecule, scf).is_ok_and(|(_, m)| m > 1)
+    };
+    if !open_shell(&options.scf) || molecule.atoms.is_empty() || cell.check().is_err() {
+        return best;
+    }
+    let Some((home, _)) = crate::pbc::kpoints::whole_molecules(molecule, cell) else {
+        return best;
+    };
+
+    // A run that does not converge returns its last state, marked so.
+    let mut unfinished: Option<KpointResult> = None;
+    let lower_of = |best: Result<KpointResult>,
+                    unfinished: &mut Option<KpointResult>,
+                    start: &MolecularStart| {
+        let run = match (
+            &best,
+            run_from(molecule, params, cell, options, Some(start)),
+        ) {
+            (_, Err(Pm6Error::Interrupted)) => return Err(Pm6Error::Interrupted),
+            (_, Err(_)) => return best,
+            (_, Ok(run)) => run,
+        };
+        let free = |r: &KpointResult| r.total_ev + r.entropy_ev;
+        if !run.converged {
+            if unfinished.as_ref().is_none_or(|u| free(&run) < free(u)) {
+                *unfinished = Some(run);
+            }
+            return best;
+        }
+        match best {
+            // Less than this is the scatter of two converged runs.
+            Ok(a) if free(&run) >= free(&a) - 1.0e-4 => Ok(a),
+            _ => Ok(run),
+        }
+    };
+    let alone = {
+        let mut whole = molecule.clone();
+        for (atom, t) in whole.atoms.iter_mut().zip(&home) {
+            for (i, n) in t.iter().enumerate() {
+                atom.position += cell.vector(i) * f64::from(*n);
+            }
+        }
+        match crate::scf::run_pm6(&whole, params, &options.scf) {
+            Err(Pm6Error::Interrupted) => return Err(Pm6Error::Interrupted),
+            Err(_) => return best,
+            Ok(r) => r,
+        }
+    };
+    let densities = [1.0, -1.0].map(|sign| {
+        let mut p = alone.density.clone();
+        for (i, v) in p.as_mut_slice().iter_mut().enumerate() {
+            let spin = alone.spin_density.as_ref().map_or(0.0, |s| s.as_slice()[i]);
+            *v = 0.5 * (*v + sign * spin);
+        }
+        p
+    });
+    let start = MolecularStart {
+        densities,
+        home: &home,
+    };
+    best = lower_of(best, &mut unfinished, &start);
+    if let Err(Pm6Error::Interrupted) = best {
+        return best;
+    }
+    // Once from the state found so far and, where the run from the molecules did not get there, once
+    // from where it stopped.
+    let spins = |r: &KpointResult| {
+        r.density_blocks_alpha
+            .clone()
+            .zip(r.density_blocks_beta.clone())
+    };
+    let from = [best.as_ref().ok(), unfinished.as_ref()].map(|r| r.and_then(spins));
+    for (alpha, beta) in from.into_iter().flatten() {
+        let filled = molecular_filling(molecule, params, cell, options, [alpha, beta], &home);
+        if let Ok(densities) = filled {
+            let start = MolecularStart {
+                densities,
+                home: &home,
+            };
+            best = lower_of(best, &mut unfinished, &start);
+        }
+    }
+    match (&best, &unfinished) {
+        (Ok(a), Some(b)) if b.total_ev + b.entropy_ev < a.total_ev + a.entropy_ev - 0.1 => {
+            Err(Pm6Error::InvalidInput(format!(
+                "periodic SCF did not converge in {} iterations: it is on its way to a state {:.2} \
+                 eV below the one that did converge. A larger max_scf, a looser p_tol (1e-5) or \
+                 another k-mesh can help",
+                b.iterations,
+                a.total_ev + a.entropy_ev - b.total_ev - b.entropy_ev,
+            )))
+        }
+        _ => best,
+    }
+}
+
+/// The densities of both spins of the molecules in a cell, each molecule in one piece: atom `i` in
+/// the cell `home[i]`.
+struct MolecularStart<'a> {
+    densities: [Matrix; 2],
+    home: &'a [[i32; 3]],
+}
+
+/// Calls `f(i, j, T)` for all pairs of orbitals within the molecules: `j` lies `T` cells from `i`.
+fn within_molecules(basis: &Basis, home: &[[i32; 3]], mut f: impl FnMut(usize, usize, [i32; 3])) {
+    let atom_of: Vec<usize> = (0..home.len())
+        .flat_map(|a| std::iter::repeat_n(a, basis.atom_norb[a]))
+        .collect();
+    for (i, a) in atom_of.iter().enumerate() {
+        for (j, b) in atom_of.iter().enumerate() {
+            f(i, j, [0, 1, 2].map(|k| home[*b][k] - home[*a][k]));
+        }
+    }
+}
+
+impl MolecularStart<'_> {
+    fn blocks(&self, basis: &Basis, translations: &[[i32; 3]]) -> [RealSpaceBlocks; 2] {
+        [0, 1].map(|spin| {
+            let p = &self.densities[spin];
+            let mut out = RealSpaceBlocks::zeros(p.rows, translations);
+            within_molecules(basis, self.home, |i, j, t| {
+                // The negative translations are the transposes of the positive ones.
+                if t == [0; 3] {
+                    out.h0[(i, j)] = p[(i, j)];
+                } else if let Some(slot) = out.index_of(t) {
+                    out.ht[slot].1[(i, j)] = p[(i, j)];
+                }
+            });
+            out
+        })
+    }
+}
+
+const SHARED_TOO_FAR: &str = "some atoms share electrons over so long a";
+
+/// The mesh to try after `error`, where the one of
+/// [`automatic_mesh`](crate::pbc::kpoints::automatic_mesh) turned out too coarse for the electrons
+/// that the atoms share. `None` after any other error.
+///
+/// How far electrons are shared is known only once the density is, so the automatic mesh can be
+/// refused. In a metal they are shared over any distance, and the mesh ends where the images lie
+/// beyond the integrals.
+pub fn denser_mesh(
+    cell: &Cell,
+    grid: [usize; 3],
+    integral_cutoff: f64,
+    error: &Pm6Error,
+) -> Option<[usize; 3]> {
+    if !matches!(error, Pm6Error::InvalidInput(m) if m.contains(SHARED_TOO_FAR)) {
+        return None;
+    }
+    let width = [0, 1, 2].map(|i| {
+        let w = cell.perpendicular_width(i) * grid[i] as f64;
+        if cell.pbc[i] && w < 2.0 * integral_cutoff + 1.0 {
+            w
+        } else {
+            f64::INFINITY
+        }
+    });
+    let least = width.iter().copied().fold(f64::INFINITY, f64::min);
+    least.is_finite().then(|| {
+        [0, 1, 2].map(|i| {
+            if width[i] <= 1.25 * least {
+                (3 * grid[i]).div_ceil(2)
+            } else {
+                grid[i]
+            }
+        })
+    })
+}
+
+/// Refuse a mesh that lets atoms meet the images of their partners.
+///
+/// The mesh repeats the crystal after `grid` cells, so an image that far on has the density block
+/// of the nearest one. That is no harm where the block is next to nothing, and
+/// [`coarsest_mesh`](crate::pbc::kpoints::coarsest_mesh) sees to it for bonded atoms. A stretched
+/// bond and a conjugated molecule share electrons over a longer distance than it looks at. The
+/// measure is the energy (eV) that the exchange with these images adds, for the worst atom and for
+/// the worst molecule.
+pub(crate) fn refuse_double_counting(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    options: &KpointOptions,
+    scf: &KpointResult,
+) -> Result<()> {
+    if options.allow_undersampled_cell {
+        return Ok(());
+    }
+    let half;
+    let spins = match (&scf.density_blocks_alpha, &scf.density_blocks_beta) {
+        (Some(alpha), Some(beta)) => [alpha, beta],
+        _ => {
+            half = scf.density_blocks.scaled(0.5);
+            [&half, &half]
+        }
+    };
+    refuse_shared_images(
+        molecule,
+        params,
+        cell,
+        options.mesh.grid,
+        options.pairs_as_at.as_deref(),
+        options.integral_cutoff,
+        |spin, t, i, j| block_for(spins[spin], t)(i, j),
+    )
+}
+
+/// [`refuse_double_counting`] for the density `element(spin, translation, i, j)`.
+pub(crate) fn refuse_shared_images(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    grid: [usize; 3],
+    at: Option<&crate::neighbors::PairsOf>,
+    integral_cutoff: f64,
+    element: impl Fn(usize, [i32; 3], usize, usize) -> f64,
+) -> Result<()> {
+    const PER_ATOM: f64 = 0.015;
+    const PER_MOLECULE: f64 = 0.05;
+    /// Distances (Bohr) that differ by less are the same.
+    const SAME: f64 = 1.0e-3;
+    let basis = Basis::build(molecule, params)?;
+    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let pairs =
+        crate::neighbors::NeighborList::build_at(at, &positions, Some(cell), integral_cutoff);
+    let steps = [0, 1, 2].map(|i| {
+        let back = if cell.pbc[i] { -1..=1 } else { 0..=0 };
+        (cell.vector(i) * grid[i].max(1) as f64, back)
+    });
+    let mut of_atom = vec![0.0; molecule.atoms.len()];
+    for pair in pairs.pairs() {
+        let shift = Vec3::new(pair.shift[0], pair.shift[1], pair.shift[2]);
+        let d = positions[pair.j] + shift - positions[pair.i];
+        let (mut nearest, mut as_near) = (f64::INFINITY, 0);
+        for i in steps[0].1.clone() {
+            for j in steps[1].1.clone() {
+                for k in steps[2].1.clone() {
+                    let to = d
+                        + steps[0].0 * f64::from(i)
+                        + steps[1].0 * f64::from(j)
+                        + steps[2].0 * f64::from(k);
+                    if to.norm() < nearest - SAME {
+                        (nearest, as_near) = (to.norm(), 1);
+                    } else if to.norm() <= nearest + SAME {
+                        as_near += 1;
+                    }
+                }
+            }
+        }
+        // One of the images that are equally near is the partner, and the others are too many.
+        let extra = if d.norm() > nearest + SAME {
+            1.0
+        } else if as_near > 1 {
+            f64::from(as_near - 1) / f64::from(as_near)
+        } else {
+            continue;
+        };
+        let t = pair_translation(pair.shift, cell);
+        let (oa, ob) = (basis.atom_offset[pair.i], basis.atom_offset[pair.j]);
+        let mut shared = 0.0;
+        for spin in [0, 1] {
+            for i in 0..basis.atom_norb[pair.i] {
+                for j in 0..basis.atom_norb[pair.j] {
+                    shared += element(spin, t, oa + i, ob + j).powi(2);
+                }
+            }
+        }
+        let half = 0.5 * crate::constants::PM6_EV * extra * shared / d.norm();
+        of_atom[pair.i] += half;
+        of_atom[pair.j] += half;
+    }
+    let mut of_molecule = vec![0.0; of_atom.len()];
+    if let Some((_, group)) = crate::pbc::kpoints::whole_molecules(molecule, cell) {
+        for (e, g) in of_atom.iter().zip(group) {
+            of_molecule[g] += e;
+        }
+    }
+    let worst = |of: &[f64]| of.iter().copied().fold(0.0_f64, f64::max);
+    if worst(&of_atom) <= PER_ATOM && worst(&of_molecule) <= PER_MOLECULE {
+        return Ok(());
+    }
+    Err(Pm6Error::InvalidInput(format!(
+        "a {grid:?} k-mesh undersamples this cell: {SHARED_TOO_FAR} \
+         distance (a stretched bond, a conjugated molecule, or a level shared between cells) that \
+         they also interact with images of their partners, which adds about {:.2} eV. Use a \
+         denser mesh or a larger cell, or set allow_undersampled_cell to override",
+        of_atom.iter().sum::<f64>()
+    )))
+}
+
+/// Whole electrons in the lowest orbitals of the molecules, in the Fock matrix of the crystal with
+/// these spin densities and without what couples a molecule to its images.
+fn molecular_filling(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    options: &KpointOptions,
+    spins: [RealSpaceBlocks; 2],
+    home: &[[i32; 3]],
+) -> Result<[Matrix; 2]> {
+    let basis = Basis::build(molecule, params)?;
+    let (_, n_alpha, n_beta) = spin_channels(molecule, params, basis.nao, &options.scf)?;
+    let pairs = PeriodicPairs::build_at(
+        options.pairs_as_at.as_deref(),
+        molecule,
+        params,
+        Some(cell),
+        options.integral_cutoff,
+    )?;
+    let core = build_core_blocks(molecule, &basis, params, cell, &pairs)?;
+    let mut total = spins[0].h0.clone();
+    for (v, b) in total.as_mut_slice().iter_mut().zip(spins[1].h0.as_slice()) {
+        *v += b;
+    }
+    let q = net_atomic_charges(molecule, &basis, params, &total)?;
+    let phi = long_range_potential(molecule, &pairs, &q, cell, &options.electrostatics)
+        .ok_or_else(|| Pm6Error::InvalidInput("periodic electrostatics unavailable".to_string()))?;
+    let fill = |spin: &RealSpaceBlocks, electrons: f64| -> Result<Matrix> {
+        let fock = build_fock_blocks(
+            molecule,
+            &basis,
+            params,
+            cell,
+            &pairs,
+            &core,
+            &total,
+            &spin.h0,
+            spin,
+            Some(&phi),
+        )?;
+        let mut f = Matrix::zeros(basis.nao, basis.nao);
+        within_molecules(&basis, home, |i, j, t| {
+            f[(i, j)] = block_for(&fock, t)(i, j);
+        });
+        let (_, c) = crate::linalg::symmetric_eigen(&f)?;
+        let mut p = Matrix::zeros(basis.nao, basis.nao);
+        for n in 0..electrons.round() as usize {
+            for i in 0..basis.nao {
+                for j in 0..basis.nao {
+                    p[(i, j)] += c[(i, n)] * c[(j, n)];
+                }
+            }
+        }
+        Ok(p)
+    };
+    Ok([fill(&spins[0], n_alpha)?, fill(&spins[1], n_beta)?])
+}
+
+/// [`run_pm6_kpoints`] from the density of the neutral atoms, or from that of a molecule. The latter
+/// also returns a state that is not converged, for the caller to compare.
+fn run_from(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    options: &KpointOptions,
+    start: Option<&MolecularStart>,
+) -> Result<KpointResult> {
     if cell.dimensionality() == 0 {
         return Err(Pm6Error::InvalidInput(
             "run_pm6_kpoints needs at least one periodic direction".to_string(),
         ));
     }
+    cell.check()?;
+    cell.check_atoms(molecule)?;
+    crate::pbc::kscf::check_cutoff(options.integral_cutoff)?;
     reject_field(&options.scf)?;
+    let (charge, _) = crate::scf::charge_and_multiplicity(molecule, &options.scf)?;
+    check_charge(cell, charge, &options.electrostatics)?;
 
     // A mesh with a single k-point on every periodic axis **is** Γ-only sampling, and inherits the
     // Γ pathology exactly: `P^T = P^Γ` for every translation, so the real-space density matrix
@@ -1114,30 +1738,21 @@ pub fn run_pm6_kpoints(
     // a statement about differentiation and not about zone convergence, so a coarse mesh is
     // right there and the flag says so explicitly.
     //
-    // It is a threshold on a decaying quantity, so it is necessary and not sufficient: 8 Å at
-    // `n = 2` clears 30 Bohr by 0.24 and is still 5.4 eV out. It catches the cliff, not the tail.
+    // Until 1.0.0 the supercell only had to clear the cutoff between an atom and its own image,
+    // which let the 8 Å cell above through at `n = 2`; see `coarsest_mesh`.
     if !options.allow_undersampled_cell {
         let grid = options.mesh.grid;
-        let needed = |i: usize| (options.integral_cutoff / cell.perpendicular_width(i)).ceil();
-        let short = (0..3).find(|&i| {
-            cell.pbc[i]
-                && (grid[i].max(1) as f64) * cell.perpendicular_width(i) < options.integral_cutoff
-        });
-        if let Some(axis) = short {
+        let needed = crate::pbc::kpoints::coarsest_mesh(molecule, cell, options.integral_cutoff);
+        if let Some(axis) = (0..3).find(|&i| grid[i].max(1) < needed[i]) {
             let span = (grid[axis].max(1) as f64) * cell.perpendicular_width(axis);
-            let suggest: Vec<usize> = (0..3)
-                .map(|i| if cell.pbc[i] { needed(i) as usize } else { 1 })
-                .collect();
             return Err(Pm6Error::InvalidInput(format!(
-                "a {grid:?} k-mesh undersamples this cell along axis {axis}: it is equivalent to \
-                 a Born-von Karman supercell {span:.2} Bohr across there, inside the {:.1} Bohr \
-                 integral cutoff, so the real-space density matrix cannot decay before the \
-                 supercell wraps onto itself and an atom exchanges with its own image through \
-                 the full on-site density. That is a different answer, not a coarser one -- \
-                 measured at 28 eV on a five-atom cell. Use kpts = {suggest:?} or denser, or a \
-                 larger cell, or set allow_undersampled_cell to override (which is the right \
-                 choice when the mesh is deliberately coarse, e.g. comparing an analytic \
-                 derivative against a finite difference of its own energy).",
+                "a {grid:?} k-mesh undersamples this cell along axis {axis}: it treats the \
+                 crystal as repeating every {span:.2} Bohr there (its Born-von Karman cell), and the integral cutoff is \
+                 {:.1} Bohr, which that has to clear by the extent of a bonded group (up to three bonds), so bonded atoms interact a second time with their own images. That \
+                 is a different answer, not a coarser one (28 eV on a five-atom cell). Use kpts \
+                 = {needed:?} or denser, or a larger cell, or set allow_undersampled_cell to \
+                 override (right when the mesh is coarse on purpose, e.g. to compare an analytic \
+                 derivative with a finite difference of its own energy).",
                 options.integral_cutoff,
             )));
         }
@@ -1145,33 +1760,19 @@ pub fn run_pm6_kpoints(
 
     let basis = Basis::build(molecule, params)?;
     let nao = basis.nao;
-    let pairs = PeriodicPairs::build(molecule, params, Some(cell), options.integral_cutoff)?;
+    let pairs = PeriodicPairs::build_at(
+        options.pairs_as_at.as_deref(),
+        molecule,
+        params,
+        Some(cell),
+        options.integral_cutoff,
+    )?;
     let core = build_core_blocks(molecule, &basis, params, cell, &pairs)?;
     let translations: Vec<[i32; 3]> = core.ht.iter().map(|(t, _)| *t).collect();
 
-    // Electron count and spin split.
-    let mut z_total = 0.0;
-    for atom in &molecule.atoms {
-        z_total += params.element(atom.z)?.core_charge;
-    }
-    let n_elec = z_total - options.scf.charge;
-    let multiplicity = options.scf.multiplicity.max(1);
-    let n_unpaired = (multiplicity - 1) as f64;
-    let unrestricted = match options.scf.reference {
-        Reference::Rhf => false,
-        Reference::Uhf => true,
-        Reference::Auto => n_unpaired > 0.0,
-    };
-    let (target_alpha, target_beta) = if unrestricted {
-        (0.5 * (n_elec + n_unpaired), 0.5 * (n_elec - n_unpaired))
-    } else {
-        (0.5 * n_elec, 0.5 * n_elec)
-    };
-    if target_beta < -1.0e-9 {
-        return Err(Pm6Error::InvalidInput(format!(
-            "multiplicity {multiplicity} needs more electrons than the cell's {n_elec}"
-        )));
-    }
+    options.smearing.check()?;
+    let (unrestricted, target_alpha, target_beta) =
+        spin_channels(molecule, params, nao, &options.scf)?;
 
     // Neutral-atom starting density.
     let mut p_alpha = RealSpaceBlocks::zeros(nao, &translations);
@@ -1189,6 +1790,9 @@ pub fn run_pm6_kpoints(
             p_beta.h0[(off + mu, off + mu)] = 0.5 * per;
         }
     }
+    if let Some(start) = start {
+        [p_alpha, p_beta] = start.blocks(&basis, &translations);
+    }
 
     let damping = if options.scf.damping > 0.0 {
         options.scf.damping
@@ -1198,7 +1802,8 @@ pub fn run_pm6_kpoints(
     let mut mixer = crate::dc::mixer::PulayMixer::new(8, 1.0 - damping);
     let weights: Vec<f64> = options.mesh.points.iter().map(|p| p.weight).collect();
 
-    let mut bands = Vec::new();
+    let mut bands: Vec<Vec<f64>> = Vec::new();
+    let mut bands_beta: Vec<Vec<f64>> = Vec::new();
     let mut occupations = Vec::new();
     let mut fermi = 0.0;
     // The β channel's own chemical potential. Under a fixed `M_s` the two spins have separate
@@ -1225,9 +1830,13 @@ pub fn run_pm6_kpoints(
     let mut smearing = options.smearing;
     let mut escalations: Vec<String> = Vec::new();
     let mut stage_start = 0usize;
+    let mut limit = options.scf.max_scf;
+    // Whole electrons in shared levels: see `shares_a_level`.
+    let mut split = Split::NotYet;
 
-    for iter in 0..options.scf.max_scf {
-        iterations = iter + 1;
+    while iterations < limit {
+        crate::interrupt::check()?;
+        iterations += 1;
         let mut p_tot0 = p_alpha.h0.clone();
         for (v, b) in p_tot0.as_mut_slice().iter_mut().zip(p_beta.h0.as_slice()) {
             *v += b;
@@ -1305,9 +1914,13 @@ pub fn run_pm6_kpoints(
                 vecs.push((kp, vr, vi));
             }
             let mu = find_fermi(&eps_all, &weights, smearing, target);
+            let whole = matches!(split, Split::Since(_)).then_some(target.round() as usize);
             let occ: Vec<Vec<f64>> = eps_all
                 .iter()
-                .map(|b| b.iter().map(|e| smearing.occupation(*e, mu)).collect())
+                .map(|b| match whole {
+                    Some(n) => (0..b.len()).map(|i| f64::from(i < n)).collect(),
+                    None => b.iter().map(|e| smearing.occupation(*e, mu)).collect(),
+                })
                 .collect();
             let per_k: Vec<(KPoint, Matrix, Matrix)> = vecs
                 .into_par_iter()
@@ -1321,7 +1934,7 @@ pub fn run_pm6_kpoints(
         };
 
         let (eps_a, occ_a, mu_a, perk_a) = solve(&f_alpha, target_alpha)?;
-        let (_eps_b, occ_b, mu_b, perk_b) = if unrestricted {
+        let (eps_b, occ_b, mu_b, perk_b) = if unrestricted {
             solve(&f_beta, target_beta)?
         } else {
             (eps_a.clone(), occ_a.clone(), mu_a, perk_a.clone())
@@ -1336,36 +1949,20 @@ pub fn run_pm6_kpoints(
         let e_beta = electronic_energy(&p_beta, &core, &f_beta);
         let e_new = e_alpha + e_beta;
 
-        entropy = options
-            .mesh
-            .points
-            .iter()
-            .zip(&occ_a)
-            .map(|(k, o)| k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>())
-            .sum::<f64>()
-            + if unrestricted {
-                options
-                    .mesh
-                    .points
-                    .iter()
-                    .zip(&occ_b)
-                    .map(|(k, o)| {
-                        k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>()
-                    })
-                    .sum::<f64>()
-            } else {
-                options
-                    .mesh
-                    .points
-                    .iter()
-                    .zip(&occ_a)
-                    .map(|(k, o)| {
-                        k.weight * o.iter().map(|f| smearing.entropy_term(*f)).sum::<f64>()
-                    })
-                    .sum::<f64>()
-            };
+        let entropy_of = |eps: &[Vec<f64>], mu: f64| -> f64 {
+            eps.iter()
+                .zip(&weights)
+                .map(|(b, w)| w * b.iter().map(|e| smearing.entropy_term(*e, mu)).sum::<f64>())
+                .sum()
+        };
+        entropy = entropy_of(&eps_a, mu_a) + entropy_of(&eps_b, mu_b);
 
-        bands = eps_a.clone();
+        let shared = split == Split::NotYet
+            && options.smearing.width() <= SHARP_WIDTH
+            && (shares_a_level(&eps_a, &occ_a, &weights, target_alpha)
+                || shares_a_level(&eps_b, &occ_b, &weights, target_beta));
+        bands = eps_a;
+        bands_beta = eps_b;
         occupations = occ_a.clone();
         fermi = mu_a;
         electronic = e_new;
@@ -1472,9 +2069,52 @@ pub fn run_pm6_kpoints(
             dp,
             options.scf.p_tol,
         );
-        if iterations > 1 && last_ratio < 1.0 {
-            converged = true;
-            break;
+        // A half-filled shell in a box can turn without a cost in energy. The density then creeps
+        // along that direction for ever, with a small residual that no longer changes anything.
+        let creeping = residual_history.len() > 20
+            && residual_history[residual_history.len() - 21..]
+                .windows(2)
+                .all(|w| {
+                    w[1].residual < 10.0 * options.scf.p_tol
+                        && (w[1].energy - w[0].energy).abs() < 0.01 * options.scf.e_tol
+                });
+        let settled = iterations > 1 && (last_ratio < 1.0 || creeping);
+        let next = match split {
+            Split::NotYet if shared && (settled || iterations >= SPLIT_AT_THE_LATEST) => {
+                Some(Split::Since(iterations))
+            }
+            Split::Since(first) if settled || iterations >= first + SPLIT_FOR_AT_MOST => {
+                Some(Split::Done)
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            split = next;
+            limit = limit.max(iterations + options.scf.max_scf);
+            smearing = options.smearing;
+            stage = ScfStage::Pulay;
+            stage_start = iterations;
+            mixer = crate::dc::mixer::PulayMixer::new(8, 1.0 - damping);
+            energy_prev = f64::INFINITY;
+            continue;
+        }
+        if settled {
+            if smearing == options.smearing {
+                converged = true;
+                break;
+            }
+            // The wider width was a way to get here, not what was asked for: its energy, forces
+            // and occupations belong to another functional.
+            smearing = options.smearing;
+            stage = ScfStage::Restored;
+            stage_start = iterations;
+            mixer = crate::dc::mixer::PulayMixer::new(8, LADDER_MIXING);
+            energy_prev = f64::INFINITY;
+            escalations.push(format!(
+                "iteration {iterations}: settled -> {}",
+                stage.describe()
+            ));
+            continue;
         }
         energy_prev = e_new;
 
@@ -1531,7 +2171,7 @@ pub fn run_pm6_kpoints(
         }
     }
 
-    if !converged {
+    if !converged && start.is_none() {
         let ladder = if escalations.is_empty() {
             String::new()
         } else {
@@ -1546,10 +2186,9 @@ pub fn run_pm6_kpoints(
             diagnose(&residual_history, options, nao, options.scf.p_tol)
         )));
     }
-    if !escalations.is_empty() {
-        // Not silent. The answer was reached under settings the caller did not choose, and in
-        // the `Smeared` case under a different functional (`E − TS` at a wider width), so it
-        // travels with the result and reaches both command lines.
+    if converged && !escalations.is_empty() {
+        // Not silent: the answer was reached by a path the caller did not choose. The smearing it
+        // was reached under is the one asked for.
         eprintln!(
             "pm6-rs: the SCF escalated to reach convergence -- {} ({}):\n  {}",
             stage.describe(),
@@ -1567,7 +2206,13 @@ pub fn run_pm6_kpoints(
         *v += b;
     }
     let q = net_atomic_charges(molecule, &basis, params, &p_tot0)?;
-    let core_ev = core_core_energy_periodic(molecule, params, cell, options.integral_cutoff)?;
+    let core_ev = core_core_energy_periodic_at(
+        options.pairs_as_at.as_deref(),
+        molecule,
+        params,
+        cell,
+        options.integral_cutoff,
+    )?;
     let mut corr_opts = options.scf.correction_options();
     corr_opts.cell = Some(*cell);
     let correction_ev = crate::corrections::correction_energy_opts(molecule, corr_opts);
@@ -1602,25 +2247,11 @@ pub fn run_pm6_kpoints(
     let total_ev = electronic + core_ev + correction_ev + long_range_ev;
     let n_atoms = molecule.atoms.len().max(1) as f64;
 
-    // HOMO/LUMO across the whole mesh.
-    let mut homo = f64::NEG_INFINITY;
-    let mut lumo = f64::INFINITY;
-    for b in &bands {
-        for e in b {
-            if *e <= fermi && *e > homo {
-                homo = *e;
-            }
-            if *e > fermi && *e < lumo {
-                lumo = *e;
-            }
-        }
-    }
-    let homo_ev = homo.is_finite().then_some(homo);
-    let lumo_ev = lumo.is_finite().then_some(lumo);
-    let band_gap_ev = match (homo_ev, lumo_ev) {
-        (Some(h), Some(l)) if l > h => Some(l - h),
-        _ => None,
-    };
+    // Over the whole mesh and both spins.
+    let edges = frontier(&[
+        (&bands, fermi, target_alpha),
+        (&bands_beta, fermi_beta, target_beta),
+    ]);
 
     let mut density_blocks = p_alpha.clone();
     for (v, b) in density_blocks
@@ -1643,6 +2274,7 @@ pub fn run_pm6_kpoints(
         density_blocks_alpha: unrestricted.then(|| p_alpha.clone()),
         density_blocks_beta: unrestricted.then(|| p_beta.clone()),
         bands,
+        bands_beta: unrestricted.then_some(bands_beta),
         occupations,
         fermi_ev: fermi,
         fermi_beta_ev: unrestricted.then_some(fermi_beta),
@@ -1655,9 +2287,9 @@ pub fn run_pm6_kpoints(
         energy_zero_broadening_ev: total_ev + 0.5 * entropy,
         energy_per_atom_ev: total_ev / n_atoms,
         charges: q,
-        homo_ev,
-        lumo_ev,
-        band_gap_ev,
+        homo_ev: edges.homo,
+        lumo_ev: edges.lumo,
+        band_gap_ev: edges.gap,
         iterations,
         converged,
         unrestricted,
@@ -1667,9 +2299,12 @@ pub fn run_pm6_kpoints(
 /// Bands along a path of k points.
 #[derive(Clone, Debug)]
 pub struct BandPath {
-    /// One list of eigenvalues (eV) per path point.
+    /// One list of eigenvalues (eV) per path point; the α spin in an unrestricted solution.
     pub bands: Vec<Vec<f64>>,
+    /// The β-spin eigenvalues, or `None` for a restricted solution.
+    pub bands_beta: Option<Vec<Vec<f64>>>,
     pub fermi_ev: f64,
+    /// Over the path and both spins; `None` for a metal.
     pub band_gap_ev: Option<f64>,
     /// The self-consistent solution the bands were read from.
     pub scf: KpointResult,
@@ -1692,23 +2327,15 @@ pub fn bands_along_path(
 ) -> Result<BandPath> {
     let scf = run_pm6_kpoints(molecule, params, cell, options)?;
     let basis = Basis::build(molecule, params)?;
-    let pairs = PeriodicPairs::build(molecule, params, Some(cell), options.integral_cutoff)?;
+    let pairs = PeriodicPairs::build_at(
+        options.pairs_as_at.as_deref(),
+        molecule,
+        params,
+        Some(cell),
+        options.integral_cutoff,
+    )?;
     let core = build_core_blocks(molecule, &basis, params, cell, &pairs)?;
 
-    // Rebuild the converged Fock. The stored density blocks are the total; the
-    // spin-resolved halves are equal for a restricted solution, and for an
-    // unrestricted one the α channel is what the bands are reported from —
-    // stated here rather than left for the reader to infer from the numbers.
-    let mut p_spin = scf.density_blocks.clone();
-    for v in p_spin.h0.as_mut_slice() {
-        *v *= 0.5;
-    }
-    for (_, m) in p_spin.ht.iter_mut() {
-        for v in m.as_mut_slice() {
-            *v *= 0.5;
-        }
-    }
-    let pairs = PeriodicPairs::build(molecule, params, Some(cell), options.integral_cutoff)?;
     let phi = long_range_potential(
         molecule,
         &pairs,
@@ -1717,49 +2344,54 @@ pub fn bands_along_path(
         &options.electrostatics,
     )
     .ok_or_else(|| Pm6Error::InvalidInput("periodic electrostatics unavailable".to_string()))?;
-    let fock = build_fock_blocks(
-        molecule,
-        &basis,
-        params,
-        cell,
-        &pairs,
-        &core,
-        &scf.density,
-        &p_spin.h0,
-        &p_spin,
-        Some(&phi),
-    )?;
-
-    let mut bands = Vec::with_capacity(path.len());
-    for frac in path {
-        let kp = KPoint {
-            frac: *frac,
-            weight: 1.0,
-        };
-        let (re, im) = fock.bloch(&kp);
-        let (eps, _, _) = hermitian_eigen(&re, &im)?;
-        bands.push(eps);
-    }
-
-    let fermi = scf.fermi_ev;
-    let mut homo = f64::NEG_INFINITY;
-    let mut lumo = f64::INFINITY;
-    for b in &bands {
-        for e in b {
-            if *e <= fermi && *e > homo {
-                homo = *e;
-            }
-            if *e > fermi && *e < lumo {
-                lumo = *e;
-            }
+    // The Fock matrix of one spin, rebuilt from the converged density and read off along the path.
+    let along = |p_spin: &RealSpaceBlocks| -> Result<Vec<Vec<f64>>> {
+        let fock = build_fock_blocks(
+            molecule,
+            &basis,
+            params,
+            cell,
+            &pairs,
+            &core,
+            &scf.density,
+            &p_spin.h0,
+            p_spin,
+            Some(&phi),
+        )?;
+        path.iter()
+            .map(|frac| {
+                let (re, im) = fock.bloch(&KPoint {
+                    frac: *frac,
+                    weight: 1.0,
+                });
+                Ok(hermitian_eigen(&re, &im)?.0)
+            })
+            .collect()
+    };
+    let (bands, bands_beta) = match (&scf.density_blocks_alpha, &scf.density_blocks_beta) {
+        (Some(alpha), Some(beta)) => (along(alpha)?, Some(along(beta)?)),
+        _ => {
+            let mut half = scf.density_blocks.clone();
+            half.scale(0.5);
+            (along(&half)?, None)
         }
-    }
-    let band_gap_ev = (homo.is_finite() && lumo.is_finite() && lumo > homo).then_some(lumo - homo);
+    };
+
+    let (_, n_alpha, n_beta) = spin_channels(molecule, params, basis.nao, &options.scf)?;
+    let edges = frontier(&[
+        (&bands, scf.fermi_ev, n_alpha),
+        (
+            bands_beta.as_ref().unwrap_or(&bands),
+            scf.fermi_beta_ev.unwrap_or(scf.fermi_ev),
+            n_beta,
+        ),
+    ]);
 
     Ok(BandPath {
         bands,
-        fermi_ev: fermi,
-        band_gap_ev,
+        bands_beta,
+        fermi_ev: scf.fermi_ev,
+        band_gap_ev: edges.gap,
         scf,
     })
 }
@@ -1849,7 +2481,7 @@ mod tests {
             Smearing::FermiDirac { width_ev: 0.1 },
             Smearing::Gaussian { width_ev: 0.2 },
         ] {
-            for target in [1.0_f64, 2.0, 3.0] {
+            for target in [0.0_f64, 1.0, 2.0, 3.0, 5.0] {
                 let mu = find_fermi(&bands, &weights, smearing, target);
                 let got: f64 = bands
                     .iter()

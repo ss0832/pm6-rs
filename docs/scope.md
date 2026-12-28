@@ -1,17 +1,29 @@
 # pm6-rs — scope
 
+**Feature-complete.** pm6-rs is feature-complete as of 1.0.0. No further features will be added.
+
 Canonical capability list for pm6-rs. The oracle for every numeric claim is
 **MOPAC v23.2.5** (openmopac/mopac, Apache-2.0); PM6 parameters are extracted
 from the same release (`tools/extract_pm6_params.py`).
 
 ## In scope
 
-### Molecular (unchanged from 0.1.2, and bit-identical to it)
+### Molecular
 
 - **PM6 Hamiltonian** (Stewart 2007).
 - **SCF**: RHF (closed shell) and UHF (open shell / radicals), automatic choice
-  from charge & multiplicity; SAD initial guess; A-DIIS → CDIIS acceleration.
-- **Energies**: total electronic + PM6 core-core repulsion, heats of formation.
+  from charge & multiplicity; SAD initial guess; A-DIIS → CDIIS acceleration. The solution is
+  tested for being a minimum and left if it is a saddle point, and other occupations are tried
+  where the gap is small or the shell open (`check_stability`, on by default).
+- **Energies**: total electronic + PM6 core-core repulsion, heats of formation, with the
+  terms that MOPAC adds for C≡C bonds and for the planarity of nitrogen.
+- **This is MOPAC with `NOMM`.** MOPAC without that keyword also adds a molecular-mechanics
+  term, `2.5 sin²φ` kcal/mol per torsion, to every CO–NH bond. pm6-rs does not by default, so
+  results for amides and peptides can differ from a MOPAC run without `NOMM`. The option
+  `mm_correction` adds the same term, found by the same rule as in MOPAC 23.2.5
+  (`setup_nhco`), to the energy and all its derivatives, also in crystals and with
+  divide-and-conquer. As in MOPAC the rule visits the atoms in the order given, so for a
+  carbon with two amide nitrogens (urea) the term can depend on that order.
 - **Analytic nuclear gradient** via forward-mode dual numbers through the
   integral kernels (Hellmann–Feynman; NDDO uses an orthonormal AO basis, so
   there is no Pulay term).
@@ -32,36 +44,37 @@ from the same release (`tools/extract_pm6_params.py`).
 
   The `[MO]` coefficients are transformed by `S^{−1/2}`, so they belong to the basis the file
   declares: NDDO works in an implicitly orthogonalized basis and the two differ. `C^T S C = I`
-  to 1e-15, where the untransformed coefficients are off by 0.57.
-- **Uniform external electric field** (new in 0.2.1): energy, analytic gradient and
+  to 1e-15 with the Slater functions of `[STO]`, where the untransformed coefficients are off by
+  0.57, and to 1e-3 with the six Gaussians that stand for each of them in `[GTO]`.
+- **Uniform external electric field**: energy, analytic gradient and
   analytic Hessian, RHF and UHF, dense and divide-and-conquer. `E = −µ·F`, field in
   V/Å. Molecular only — a periodic cell is refused, not ignored.
-- **Response properties** (new in 0.2.1): the atomic polar tensor `∂µ/∂R` by
+- **Response properties**: the atomic polar tensor `∂µ/∂R` by
   coupled-perturbed theory in the field (three solves, not `3N`), infrared
   intensities in km/mol on the normal modes, and the first-order orbital response
   coefficients `U^b`. The last two are lazy: never computed during an energy or
-  force evaluation.
+  force evaluation. The polar tensor and the intensities of an open shell are for s and p
+  elements only.
 - **Elements**: all PM6-parametrized elements. s/p elements are fully validated;
   d-orbital elements (Al, Si, P, S, Cl, Sc–Cu, As, Br, Y–Ag, Sb, I, La, Lu,
   Hf–Au) use the one-center spd Slater–Condon integrals and the MNDO-d
-  two-center multipole model. Lanthanide **sparkles** are supported as
-  parametrized point cores.
+  two-center multipole model. Lanthanide **sparkles** (Ce–Yb) are trivalent cores
+  without orbitals, with energies and gradients as in MOPAC.
 - **Derived methods**: PM6-D3, PM6-D3H4, PM6-D3H4X (composable D3 dispersion,
   H4 hydrogen-bond, X halogen-bond corrections), all classical post-SCF terms.
 
-### Periodic boundary conditions (new in 0.2.0)
+### Periodic boundary conditions
 
 - **Dimensionality**: 1D (wire), 2D (slab) and 3D, selected by `Cell.pbc`.
 - **Γ-point SCF** (real matrices) and **k-point SCF** over a Monkhorst–Pack
   mesh, Γ-centred or shifted, reduced by time-reversal symmetry.
 - **RHF and UHF at both Γ and k**, with the same `Reference` semantics as the
-  molecular path. Fixed `M_s` by default; a common Fermi level is available for
-  metallic open-shell systems.
+  molecular path. `M_s` is fixed; each spin has its Fermi level.
 - **Fractional occupation**: Fermi–Dirac and Gaussian smearing with the
   electronic entropy term, the free energy and the `E₀` extrapolation.
 - **Analytic gradient** and **analytic stress** (all six Voigt components) at Γ
   and at k, including the strain derivative of the Ewald and charged-cell terms.
-- **Geometry relaxation** of a periodic system (new in 0.2.6): ions, lattice, or both, driven
+- **Geometry relaxation** of a periodic system: ions, lattice, or both, driven
   by that stress. Ions move in fractional coordinates so they ride with the lattice; the
   lattice moves through a symmetric strain, with a six-component Voigt mask so "relax the c
   axis only" is expressible. Convergence is on the largest force **and** the largest stress
@@ -71,7 +84,7 @@ from the same release (`tools/extract_pm6_params.py`).
   computes can be used without one.
 - **Analytic Hessian** at Γ (periodic CPHF) and at k (complex CPHF, `q = 0`).
 - **Charged cells** in every dimension, with `ChargedCellCorrection`:
-  `Background` (neutralising jellium), `MakovPayne` (3D monopole + quadrupole),
+  `Background` (neutralising jellium), `MakovPayne` (3D, the monopole term),
   or `None` (an error rather than a silent divergence).
 - **d-orbital elements** throughout the periodic path — the periodic multipole
   model, gradient, stress and Hessian all carry `spd`.
@@ -95,28 +108,27 @@ from the same release (`tools/extract_pm6_params.py`).
   component along a **non-periodic** axis is refused separately and by name; an
   integer component there used to pass the mesh test and then vanish from the
   phase, answering a different question silently. See the limitation below.
-- **Born effective charges** `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}` (new in 0.2.4), from the `q = 0`
-  phonon response rather than a separate solver, and from the crate's own dipole rather
-  than a second expression for it — so the s–p **and** p–d hybridization channels are
-  carried automatically. Validated against the molecular atomic polar tensor, which
+- **Born effective charges** `Z*_{a,αβ} = ∂µ_α/∂u_{aβ}`, from the `q = 0`
+  phonon response rather than a separate solver, with the s–p **and** p–d hybridization
+  channels. Validated against the molecular atomic polar tensor, which
   reaches the same tensor by differentiating in the **field** instead: the residual falls
   as `1/L^3.01` with the box, which is the dipole–dipole interaction between images and
   not a disagreement. The sum rule `Σ_a Z* = δ_αβ Q_total` closes to 2.3e-13 e.
 - **Clamped-ion polarizability** `α` and the **high-frequency dielectric tensor** `ε∞`
-  (new in 0.2.4). `α` reuses the phonon CPHF unchanged — the field perturbation is
-  on-site, so it lives in the `T = 0` block and carries no Bloch phase — and is
+ . `α` reuses the phonon CPHF and is
   validated against a molecular **finite-field** `∂µ/∂F`, which shares no linear-response
   code at all: the residual falls as `1/L^3.00`. `ε∞` is 3-D only and says so, naming
   `polarizability` for lower dimensionality rather than returning a number that is right
-  along one axis. The position-operator truncation that any periodic field response needs
-  is measured by `polarizability_origin_sensitivity` rather than asserted away.
-- **LO–TO splitting** on the supercell route (new in 0.2.4), from `Z*` and `ε∞` rather
+  along one axis. The position operator holds the atoms and the one-centre dipoles, as the
+  molecular dipole does, and reads only differences of positions, so the result does not depend
+  on which image of an atom is given or on the size of the cell.
+- **LO–TO splitting** on the supercell route, from `Z*` and `ε∞` rather
   than unscreened point charges. Never applied on top of DFPT's `D(q)`, which already
   carries the long-range term — a separation enforced by where the method lives and
   checked by a test that measures 265 cm⁻¹ between `LongRange::Off` and `Auto`.
 - **Band structure** along a k-path.
 
-### Divide-and-conquer (new in 0.2.0)
+### Divide-and-conquer
 
 - Yang-type DC-SCF for **molecular, periodic Γ, and periodic k** systems:
   energy, analytic gradient, analytic stress.
@@ -124,7 +136,7 @@ from the same release (`tools/extract_pm6_params.py`).
   total electron count, Pulay mixing on the density support, and a Barnes–Hut
   cell-multipole tree (monopole + dipole + quadrupole) for the far field.
 
-### Physical validity checks (new in 0.2.1)
+### Physical validity checks
 
 - A **guardrail layer** (`pm6_rs::sanity`) that takes a finished result as data and is run
   by the API boundary, deliberately **not** by the solvers. A solver knows whether its own
@@ -147,7 +159,7 @@ from the same release (`tools/extract_pm6_params.py`).
 
 ### Interfaces
 
-- **Rust** (native, atomic units), **Python-native** (atomic units), an **ASE
+- **Rust** (eV and Bohr), **Python-native** (atomic units), an **ASE
   calculator** (eV/Å, with `stress` and `free_energy`), and a **CLI** — both as
   a Rust binary and as a `pm6-rs` console script installed by `pip`.
 - The expensive products — Hessian, frequencies, IR spectrum, dipole derivatives, orbital
@@ -165,40 +177,10 @@ from the same release (`tools/extract_pm6_params.py`).
 
 ## Limitations — what is *not* there, stated plainly
 
-- **Perturbation-theory phonons are wrong on a cell containing a d shell.** Found in 0.2.6 and
-  not fixed there; it is what remains after four defects in the same area were fixed.
-  `bare_perturbation` — the derivative Fock the response is driven by — disagrees with a finite
-  difference of the SCF's own Fock builder by **90% of the term** on a Na p × Cl d(z²) element.
-  Same rocksalt structure, same mesh, only the shell moving:
-
-  | cell | d shell | `bare_perturbation` vs the FD Fock derivative | Γ spectrum vs `periodic_hessian` |
-  |---|---|---|---|
-  | NaF | no | 8.7e-8 of 1.25 eV/Bohr | 0.0000 cm⁻¹ split |
-  | NaCl | on Cl | 3.66e-1 of 4.09e-1 eV/Bohr | 1.30 cm⁻¹ |
-  | LiCl | on Cl | — | 1.80 cm⁻¹ |
-  | SrTiO₃ | on Ti | — | 44.8 cm⁻¹, every 3-fold degeneracy broken 1+2 |
-
-  Not a convergence artefact (unchanged over four decades of response tolerance and over meshes
-  of 6, 8 and 10) and not Born–von Kármán aliasing (unchanged as the integral cutoff's reach
-  goes from 5.5 to 2.2 lattice vectors at fixed mesh and geometry). Cells with no d shell are
-  exact: LiH rocksalt agrees to **3.9e-9 eV/Bohr²**, ZnS zinc blende to 0.0014 cm⁻¹, and
-  polyethylene and an H–F chain to ~1 cm⁻¹ of the analytic reference's own noise.
-
-  **The blast radius is bounded.** `tests/d_element_derivatives.rs` pins the *molecular*
-  analytic Hessian against finite differences of its own gradient — 4.0e-8 on H₂S, 1.4e-6 on
-  CH₃Cl, 1.0e-6 on ZnCl₂ — so the shared pair-derivative machinery is right and the molecular
-  path is unaffected. `periodic_hessian` is unaffected for the same reason: it differences the
-  Fock builder rather than differentiating it.
-
-  **For a periodic cell containing Si, P, S, Cl, Br, I, Zn, Cd, Hg or a transition metal, prefer
-  `periodic_hessian` at Γ and the supercell route elsewhere.** For everything else the
-  perturbation theory reproduces both its own supercell at `q = ½` (0.000 cm⁻¹, 9 of 9
-  symmetry-required degeneracies) and the analytic Hessian at Γ.
-
 - **The analytic k-point response needs integer occupations, and now says so.** `kpoint_hessian`,
   the clamped-ion polarizability, `ε∞` and the Born charges all sort bands into occupied and
   virtual **by index**, which is the coupled-perturbed problem for an insulator and a different
-  problem for a metal. A band crossing was already refused; a partially filled band that stays
+  problem for a metal. Bands that cross the Fermi level between the k-points are refused; a partially filled band that stays
   the highest at every `k` was not, and the response came back looking ordinary. 0.2.6 checks
   the occupations the SCF actually produced and refuses with the offending band and `k`-point
   named. The test is on the *occupations*, not on whether smearing was requested — a smeared run
@@ -217,14 +199,22 @@ from the same release (`tools/extract_pm6_params.py`).
   (residual × 0.9937 per step, no charge sloshing, not metallic) and still misses tolerance at
   4000 iterations because the decay is punctuated; zinc-blende ZnS is *level crossing* and a
   0.2 eV smearing width takes it from 224 iterations to 25; rocksalt NaCl genuinely *sloshes*
-  (1.1 electrons, 12 eV of `µ`) and converges anyway. There is no Kerker-style preconditioner,
-  which is the standard answer to the first.
+  (1.1 electrons, 12 eV of `µ`) and converges anyway. A stalled run
+  goes on with a Kerker-like damping of the charge transfer and, for a while, a wider smearing.
 
-- **Cell relaxation walks over the lattice-parameter discontinuity.** The integral sum runs to
-  a fixed radius, so the energy steps when a shell of images crosses it (0.517 eV on cubic
-  SrTiO₃). `relax_periodic` reports `cutoff_shell_crossed` rather than smoothing it; a stalled
-  relaxation with a large residual stress and a crossed shell has stalled on the step. The fix
-  is a tapered cutoff, which changes every periodic number in the library.
+- **The energy of a crystal has steps.** The integral sum runs to a fixed radius of 30 Bohr, so the
+  energy steps when a shell of images crosses it as the cell changes (0.517 eV on cubic SrTiO₃), and
+  by some meV when one pair of atoms in a polar crystal does so at a fixed cell. Supercell phonons
+  and `relax_cell` keep the pairs in range fixed while they displace atoms, and `cutoff_shell_crossed`
+  says that the relaxed geometry has others; forces calculated there afresh can exceed `fmax` by some
+  0.01 eV/Å. Molecular dynamics, other optimizers and finite differences of your own see the steps.
+  The cure is a tapered cutoff, which changes every periodic number in the library.
+- **Some radicals in small cells do not converge** (OH in an 8 Å box), which is an error. A larger
+  box or another geometry helps.
+- **`use_diis` and `level_shift_ev` are for the molecular SCF.** The periodic one and
+  divide-and-conquer have their own way to converge; `damping`, `max_scf`, `e_tol` and `p_tol` count there, but `p_tol` not in divide-and-conquer.
+- **Wrap the atoms of a crystal into its cell now and then.** Atoms many cells apart give the same
+  result, but the time grows with the cells between them, and too many are refused.
 
 - **A metallic cell has no independent validation.** The occupation machinery a metal
   needs is in place — the SCF's own chemical potential, the degenerate limit of the
@@ -248,11 +238,27 @@ from the same release (`tools/extract_pm6_params.py`).
   would accept the `q`. This was unenforced before 0.2.1 and returned the divergence
   as a result with `converged: false` beside it.
 
-- **Γ-only sampling is refused through the k-point path too.** A `[1,1,1]` k-mesh
-  *is* Γ-only sampling and inherits the same pathology, so `run_pm6_kpoints` applies
-  the same criterion `run_pm6_periodic` does (`allow_undersampled_cell` overrides).
-  Beyond one point per axis the mesh density is a convergence question the caller
-  owns, not a validity one.
+- **A mesh that is too coarse is refused**, not only a single k-point. The supercell that the mesh
+  stands for has to clear the 30 Bohr of the integrals and the length of a bonded group, or bonded
+  atoms interact a second time with their images. The message names the mesh that would do, and
+  `allow_undersampled_cell` overrides the check. How much denser it should be is a question of
+  convergence that the caller owns.
+- **Charge–dipole terms of crystals are cut off, not summed.** Only the interaction of net charges
+  is summed over the whole lattice; that of a charge with the dipole of an atom, which falls off
+  as `1/R²`, ends with the integrals at 30 Bohr. In a polar slab or crystal the energy is off by
+  some 10 meV per molecule (a layer of NH₃ 4.2 Å apart: 29 meV, 0.7 kcal/mol; of HF: 4 meV; a
+  chain: 3 meV), much the same for similar geometries. For the same reason the LO–TO splitting
+  from DFPT at small `q`, which has charges only, and the one from Born charges and `ε∞` differ by
+  a few cm⁻¹ (4299 and 4292 for an HF crystal). Divide-and-conquer of molecules has the same cut:
+  30 H₂O around Na⁺ are off by 0.03 eV, and the energy steps by some meV where an ion and a polar atom
+  pass 30 Bohr. `dc={"integral_cutoff": 500, "far_field_theta": 0}` removes it.
+- **Divide-and-conquer needs a gap.** It fills all levels from one Fermi energy. Where that
+  leaves a degenerate level partly filled, as in a crystal of OH, NO or O, it refuses, and so it does
+  a crystal whose regions have a gap below 2.5 eV; use the full SCF for them. Some metals pass for insulators, because
+  a finite region has a gap: evenly spaced chains of H or C come out 0.05 to 0.13 eV per atom too low.
+- **Stresses of the classical terms** (D3, H4, X, the MM correction and the terms in the heat of
+  formation) are central differences of their energy with the strain, good to 1e-7 eV/Å³. The
+  stress of the SCF energy is analytic.
 - **Γ-only sampling is not always valid.** Γ is correct only when no periodic
   image lies inside the integral cutoff; on a small cell it is not an
   approximation but a different Hamiltonian. The library checks this and refuses
@@ -264,7 +270,38 @@ from the same release (`tools/extract_pm6_params.py`).
   the dependence can be removed by the caller.
 - **`heat_of_formation_kcal` is `None` for periodic systems.** ΔH_f is not
   defined per cell; total energy per cell and per atom are returned instead.
-- **Lanthanide sparkles remain approximate** (~10 kcal/mol/molecule).
+- **No program proves that an SCF state is the lowest.** pm6-rs looks for lower states of
+  molecules and often finds one where MOPAC does not, but a still lower one can exist. Crystals
+  have no such search and no stability analysis: `check_stability` has no effect there. Radicals
+  and atoms that lie in the cell as separate molecules are the exception: the calculation is repeated
+  from the state of the molecules alone and from whole electrons in their orbitals, and the lowest
+  result counts. Where a state more than 0.1 eV lower is found and does not converge, the calculation
+  is an error; OH, NO, PO, or atoms with p or d electrons often end so, depending on their orientation. For closed shells the
+  higher state can be far off: Li₂ in a box is 5 to 6 eV above the state that the molecular code finds
+  (as MOPAC is). The default smearing of 0.01 eV can also leave a stretched bond (H₂ beyond 4.3 Å,
+  F₂ at 3.2 Å) in a box some hundredths of an eV above the molecule, which `smearing="none"` avoids,
+  and separate atoms or radicals in closed shells some tenths. **The automatic k-mesh of a metal is not a converged
+  one**: it only keeps atoms from meeting the images of their partners (see `kpts` in python-api.md). With a smearing of more than 0.02 eV that was asked for, their degenerate levels
+  stay shared, some eV higher. A cell with an odd number of electrons and no multiplicity is taken
+  for a metal; `sanity` says `odd_electrons` where it holds separate molecules, and `shared_level`
+  where such molecules in closed shells share electrons between levels, as singlet O₂ can. Phonons from
+  perturbation theory do not check whether the state they start from is stable either: an H chain
+  with little smearing gives wild frequencies. Nor has
+  divide-and-conquer such a search, once a molecule is larger than its buffer. Molecules near their
+  equilibrium come out as in the full SCF; radicals, ions and stretched bonds (C₂F₄ stretched by
+  10 % in water: 4.3 eV) can end in a higher state. `calculate`, the ASE calculator (as a
+  Python warning) and the command lines say `divided_state` with every such result; `stress` and
+  `optimize` do not.
+- **Divide-and-conquer cuts conjugated systems badly.** With the default buffer of 10 Bohr the energy
+  of 8 water molecules is right to about 5e-5 eV, that of 30 to 6e-3 eV and that of alkanes to 0.03 eV, but that of polyenes and
+  acenes is off by 0.1 to 0.2 eV, and a larger buffer does not help steadily. Use the full SCF there.
+- **Forces of divide-and-conquer are not exactly the derivative of its energy.** The density of
+  overlapping regions is not quite stationary. With the default buffer the difference is about
+  1e-2 eV/Å for a chain of 38 carbon atoms and 3e-3 eV/Å for benzene molecules, so an optimization can stop
+  above the default `gtol` with `converged=False`. A larger `buffer_radius` or a looser `gtol` helps.
+- **Dispersion reaches further than MOPAC's.** MOPAC ends the D3 sum at 15 Å, pm6-rs at 50 Å. Below
+  15 Å across the two agree to 1e-5 kcal/mol; for 76 atoms they differ by 4e-3 kcal/mol.
+- **Elements 90, 98 and 102** are special atoms in MOPAC's table, not elements, and are refused.
 - **The H4 covalent gate at `rDH = 1.15 Å` is a jump discontinuity** in the
   potential energy surface, 2.3–3.7 kcal/mol on ordinary systems, present in
   MOPAC itself. The gradient and Hessian do not exist there.
@@ -273,11 +310,34 @@ from the same release (`tools/extract_pm6_params.py`).
   crossover is ~98 atoms for a chain and a few thousand for a bulk solid; below it
   the dense path is both faster and exact.
 
+## What is proven
+
+`src/proofs.rs` holds statements about the integer bookkeeping that the model checker
+[Kani](https://model-checking.github.io/kani/) (0.69.0) proves for **every** input in a range, not
+for samples of it. Run them with
+`cargo kani -Z unstable-options --ignore-global-asm`.
+
+| Statement | Range |
+|---|---|
+| Two orbital pairs share a place in packed storage only if they are the same pair, and no place is out of bounds | indices below 4096 |
+| Both numberings of the 45 pairs of an spd shell use each number once | all 9 orbitals |
+| The neighbour list keeps exactly one of a lattice translation and its opposite | every 32-bit component but `i32::MIN` |
+| A block of a periodic divide-and-conquer density and its transpose have one slot, which nothing else shares | every atom index, translations as above |
+| The points of a Monkhorst–Pack mesh lie in one cell, differ, and have their negatives in the mesh | up to 24 points per axis |
+| Folded translations stay apart, and each is no longer than half the supercell | up to 1024 cells per axis |
+| The size of a workspace is counted exactly, and one that does not fit counts as too large | three factors, exact below 2¹⁶ |
+| Packing a symmetric or antisymmetric matrix and unpacking it changes nothing | 2×2 and 3×3 |
+| The blocks of the coupled-perturbed equations keep to the memory budget | budgets to 3 MB, 255 coordinates |
+
+Nothing is proven about the chemistry or about rounding.
+
 ## Validation status (vs MOPAC v23.2.5)
 
 | System | Quantity | Agreement |
 |---|---|---|
-| H₂O, CH₄, NH₃, H₂CO, ethanol | ΔH_f | ≤ 2e-7 kcal/mol |
+| 246 molecules, ions and radicals (`tests/data/mopac_pm6_reference.tsv`) | ΔH_f | ≤ 2e-3 kcal/mol for 230; the other 16 are lower or degenerate |
+| 14 amides, peptides and ureas | MM correction, energy and gradient | ≤ 1e-6 kcal/mol |
+| H₂O, CH₄, NH₃, H₂CO, ethanol | ΔH_f | ≤ 1e-4 kcal/mol |
 | H₂O | Mulliken charges / dipole | ≤ 6e-6 e / ≤ 2e-5 D |
 | H₂O, NH₃, H₂CO | dipole **vector**, all three components | ≤ 2e-4 D |
 | H₂S, PH₃, SiH₄, HCl, TiCl₄ | dipole vector, d elements (p–d channel) | ≤ 3e-4 D; PH₃ 9e-8 |
@@ -291,7 +351,7 @@ from the same release (`tools/extract_pm6_params.py`).
 | H₂O, H₂S, CH₃·, O(³P), H₂ | orbital Hessian `A[U]` vs FD of `E` under `C→C exp(tκ)` | ≤ 1e-6 relative; singlet, triplet **and** UHF |
 | H₄ (square) | stability: saddle → minimum by following the eigenvector | −4.636 → +4.628 eV, 0.580 eV lower |
 | H₂ at 2.4 Å | singlet vs triplet channel | +39.40 eV stable / −31.86 eV unstable; UHF switch 3.561 eV lower |
-| CH₃·, broken-symmetry H₂ | `⟨S²⟩` | 0.7541 vs exact 0.75; 0.9889 vs exact 0 |
+| CH₃·, broken-symmetry H₂ | `⟨S²⟩` | 0.7541 vs exact 0.75; 0.9888 vs exact 0 |
 | H₂O | IR frequencies vs MOPAC `FORCE` | ≤ 0.12 cm⁻¹ |
 | CH₃· (UHF doublet) | ΔH_f | ≤ 1.4e-7 kcal/mol |
 | H₂O | analytic gradient | ≤ 0.003 kcal/mol/Å vs MOPAC; ≤ 1e-4 eV/Bohr vs FD |
@@ -302,8 +362,9 @@ from the same release (`tools/extract_pm6_params.py`).
 | TiCl₄ (transition metal, d–d) | ΔH_f | ≤ 2e-5 kcal/mol |
 | H₂S | analytic d-gradient | matches MOPAC & FD; frequencies ≤ 1 cm⁻¹ |
 
-Because MOPAC has no PM6 periodic path, the periodic code is validated against
-**internal identities** instead — each of which is a statement that two
+MOPAC's own periodic mode (`Tv`) is a Γ-point calculation with its own treatment of the
+long-range terms, so energies of crystals are not comparable digit by digit. The periodic code is
+validated against **internal identities** instead — each of which is a statement that two
 independently-coded routes must agree:
 
 | Identity | Agreement |
@@ -354,6 +415,6 @@ which partner of a pair happened to be enumerated first (up to 55% on `C6(H,H)`)
 
 - **Internal**: eV, Bohr, MOPAC 2018-CODATA model constants
   (`ev = 27.211386245988`, `a0 = 0.529177210903`), `src/constants.rs`.
-- **Rust / Python-native**: Hartree, Bohr; ΔH_f additionally in kcal/mol.
+- **Rust**: eV, Bohr. **Python-native**: Hartree, Bohr; ΔH_f additionally in kcal/mol.
 - **ASE**: eV, Å (PM6 is natively eV — exact, no round-trip). Stress is the
   six-component Voigt vector in eV/Å³, in ASE's `xx yy zz yz xz xy` order.

@@ -236,7 +236,7 @@ pub(crate) fn correction_gradient_and_strain_pub(
 ) -> Result<(Vec<Vec3>, Mat3)> {
     use crate::dual::Dual;
     let (numbers, p0) = crate::corrections::geometry_f64_pub(molecule);
-    let nb = crate::corrections::CorrectionNeighbors::from_triples(&p0, Some(cell), opts.cutoffs);
+    let nb = crate::corrections::CorrectionNeighbors::for_options(&p0, &opts);
     let mut grad = vec![Vec3::zero(); molecule.atoms.len()];
     for a in 0..molecule.atoms.len() {
         let mut pos: Vec<[Dual; 3]> = p0
@@ -267,6 +267,17 @@ pub fn core_core_gradient_and_virial(
     cell: Option<&Cell>,
     cutoff: f64,
 ) -> Result<(Vec<Vec3>, Mat3)> {
+    core_core_gradient_and_virial_at(None, molecule, params, cell, cutoff)
+}
+
+/// [`core_core_gradient_and_virial`] with the pairs in range in the crystal `at`, if given.
+pub(crate) fn core_core_gradient_and_virial_at(
+    at: Option<&crate::neighbors::PairsOf>,
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: Option<&Cell>,
+    cutoff: f64,
+) -> Result<(Vec<Vec3>, Mat3)> {
     use crate::dual::Dual;
     use crate::neighbors::NeighborList;
     use crate::repulsion::pair_core_energy_scalar;
@@ -275,7 +286,7 @@ pub fn core_core_gradient_and_virial(
     // divide-and-conquer path needs; the virial it returns is then meaningless
     // and simply ignored, since a molecule has no cell to strain.
     let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build(&positions, cell, cutoff);
+    let list = NeighborList::build_at(at, &positions, cell, cutoff);
     let mut gradient = vec![Vec3::zero(); molecule.atoms.len()];
     let mut virial = Mat3::zero();
     for p in list.pairs() {
@@ -304,9 +315,10 @@ pub fn periodic_gradient(
 
     let scf = run_pm6_periodic(molecule, params, cell, options)?;
     let basis = Basis::build(molecule, params)?;
-    let core = crate::pbc::hamiltonian::build_core_periodic(
+    let at = options.pairs_as_at.as_deref();
+    let pairs = crate::pbc::hamiltonian::PeriodicPairs::build_at(
+        at,
         molecule,
-        &basis,
         params,
         Some(cell),
         options.integral_cutoff,
@@ -318,10 +330,15 @@ pub fn periodic_gradient(
         &basis,
         &scf.density,
         scf.spin_density.as_ref(),
-        &core.pairs,
+        &pairs,
     )?;
-    let (cc_grad, cc_virial) =
-        core_core_gradient_and_virial(molecule, params, Some(cell), options.integral_cutoff)?;
+    let (cc_grad, cc_virial) = core_core_gradient_and_virial_at(
+        at,
+        molecule,
+        params,
+        Some(cell),
+        options.integral_cutoff,
+    )?;
     for (g, c) in gradient.iter_mut().zip(&cc_grad) {
         *g += *c;
     }
@@ -362,7 +379,7 @@ pub fn periodic_gradient(
             );
         }
         // Remove the double-counted short-range 1/r pairs.
-        for pr in &core.pairs.pairs {
+        for pr in &pairs.pairs {
             if pr.r <= 0.0 {
                 continue;
             }
@@ -379,13 +396,9 @@ pub fn periodic_gradient(
     // Classical corrections: analytic gradient, finite-difference strain.
     let mut corr_opts = options.scf.correction_options();
     corr_opts.cell = Some(*cell);
-    if corr_opts.variant != crate::corrections::Variant::Pm6 {
+    if !corr_opts.is_empty() {
         let (numbers, p0) = crate::corrections::geometry_f64_pub(molecule);
-        let nb = crate::corrections::CorrectionNeighbors::from_triples(
-            &p0,
-            Some(cell),
-            corr_opts.cutoffs,
-        );
+        let nb = crate::corrections::CorrectionNeighbors::for_options(&p0, &corr_opts);
         use crate::dual::Dual;
         for a in 0..molecule.atoms.len() {
             let mut pos: Vec<[Dual; 3]> = p0

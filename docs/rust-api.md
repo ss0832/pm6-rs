@@ -5,7 +5,7 @@ The crate exposes the full PM6 model as a library (`pm6_rs`). Add it to a projec
 
 ```toml
 [dependencies]
-pm6-rs = "0.2"
+pm6-rs = "1.0"
 ```
 
 ## Units
@@ -54,9 +54,14 @@ let options = Pm6Options {
 };
 ```
 
+pm6-rs corresponds to MOPAC with the keyword `NOMM`. `mm_correction: true` adds the
+molecular-mechanics term for CO–NH bonds that MOPAC adds without it, to the energy and
+everything derived from it; it is off by default.
+
 `Variant::parse("pm6-d3h4")` maps method strings to the enum. Other notable
 `Pm6Options` fields: `max_scf`, `e_tol`, `p_tol`, `level_shift_ev`, `damping`,
-`hessian_cutoff`, and `hessian_memory_mb`. The latter is a soft workspace
+`hessian_cutoff` (closed shells only; an open shell is always solved in full), and
+`hessian_memory_mb`. The latter is a soft workspace
 budget (1024 MiB by default) used to bound Hessian concurrency and reject a
 calculation before allocating an oversized CPHF occupied-virtual workspace;
 set it to `0` only when an external memory limit is already enforced.
@@ -173,7 +178,7 @@ use pm6_rs::optimizer::{optimize, OptOptions};
 let res = optimize(&mol, &params, &options, &OptOptions::default())?;  // -> OptResult
 let opt_mol = res.molecule;                 // optimised geometry (Bohr)
 println!("converged in {} steps", res.iterations);
-println!("ΔHf = {} kcal/mol", res.scf.heat_of_formation_kcal);
+println!("ΔHf = {} kcal/mol", res.heat_of_formation_kcal);
 ```
 
 `OptOptions { max_iter, gtol /* eV/Bohr */, history, stability_every, stability }`.
@@ -239,7 +244,8 @@ bond has one — so this is opt-in rather than automatic.
 unrestricted solution (`None` for a closed shell, where `⟨S²⟩` is zero by construction).
 NDDO's orthonormal working basis makes the α/β MO overlap `Cᵀα Cβ` directly.
 
-`run_pm6` is unchanged by any of this, and nothing runs unless asked.
+`run_pm6` itself leaves saddle points of the singlet and the internal unrestricted channel
+(`Pm6Options::check_stability`, on by default); the external test runs only when asked.
 
 ## Errors
 
@@ -249,15 +255,14 @@ parameters, and non-convergence.
 
 ## Periodic systems
 
-`Pm6Options` carries `cell: Option<Cell>`, default `None`. With `None` every code
-path is the one 0.1.2 took, bit for bit. Setting it makes the *corrections* into
+`Pm6Options` carries `cell: Option<Cell>`, default `None`. Setting it makes the *corrections* into
 lattice sums; the periodic Hamiltonian has its own entry points below.
 
 ```rust
 use pm6_rs::pbc::{Cell, KMesh, kscf::{KpointOptions, run_pm6_kpoints}};
 
-// A 1D chain along z: only the third axis is periodic.
-let cell = Cell::orthorhombic(20.0, 20.0, 2.55).with_pbc([false, false, true]);
+// A 1D chain along z: only the third axis is periodic. Lengths are in Bohr.
+let cell = Cell::orthorhombic(40.0, 40.0, 4.82).with_pbc([false, false, true]);
 let mut opts = KpointOptions::new(KMesh::monkhorst_pack(&cell, [1, 1, 8], true));
 opts.scf = Pm6Options::default();
 let scf = run_pm6_kpoints(&molecule, &params, &cell, &opts)?;
@@ -278,7 +283,7 @@ let scf = run_pm6_kpoints(&molecule, &params, &cell, &opts)?;
 | `pbc::born_charge_sum_rule` | `max\|Σ_a Z*_a − δ_αβ Q\|`, reported not imposed |
 | `pbc::polarizability` | clamped-ion `α` in Bohr³, any dimensionality |
 | `pbc::polarizability_asymmetry` | `max\|α_αβ − α_βα\|` before symmetrisation |
-| `pbc::polarizability_origin_sensitivity` | how much `α` depends on the choice of home cell |
+| `pbc::polarizability_origin_sensitivity` | how far `α` is converged against a move of the origin |
 | `pbc::dielectric_tensor` | `(α, ε∞)`; 3-D only, and says so |
 | `ForceConstants::frequencies_at_gamma_along` | the LO–TO-split Γ spectrum, from `Z*` and `ε∞` |
 | `pbc::kscf::bands_along_path` | eigenvalues along a k-path |
@@ -308,8 +313,8 @@ is both faster and exact — see [`dc.md`](dc.md) and
 
 The crate ships a CLI (`pm6_rs_cli`), and `pip install pm6-rs-python` installs a
 `pm6-rs` console script. They are independent implementations over the same
-library, so the command sets are close but not identical — `pm6_rs_cli` has the
-periodic Hessian, `pm6-rs` has `phonons-dfpt`, `orbitals`, `molden` and `ir`. The
+library, so the command sets are close but not identical — `pm6-rs` alone has `phonons-dfpt`,
+`response`, `orbitals`, `molden` and `ir`, and relaxes a cell. The
 prefix in each example below says which one is meant.
 
 If `pip` put the console script somewhere off `PATH` — which a `--user` install
@@ -340,12 +345,12 @@ pm6_rs_cli energy   chain.xyz --pbc FFT --kpts 1,1,8
 pm6_rs_cli stress   chain.xyz --pbc FFT --kpts 1,1,8
 pm6_rs_cli bands    chain.xyz --pbc FFT --kpts 1,1,8 --path "0,0,0;0,0,0.5"
 pm6_rs_cli phonons  chain.xyz --pbc FFT --kpts 1,1,8 --supercell 1,1,4
-pm6-rs     phonons-dfpt chain.xyz --pbc FFT --kpts 1,1,8 --qpoints "0,0,0;0.5,0,0"
+pm6-rs     phonons-dfpt chain.xyz --pbc FFT --kpts 1,1,8 --qpoints "0,0,0;0,0,0.5"
 pm6_rs_cli energy   big.xyz   --dc --dc-buffer 12.0
 ```
 
 Flags: `--charge <q>`, `--multiplicity <m>`,
-`--method <pm6|pm6-d3|pm6-d3h4|pm6-d3h4x>`, `--no-diis`, `--cell <9 numbers>`,
+`--method <pm6|pm6-d3|pm6-d3h4|pm6-d3h4x>`, `--mm-correction`, `--no-diis`, `--cell <9 numbers>`,
 `--pbc <TFF>`, `--kpts <n1,n2,n3>`, `--smearing <none|fermi-dirac|gaussian>`,
 `--smearing-width <eV>`, `--charged-cell <background|makov-payne|none>`,
 `--supercell <n1,n2,n3>`, `--qpoints <"a,b,c;...">`, `--path <"a,b,c;...">`,

@@ -14,21 +14,14 @@
 //! retains. So there is no new solver here, and no second implementation of the physics that
 //! could disagree with the first.
 //!
-//! # Why the dipole is not re-derived either
+//! # The dipole
 //!
-//! `∂µ` is [`crate::dipole::dipole_au`] evaluated on the **response** density. The dipole is
-//! linear in the density apart from the net charges it is handed, so feeding it `(Δp, ΔQ)`
-//! gives `Σ_b R_b ΔQ_b` plus every hybridization moment — including the **p–d** channel, which
-//! a hand-written `Z*` would have to remember and which is worth 1.39 D on H₂S alone.
-//!
-//! That is the whole reason to route through `dipole_au` rather than write out the three terms:
-//! `Z*` is then consistent with this crate's own dipole *by construction*. A separate expression
-//! would be a second chance to get the same physics wrong, and the two would drift the next time
-//! the dipole model changed.
+//! `∂µ` is the response density against the position operator of the crystal, which holds the
+//! atomic positions and the dipoles between the orbitals of one atom, as this crate's molecular
+//! dipole does, but reads only differences of positions (see `PositionOperator` in
+//! [`crate::pbc::dfpt`]). So it does not matter which image of an atom is given.
 
-use crate::basis::Basis;
 use crate::error::{Pm6Error, Result};
-use crate::math::Vec3;
 use crate::params::Pm6Parameters;
 use crate::pbc::dfpt::{DfptContext, DfptOptions};
 use crate::pbc::kscf::KpointOptions;
@@ -59,45 +52,29 @@ pub fn born_charges(
     let ctx = DfptContext::prepare(molecule, params, cell, options)?;
     let dfpt = DfptOptions {
         keep_response: true,
-        ..DfptOptions::default()
+        ..DfptOptions::of(&options.scf)
     };
     let out = ctx.at_q([0.0, 0.0, 0.0], &dfpt)?;
-    let response = out.response.ok_or_else(|| {
-        Pm6Error::InvalidInput("the response densities were not retained".to_string())
+    let dipoles = out.response_dipoles.ok_or_else(|| {
+        Pm6Error::InvalidInput(
+            "Born effective charges need a gap: in a metal the electrons screen the field that \
+             they are defined by"
+                .to_string(),
+        )
     })?;
-
-    let basis = Basis::build(molecule, params)?;
-    let nat = molecule.atoms.len();
-    let mut z = vec![[[0.0_f64; 3]; 3]; nat];
-
-    for a in 0..nat {
-        for beta in 0..3 {
-            // `Δp = ∂P/∂u_{aβ}`. Only the on-site block enters a dipole, and at `q = 0` the
-            // response is real.
-            let dp = response[3 * a + beta].origin_real();
-
-            // The population response. A **net** charge is `Z_core − population`, and the core
-            // charge does not change when an atom moves, so the response is minus the change in
-            // population and nothing else.
-            let dq: Vec<f64> = (0..nat)
-                .map(|b| {
-                    let off = basis.atom_offset[b];
-                    let norb = basis.atom_norb[b];
-                    -(0..norb).map(|k| dp[(off + k, off + k)]).sum::<f64>()
-                })
-                .collect();
-
-            // `Σ_b R_b ΔQ_b` plus the hybridization moments, from the same routine the dipole
-            // itself uses.
-            let dmu = crate::dipole::dipole_au(molecule, params, &basis, dp, &dq)?;
-
-            for (alpha, row) in z[a].iter_mut().enumerate() {
-                // Plus the atom's own charge, which moves with it.
-                let own = if alpha == beta { out.charges[a] } else { 0.0 };
-                row[beta] = own + component(dmu, alpha);
+    let z = (0..molecule.atoms.len())
+        .map(|a| {
+            let mut z = [[0.0_f64; 3]; 3];
+            for (alpha, row) in z.iter_mut().enumerate() {
+                for (beta, value) in row.iter_mut().enumerate() {
+                    // The atom's own charge moves with it; the rest is what flows.
+                    let own = if alpha == beta { out.charges[a] } else { 0.0 };
+                    *value = own + dipoles[3 * a + beta][alpha];
+                }
             }
-        }
-    }
+            z
+        })
+        .collect();
     Ok(z)
 }
 
@@ -109,55 +86,18 @@ pub fn born_charges(
 ///
 /// # The same construction as [`born_charges`], one perturbation over
 ///
-/// `Z*` is `dipole_au` on the response to a **displacement**; `α` is `dipole_au` on the
-/// response to a **field**. Both go through the phonon solver, so both inherit its
-/// spin resolution and work on an open shell — where the restricted coupled-perturbed solver
-/// `polarizability` ran on until 0.2.4 could only refuse. And both are consistent with this
-/// crate's own dipole by construction rather than by a second expression for it, so the s–p and
-/// p–d hybridization channels are carried without either routine having to remember them.
+/// Both are the change of the cell's dipole, with a **displacement** there and with a **field**
+/// here. Both go through the phonon solver, so both inherit its spin resolution and work on an
+/// open shell.
 ///
-/// # The position-operator approximation, stated rather than hidden
-///
-/// A uniform field is not a periodic perturbation: `F·r` grows without bound, so it has no
-/// representation on a lattice. The rigorous treatment is a Berry phase in `k`. What this
-/// routine does instead is evaluate `F·R_A` at each atom's position **in the home cell** and
-/// repeat that operator in every cell — the cell treated as a polarizable unit.
-///
-/// The consequence is that the answer depends on which image of each atom is called the home
-/// cell, and [`crate::pbc::polarizability_origin_sensitivity`] measures exactly that. A rigid
-/// translation of everything is *exactly* invariant, which is why that probe is a re-wrap and
-/// not a translation.
+/// A metal is refused: it screens a static field completely.
 pub fn polarizability(
     molecule: &Molecule,
     params: &Pm6Parameters,
     cell: &Cell,
     options: &KpointOptions,
 ) -> Result<[[f64; 3]; 3]> {
-    let ctx = DfptContext::prepare(molecule, params, cell, options)?;
-    let response = ctx.field_response(&DfptOptions::default())?;
-    let basis = Basis::build(molecule, params)?;
-    let nat = molecule.atoms.len();
-
-    let mut alpha = [[0.0_f64; 3]; 3];
-    for (beta, block) in response.iter().enumerate() {
-        let dp = block.origin_real();
-        // A field moves no nuclei, so the whole net-charge response is minus the change in
-        // population — the core charges do not enter.
-        let dq: Vec<f64> = (0..nat)
-            .map(|b| {
-                let off = basis.atom_offset[b];
-                let norb = basis.atom_norb[b];
-                -(0..norb).map(|k| dp[(off + k, off + k)]).sum::<f64>()
-            })
-            .collect();
-        let dmu = crate::dipole::dipole_au(molecule, params, &basis, dp, &dq)?;
-        for (a, row) in alpha.iter_mut().enumerate() {
-            // `µ` is in e·Bohr and `F` in V/Bohr, so `∂µ/∂F` is e·Bohr²/V; one hartree per
-            // (e·Bohr) is `PM6_EV` volts per Bohr and `e²/hartree` is one Bohr, which together
-            // land this in Bohr³.
-            row[beta] = component(dmu, a) * crate::constants::PM6_EV;
-        }
-    }
+    let mut alpha = raw_polarizability(molecule, params, cell, options)?;
     // `α` is symmetric by the Maxwell relation `∂²E/∂F_α∂F_β`, and the two halves come from
     // *different* response solves — so the difference is a residual, not a definition.
     // `polarizability_asymmetry` reports it; this averages it away only afterwards.
@@ -180,26 +120,7 @@ pub fn polarizability_asymmetry(
     cell: &Cell,
     options: &KpointOptions,
 ) -> Result<f64> {
-    let ctx = DfptContext::prepare(molecule, params, cell, options)?;
-    let response = ctx.field_response(&DfptOptions::default())?;
-    let basis = Basis::build(molecule, params)?;
-    let nat = molecule.atoms.len();
-
-    let mut raw = [[0.0_f64; 3]; 3];
-    for (beta, block) in response.iter().enumerate() {
-        let dp = block.origin_real();
-        let dq: Vec<f64> = (0..nat)
-            .map(|b| {
-                let off = basis.atom_offset[b];
-                let norb = basis.atom_norb[b];
-                -(0..norb).map(|k| dp[(off + k, off + k)]).sum::<f64>()
-            })
-            .collect();
-        let dmu = crate::dipole::dipole_au(molecule, params, &basis, dp, &dq)?;
-        for (a, row) in raw.iter_mut().enumerate() {
-            row[beta] = component(dmu, a) * crate::constants::PM6_EV;
-        }
-    }
+    let raw = raw_polarizability(molecule, params, cell, options)?;
     let mut worst = 0.0_f64;
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         worst = worst.max((raw[a][b] - raw[b][a]).abs());
@@ -207,13 +128,25 @@ pub fn polarizability_asymmetry(
     Ok(worst)
 }
 
-#[inline]
-fn component(v: Vec3, axis: usize) -> f64 {
-    match axis {
-        0 => v.x,
-        1 => v.y,
-        _ => v.z,
+/// `α` as the three solves leave it.
+fn raw_polarizability(
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &Cell,
+    options: &KpointOptions,
+) -> Result<[[f64; 3]; 3]> {
+    let ctx = DfptContext::prepare(molecule, params, cell, options)?;
+    let (_, dipoles) = ctx.field_response(&DfptOptions::of(&options.scf))?;
+    let mut alpha = [[0.0_f64; 3]; 3];
+    for (beta, dipole) in dipoles.iter().enumerate() {
+        for (row, mu) in alpha.iter_mut().zip(dipole) {
+            // `µ` is in e·Bohr and `F` in V/Bohr, so `∂µ/∂F` is e·Bohr²/V; one hartree per
+            // (e·Bohr) is `PM6_EV` volts per Bohr and `e²/hartree` is one Bohr, which together
+            // land this in Bohr³.
+            row[beta] = mu * crate::constants::PM6_EV;
+        }
     }
+    Ok(alpha)
 }
 
 /// `max_{αβ} |Σ_a Z*_{a,αβ} − δ_αβ Q_total|`, in electrons.
@@ -236,6 +169,8 @@ pub fn born_charge_sum_rule(z: &[[[f64; 3]; 3]], total_charge: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::basis::Basis;
+    use crate::math::Vec3;
     use crate::pbc::kpoints::KMesh;
 
     /// Water in a box big enough that the images cannot see each other.
@@ -464,7 +399,7 @@ mod tests {
                 mus.push(crate::dipole::dipole_au(mol, params, &basis, &scf.density, &q).unwrap());
             }
             for (alpha_i, row) in alpha.iter_mut().enumerate() {
-                let d = component(mus[0], alpha_i) - component(mus[1], alpha_i);
+                let d = mus[0].to_array()[alpha_i] - mus[1].to_array()[alpha_i];
                 // e·Bohr per (V/Bohr) is `PM6_EV` times smaller than Bohr³.
                 row[beta] = d / (2.0 * h) * crate::constants::PM6_EV;
             }

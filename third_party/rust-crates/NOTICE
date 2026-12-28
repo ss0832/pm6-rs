@@ -24,7 +24,7 @@ GPL-3.0-or-later. See ../../THIRD_PARTY_NOTICES.md for the scientific upstreams,
 are a different question entirely — those supplied algorithms and parameters, these
 supply linear algebra, parallelism and the Python binding.
 
-122 crates; 66 distinct licence texts.
+120 crates; 63 distinct licence texts.
 
 crate                    version  licence                              linkage
 -----------------------  -------  -----------------------------------  -------
@@ -70,7 +70,6 @@ generator                0.8.9    MIT/Apache-2.0                       runtime
 half                     2.7.1    MIT OR Apache-2.0                    dev/test
 heck                     0.5.0    MIT OR Apache-2.0                    runtime
 hermit-abi               0.5.2    MIT OR Apache-2.0                    runtime
-indoc                    2.0.7    MIT OR Apache-2.0                    runtime
 interpol                 0.2.1    MIT                                  dev/test
 lazy_static              1.5.0    MIT OR Apache-2.0                    runtime
 libc                     0.2.186  MIT OR Apache-2.0                    runtime
@@ -79,7 +78,6 @@ log                      0.4.33   MIT OR Apache-2.0                    runtime
 loom                     0.7.2    MIT                                  runtime
 matchers                 0.2.0    MIT                                  runtime
 memchr                   2.8.3    Unlicense OR MIT                     dev/test
-memoffset                0.9.1    MIT                                  runtime
 nano-gemm                0.2.2    MIT                                  runtime
 nano-gemm-c32            0.2.1    MIT                                  runtime
 nano-gemm-c64            0.2.1    MIT                                  runtime
@@ -99,11 +97,11 @@ private-gemm-x86         0.1.20   MIT                                  runtime
 proc-macro2              1.0.106  MIT OR Apache-2.0                    runtime
 pulp                     0.22.3   MIT                                  runtime
 pulp-wasm-simd-flag      0.1.1    MIT                                  runtime
-pyo3                     0.23.5   MIT OR Apache-2.0                    runtime
-pyo3-build-config        0.23.5   MIT OR Apache-2.0                    runtime
-pyo3-ffi                 0.23.5   MIT OR Apache-2.0                    runtime
-pyo3-macros              0.23.5   MIT OR Apache-2.0                    runtime
-pyo3-macros-backend      0.23.5   MIT OR Apache-2.0                    runtime
+pyo3                     0.30.1   MIT OR Apache-2.0                    runtime
+pyo3-build-config        0.30.1   MIT OR Apache-2.0                    dev/test
+pyo3-ffi                 0.30.1   MIT OR Apache-2.0                    runtime
+pyo3-macros              0.30.1   MIT OR Apache-2.0                    runtime
+pyo3-macros-backend      0.30.1   MIT OR Apache-2.0                    runtime
 qd                       0.8.0    MIT                                  runtime
 quote                    1.0.46   MIT OR Apache-2.0                    runtime
 raw-cpuid                11.6.0   MIT                                  runtime
@@ -122,8 +120,9 @@ smallvec                 1.15.2   MIT OR Apache-2.0                    runtime
 spindle                  0.2.6    MIT                                  runtime
 syn                      1.0.109  MIT OR Apache-2.0                    dev/test
 syn                      2.0.119  MIT OR Apache-2.0                    runtime
+syn                      3.0.10   MIT OR Apache-2.0                    runtime
 sysctl                   0.6.0    MIT                                  runtime
-target-lexicon           0.12.16  Apache-2.0 WITH LLVM-exception       runtime
+target-lexicon           0.13.6   Apache-2.0 WITH LLVM-exception       dev/test
 thiserror                1.0.69   MIT OR Apache-2.0                    runtime
 thiserror-impl           1.0.69   MIT OR Apache-2.0                    runtime
 thread_local             1.1.10   MIT OR Apache-2.0                    runtime
@@ -132,7 +131,6 @@ tracing-core             0.1.36   MIT                                  runtime
 tracing-log              0.2.0    MIT                                  runtime
 tracing-subscriber       0.3.23   MIT                                  runtime
 unicode-ident            1.0.24   (MIT OR Apache-2.0) AND Unicode-3.0  runtime
-unindent                 0.2.4    MIT OR Apache-2.0                    runtime
 valuable                 0.1.1    MIT                                  dev/test
 version_check            0.9.5    MIT/Apache-2.0                       dev/test
 walkdir                  2.5.0    Unlicense/MIT                        runtime
@@ -166,3 +164,14 @@ in LICENSES.txt under the crates that do ship it:
   nano-gemm-f32 v0.2.1 (MIT)
   nano-gemm-f64 v0.2.1 (MIT)
   pulp-wasm-simd-flag v0.1.1 (MIT)
+  windows-link v0.2.1 (MIT OR Apache-2.0)
+  windows-result v0.4.1 (MIT OR Apache-2.0)
+  windows-sys v0.42.0 (MIT OR Apache-2.0)
+  windows-sys v0.61.2 (MIT OR Apache-2.0)
+  windows_aarch64_gnullvm v0.42.2 (MIT OR Apache-2.0)
+  windows_aarch64_msvc v0.42.2 (MIT OR Apache-2.0)
+  windows_i686_gnu v0.42.2 (MIT OR Apache-2.0)
+  windows_i686_msvc v0.42.2 (MIT OR Apache-2.0)
+  windows_x86_64_gnu v0.42.2 (MIT OR Apache-2.0)
+  windows_x86_64_gnullvm v0.42.2 (MIT OR Apache-2.0)
+  windows_x86_64_msvc v0.42.2 (MIT OR Apache-2.0)

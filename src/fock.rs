@@ -72,7 +72,20 @@ pub fn build_fock_spin(
     p_spin: &Matrix,
 ) -> Result<Matrix> {
     let mut f = core.h_core.clone();
+    add_two_electron(molecule, basis, params, core, p_tot, p_spin, &mut f)?;
+    Ok(f)
+}
 
+/// Add `J(p_tot) − K(p_spin)` to `f`.
+pub(crate) fn add_two_electron(
+    molecule: &Molecule,
+    basis: &Basis,
+    params: &Pm6Parameters,
+    core: &CoreHamiltonian,
+    p_tot: &Matrix,
+    p_spin: &Matrix,
+    f: &mut Matrix,
+) -> Result<()> {
     // One-center (intra-atomic) contributions.
     for (ia, atom) in molecule.atoms.iter().enumerate() {
         let elem = params.element(atom.z)?;
@@ -199,7 +212,7 @@ pub fn build_fock_spin(
         }
     }
 
-    Ok(f)
+    Ok(())
 }
 
 /// One atom pair's contribution to the Fock matrix, before it is scattered.

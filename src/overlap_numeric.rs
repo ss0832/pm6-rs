@@ -25,24 +25,25 @@
 use crate::dual::Scalar;
 
 /// Local-frame Slater overlaps `(S111, S211, S121, S221, S222)` between shells on two atoms
-/// at distance `r` (Bohr). `na`/`nb` are valence principal quantum numbers; `zsa`/`zpa` and
+/// at distance `r` (Bohr). `na`/`nb` are the principal quantum numbers of the s
+/// and the p shell; `zsa`/`zpa` and
 /// `zsb`/`zpb` are the s/p Slater exponents on atoms a and b. Generic over the scalar type.
 pub fn slater_locals_numeric<S: Scalar>(
-    na: u8,
+    na: [u8; 2],
     zsa: f64,
     zpa: f64,
-    nb: u8,
+    nb: [u8; 2],
     zsb: f64,
     zpb: f64,
     r: S,
 ) -> (S, S, S, S, S) {
     // Sigma s-s, p_sigma-s, s-p_sigma, p_sigma-p_sigma; pi p-p.
-    let s_ss = overlap_sto(na, zsa, 0, 0, nb, zsb, 0, r);
-    let i_pss = overlap_sto(na, zpa, 1, 0, nb, zsb, 0, r); // p_sigma(a) | s(b)
-    let i_sps = overlap_sto(na, zsa, 0, 0, nb, zpb, 1, r); // s(a) | p_sigma(b)
-    let i_pps = overlap_sto(na, zpa, 1, 0, nb, zpb, 1, r); // p_sigma | p_sigma
-    let i_ppp = overlap_sto(na, zpa, 1, 1, nb, zpb, 1, r); // p_pi | p_pi
-                                                           // Match the analytic kernel's sign convention.
+    let s_ss = overlap_sto(na[0], zsa, 0, 0, nb[0], zsb, 0, r);
+    let i_pss = overlap_sto(na[1], zpa, 1, 0, nb[0], zsb, 0, r); // p_sigma(a) | s(b)
+    let i_sps = overlap_sto(na[0], zsa, 0, 0, nb[1], zpb, 1, r); // s(a) | p_sigma(b)
+    let i_pps = overlap_sto(na[1], zpa, 1, 0, nb[1], zpb, 1, r); // p_sigma | p_sigma
+    let i_ppp = overlap_sto(na[1], zpa, 1, 1, nb[1], zpb, 1, r); // p_pi | p_pi
+                                                                 // Match the analytic kernel's sign convention.
     (s_ss, i_pss, -i_sps, -i_pps, i_ppp)
 }
 
@@ -212,7 +213,7 @@ mod tests {
     fn ss_overlap_matches_closed_form() {
         // 1s|1s Slater overlap, equal exponents zeta=1: S = e^{-R}(1 + R + R^2/3).
         for &rr in &[1.0_f64, 2.0, 3.5] {
-            let (s111, _, _, _, _) = slater_locals_numeric(1, 1.0, 1.0, 1, 1.0, 1.0, rr);
+            let (s111, _, _, _, _) = slater_locals_numeric([1, 1], 1.0, 1.0, [1, 1], 1.0, 1.0, rr);
             let exact = (-rr).exp() * (1.0 + rr + rr * rr / 3.0);
             assert!((s111 - exact).abs() < 1e-7, "R={rr}: {s111} vs {exact}");
         }
@@ -224,7 +225,7 @@ mod tests {
         // S = e^{-p}(1 + p + (4/9)p^2 + (1/9)p^3 + (1/45)p^4).
         for &rr in &[1.5_f64, 3.0] {
             let z = 1.3_f64;
-            let (s111, _, _, _, _) = slater_locals_numeric(2, z, z, 2, z, z, rr);
+            let (s111, _, _, _, _) = slater_locals_numeric([2, 2], z, z, [2, 2], z, z, rr);
             let p = z * rr;
             let exact =
                 (-p).exp() * (1.0 + p + 4.0 / 9.0 * p * p + p * p * p / 9.0 + p * p * p * p / 45.0);

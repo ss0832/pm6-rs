@@ -702,6 +702,110 @@ _COVERED = {a[0] for _, _, _, atoms, _ in M for a in atoms}
 _ADDED = coverage_sweep(_COVERED)
 
 
+# -- the same physics away from the axes, and the states an SCF is most likely to get wrong --
+#
+# Everything above lies along or across a coordinate axis. These are turned by a fixed rotation,
+# so that a wrong rotation matrix shows, and they are chosen for what went wrong before 1.0.0:
+# metals whose first SCF solution is not the ground state, noble gases (whose p shell is one
+# above their s shell), ions, triple bonds beside other groups, and nitrogen flat and not flat.
+
+
+def turned(atoms):
+    """`atoms` after a rotation by 1 rad about (1, 2, 3)."""
+    x, y, z = _unit((1.0, 2.0, 3.0))
+    c, s = math.cos(1.0), math.sin(1.0)
+    d = 1.0 - c
+    r = ((c + x * x * d, x * y * d - z * s, x * z * d + y * s),
+         (y * x * d + z * s, c + y * y * d, y * z * d - x * s),
+         (z * x * d - y * s, z * y * d + x * s, c + z * z * d))
+    return [(a[0], *[sum(row[k] * a[k + 1] for k in range(3)) for row in r]) for a in atoms]
+
+
+def dimethylamide(metal, r):
+    """M-N(CH3)2, flat at nitrogen."""
+    carbon = [(0.75, side * 1.25, 0.0) for side in (1, -1)]
+    hydrogen = [(0.2, 2.18, 0.0), (1.38, 1.35, 0.9), (1.38, 1.35, -0.9)]
+    return ([("N", 0.0, 0.0, 0.0), (metal, -r, 0.0, 0.0)] + [("C", *c) for c in carbon]
+            + [("H", x, side * y, z) for side in (1, -1) for x, y, z in hydrogen])
+
+
+def around(centre, directions, *shells):
+    """`centre` with, along each direction, the atoms `(symbol, distance)` of `shells`."""
+    return [(centre, 0.0, 0.0, 0.0)] + [
+        (sym, *[r * c for c in _unit(u)]) for u in directions for sym, r in shells]
+
+
+PLANE3 = [(1, 0, 0), (-0.5, 0.8660254, 0), (-0.5, -0.8660254, 0)]
+AXIS2 = [(0, 0, 1), (0, 0, -1)]
+TRI5 = PLANE3 + AXIS2
+OCTA6 = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+SQUARE4 = OCTA6[:4]
+WATER_ON_Z = [("O", 0.0, 0.0, 0.0), ("H", 0.77, 0.0, 0.58), ("H", -0.77, 0.0, 0.58)]
+
+TURNED = [
+    ("scf3", around("Sc", PLANE3, ("F", 1.85)), 0, 1, "d0 halide"),
+    ("ycl3", around("Y", PLANE3, ("Cl", 2.45)), 0, 1, "d0 halide, fifth row"),
+    ("laf3", around("La", PLANE3, ("F", 2.2)), 0, 1, "lanthanum with its full d shell"),
+    ("lucl3", around("Lu", PLANE3, ("Cl", 2.4)), 0, 1, "lutetium with its full d shell"),
+    ("zrcl4", around("Zr", TETRAHEDRON, ("Cl", 2.33)), 0, 1, "d0 tetrahedron, fifth row"),
+    ("hfcl4", around("Hf", TETRAHEDRON, ("Cl", 2.32)), 0, 1, "d0 tetrahedron, sixth row"),
+    ("vf5", around("V", TRI5, ("F", 1.72)), 0, 1, "d0 bipyramid"),
+    ("wf6", around("W", OCTA6, ("F", 1.83)), 0, 1, "d0 octahedron"),
+    ("oso4", around("Os", TETRAHEDRON, ("O", 1.71)), 0, 1, "d0 oxide"),
+    ("ticl3", around("Ti", PLANE3, ("Cl", 2.2)), 0, 2, "d1"),
+    ("vcl3", around("V", PLANE3, ("Cl", 2.2)), 0, 3, "d2"),
+    ("crf3", around("Cr", PLANE3, ("F", 1.75)), 0, 4, "d3"),
+    ("fecl2", around("Fe", AXIS2, ("Cl", 2.15)), 0, 5, "high-spin d6"),
+    ("cocl2", around("Co", AXIS2, ("Cl", 2.1)), 0, 4, "high-spin d7"),
+    ("nicl2", around("Ni", AXIS2, ("Cl", 2.1)), 0, 3, "high-spin d8"),
+    ("ptcl4_dianion", around("Pt", SQUARE4, ("Cl", 2.33)), -2, 1, "square-planar d8"),
+    ("aucl4_anion", around("Au", SQUARE4, ("Cl", 2.29)), -1, 1, "square-planar d8"),
+    ("co_cn_6", around("Co", OCTA6, ("C", 1.9), ("N", 3.06)), -3, 1, "low-spin d6 cyanide"),
+    ("hgcl2", around("Hg", AXIS2, ("Cl", 2.3)), 0, 1, "d10"),
+    ("sbf5", around("Sb", TRI5, ("F", 1.88)), 0, 1, "main-group bipyramid, fifth row"),
+    ("hehp", linear("He", ("H", 0.8)), 1, 1, "helium, and the smallest cation"),
+    ("nef_anion", linear("Ne", ("F", 1.84)), -1, 1, "neon"),
+    ("arhp", linear("Ar", ("H", 1.25)), 1, 1, "argon"),
+    ("krf2", around("Kr", AXIS2, ("F", 1.89)), 0, 1, "krypton"),
+    ("xef4", around("Xe", SQUARE4, ("F", 1.95)), 0, 1, "xenon"),
+    ("ar_water", [("Ar", 0.0, 0.0, -3.4)] + WATER_ON_Z, 0, 1, "a noble gas beside a molecule"),
+    ("nitrosyl_cation", linear("N", ("O", 1.06)), 1, 1, "a linear cation"),
+    ("nitronium", linear("O", ("N", 1.15), ("O", 1.15)), 1, 1, "a linear cation"),
+    ("phosphonium", around("P", TETRAHEDRON, ("H", 1.39)), 1, 1, "a d-bearing cation"),
+    ("li_water", [("Li", 0.0, 0.0, -1.85)] + WATER_ON_Z, 1, 1, "an alkali cation, bound"),
+    ("mg_water", [("Mg", 0.0, 0.0, -1.95)] + WATER_ON_Z, 2, 1, "a dication, bound"),
+    ("ca_water", [("Ca", 0.0, 0.0, -2.25)] + WATER_ON_Z, 2, 1, "a dication with no p shell filled"),
+    ("zn_water", [("Zn", 0.0, 0.0, -1.9)] + WATER_ON_Z, 2, 1, "a transition-metal dication"),
+    ("alcl4_anion", around("Al", TETRAHEDRON, ("Cl", 2.15)), -1, 1, "a d-bearing anion"),
+    ("propyne", linear("H", ("C", 1.06), ("C", 1.207), ("C", 1.46)) + methyl(3.727, +1.0),
+     0, 1, "a triple bond that is not on a symmetry centre"),
+    ("butadiyne", linear("H", ("C", 1.06), ("C", 1.21), ("C", 1.38), ("C", 1.21), ("H", 1.06)),
+     0, 1, "two triple bonds"),
+    ("c2_stretched", linear("H", ("C", 1.06), ("C", 1.30), ("H", 1.06)), 0, 1,
+     "a triple bond where MOPAC's correction to it is part way off"),
+    ("nme3", [("N", 0.0, 0.0, 0.0), ("C", 1.40, 0.0, 0.40), ("C", -0.70, 1.2124, 0.40),
+              ("C", -0.70, -1.2124, 0.40)]
+     + [("H", 1.9, 0.0, -0.57), ("H", 1.6, 0.9, 0.98), ("H", 1.6, -0.9, 0.98)]
+     + [("H", -0.95, 1.6454, -0.57), ("H", -1.5794, 0.9356, 0.98), ("H", -0.0206, 1.8356, 0.98)]
+     + [("H", -0.95, -1.6454, -0.57), ("H", -0.0206, -1.8356, 0.98),
+        ("H", -1.5794, -0.9356, 0.98)],
+     0, 1, "a pyramidal nitrogen with three heavy neighbours"),
+    ("csno3", [("N", 0.0, 0.0, 0.0), ("O", 1.25, 0.0, 0.0), ("O", -0.625, 1.0825, 0.0),
+               ("O", -0.625, -1.0825, 0.0), ("Cs", -3.05, 0.0, 0.0)],
+     0, 1, "a planar nitrogen beside a metal that MOPAC bonds to nothing"),
+    ("li_nme2", dimethylamide("Li", 1.75), 0, 1, "lithium is no ligand of nitrogen"),
+    ("mg_nme2_cation", dimethylamide("Mg", 1.95), 1, 1, "nor is magnesium"),
+    ("hzn_nme2", dimethylamide("Zn", 1.85) + [("H", -3.4, 0.0, 0.0)], 0, 1, "but zinc is"),
+    ("tl_anion", [("Tl", 0.0, 0.0, 0.0)], -1, 1, "thallium with its 6s electrons in the 6p shell"),
+    ("tlcl2", bent("Cl", "Tl", "Cl", 2.35, 2.35, 120.0), 0, 2, "the same in a radical"),
+    ("tlcn_triplet", linear("Tl", ("C", 2.25), ("N", 1.16)), 0, 3, "and in a triplet"),
+    ("tlcl3_anion", [("Tl", 0.0, 0.0, 0.0), ("Cl", 2.5, 0.0, 0.3), ("Cl", -1.25, 2.1, 0.3),
+                     ("Cl", -1.25, -2.1, 0.3)], -1, 2, "and with three chlorides"),
+]
+for nm, atoms, q, mu, why in TURNED:
+    add(nm, turned(atoms), why, charge=q, mult=mu)
+
+
 def geometry_field(atoms):
     return "|".join(f"{s} {x:.6f} {y:.6f} {z:.6f}" for s, x, y, z in atoms)
 

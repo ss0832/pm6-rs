@@ -99,7 +99,13 @@ pub fn kpoint_gradient_from_scf(
     use crate::constants::PM6_EV;
 
     let basis = Basis::build(molecule, params)?;
-    let pairs = PeriodicPairs::build(molecule, params, Some(cell), options.integral_cutoff)?;
+    let pairs = PeriodicPairs::build_at(
+        options.pairs_as_at.as_deref(),
+        molecule,
+        params,
+        Some(cell),
+        options.integral_cutoff,
+    )?;
     // Rebuild the converged real-space density blocks for the gradient. The SCF
     // returns P⁰; the image blocks are regenerated from the same converged
     // bands, so the gradient sees the density the energy was computed from.
@@ -208,10 +214,11 @@ pub fn kpoint_gradient_from_scf(
 
     // Core-core, long-range and corrections are density-independent in form and
     // identical to the Γ path.
-    let (cc_grad, cc_virial) = crate::pbc::gradient::core_core_gradient_and_virial_pub(
+    let (cc_grad, cc_virial) = crate::pbc::gradient::core_core_gradient_and_virial_at(
+        options.pairs_as_at.as_deref(),
         molecule,
         params,
-        cell,
+        Some(cell),
         options.integral_cutoff,
     )?;
     for (g, c) in gradient.iter_mut().zip(&cc_grad) {
@@ -259,7 +266,7 @@ pub fn kpoint_gradient_from_scf(
 
     let mut corr_opts = options.scf.correction_options();
     corr_opts.cell = Some(*cell);
-    if corr_opts.variant != crate::corrections::Variant::Pm6 {
+    if !corr_opts.is_empty() {
         let (grad, strain) =
             crate::pbc::gradient::correction_gradient_and_strain_pub(molecule, cell, corr_opts)?;
         for (g, c) in gradient.iter_mut().zip(&grad) {

@@ -50,6 +50,25 @@ pub struct KMesh {
     pub gamma_centred: bool,
 }
 
+/// The `i`th of `n` points along one axis of the zone, in `[-1/2, 1/2)`.
+pub(crate) fn mp_coordinate(i: usize, n: usize, gamma_centred: bool) -> f64 {
+    if n <= 1 {
+        return 0.0;
+    }
+    let x = if gamma_centred {
+        i as f64 / n as f64
+    } else {
+        // Classic Monkhorst-Pack: (2i - n + 1) / 2n.
+        (2.0 * i as f64 - n as f64 + 1.0) / (2.0 * n as f64)
+    };
+    let y = x - (x + 0.5).floor();
+    if y >= 0.5 {
+        y - 1.0
+    } else {
+        y
+    }
+}
+
 impl KMesh {
     /// The Γ point alone.
     pub fn gamma() -> Self {
@@ -75,30 +94,15 @@ impl KMesh {
             if cell.pbc[1] { grid[1].max(1) } else { 1 },
             if cell.pbc[2] { grid[2].max(1) } else { 1 },
         ];
-        let coord = |i: usize, ni: usize| -> f64 {
-            if ni <= 1 {
-                return 0.0;
-            }
-            let x = if gamma_centred {
-                i as f64 / ni as f64
-            } else {
-                // Classic Monkhorst-Pack: (2i - n + 1) / 2n.
-                (2.0 * i as f64 - ni as f64 + 1.0) / (2.0 * ni as f64)
-            };
-            // Fold into [-1/2, 1/2).
-            let y = x - (x + 0.5).floor();
-            if y >= 0.5 {
-                y - 1.0
-            } else {
-                y
-            }
-        };
-
         let mut raw: Vec<[f64; 3]> = Vec::new();
         for i in 0..n[0] {
             for j in 0..n[1] {
                 for k in 0..n[2] {
-                    raw.push([coord(i, n[0]), coord(j, n[1]), coord(k, n[2])]);
+                    raw.push([
+                        mp_coordinate(i, n[0], gamma_centred),
+                        mp_coordinate(j, n[1], gamma_centred),
+                        mp_coordinate(k, n[2], gamma_centred),
+                    ]);
                 }
             }
         }
@@ -149,9 +153,207 @@ fn same_k(a: [f64; 3], b: [f64; 3]) -> bool {
     })
 }
 
+/// Bonds over which the density of two atoms is large enough to matter: the two oxygens of CO2, the
+/// para carbons of benzene.
+const BONDS_APART: usize = 3;
+
+/// The pairs of neighbouring atoms near enough for a bond, images included.
+fn bonded_pairs(
+    molecule: &crate::system::Molecule,
+    cell: &Cell,
+) -> Vec<crate::neighbors::PairImage> {
+    use crate::corrections::heat::covalent_radius;
+    let positions: Vec<crate::math::Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let limit = |i: usize, j: usize| {
+        1.3 * (covalent_radius(molecule.atoms[i].z) + covalent_radius(molecule.atoms[j].z))
+    };
+    let longest = molecule
+        .atoms
+        .iter()
+        .map(|a| 2.6 * covalent_radius(a.z))
+        .fold(0.0, f64::max);
+    crate::neighbors::NeighborList::build(&positions, Some(cell), longest)
+        .pairs()
+        .iter()
+        .filter(|p| p.r <= limit(p.i, p.j))
+        .copied()
+        .collect()
+}
+
+/// For a cell that holds whole molecules or atoms, the lattice translation of each atom that puts
+/// every molecule in one piece, and the number of its molecule. `None` where a chain of bonds leads
+/// on from cell to cell.
+pub(crate) fn whole_molecules(
+    molecule: &crate::system::Molecule,
+    cell: &Cell,
+) -> Option<(Vec<[i32; 3]>, Vec<usize>)> {
+    let mut group = vec![0; molecule.atoms.len()];
+    let bonds = bonded_pairs(molecule, cell);
+    let mut at: Vec<Option<[i32; 3]>> = vec![None; molecule.atoms.len()];
+    for start in 0..at.len() {
+        if at[start].is_some() {
+            continue;
+        }
+        at[start] = Some([0; 3]);
+        group[start] = start;
+        let mut todo = vec![start];
+        while let Some(i) = todo.pop() {
+            let here = at[i]?;
+            for p in &bonds {
+                let ends = [(p.i, p.j, 1), (p.j, p.i, -1)];
+                for (_, to, sign) in ends.into_iter().filter(|(from, _, _)| *from == i) {
+                    let there = [0, 1, 2].map(|k| here[k] + sign * p.image[k]);
+                    match at[to] {
+                        None => {
+                            at[to] = Some(there);
+                            group[to] = start;
+                            todo.push(to);
+                        }
+                        Some(seen) if seen != there => return None,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Some((at.into_iter().collect::<Option<Vec<_>>>()?, group))
+}
+
+/// The same in a molecule with conjugated double bonds, as far as the automatic mesh looks.
+const CONJUGATED_BONDS_APART: usize = 12;
+
+/// How far apart (Bohr), along each axis, two atoms are at most that up to `bonds_apart` bonds
+/// connect.
+fn density_reach(molecule: &crate::system::Molecule, cell: &Cell, bonds_apart: usize) -> [f64; 3] {
+    let positions: Vec<crate::math::Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let pairs = bonded_pairs(molecule, cell);
+    [0, 1, 2].map(|axis| {
+        let normal = cell
+            .vector((axis + 1) % 3)
+            .cross(cell.vector((axis + 2) % 3));
+        // Each bond in the direction in which it runs up the axis; every path has such a mirror.
+        let bonds: Vec<(usize, usize, f64)> = pairs
+            .iter()
+            .flat_map(|p| {
+                let s = crate::math::Vec3::new(p.shift[0], p.shift[1], p.shift[2]);
+                let up = (positions[p.j] + s - positions[p.i]).dot(normal) / normal.norm();
+                [(p.i, p.j, up), (p.j, p.i, -up)]
+            })
+            .collect();
+        // The furthest that a path of so many bonds gets from each atom.
+        let mut far = vec![0.0_f64; positions.len()];
+        for _ in 0..bonds_apart {
+            let mut next = far.clone();
+            for &(i, j, up) in &bonds {
+                next[i] = next[i].max(up + far[j]);
+            }
+            far = next;
+        }
+        far.into_iter().fold(0.0, f64::max)
+    })
+}
+
+/// The coarsest mesh this cell can be sampled with, given the range of its integrals.
+///
+/// A mesh of `n` points treats the crystal as if it repeated after `n` cells, so the density
+/// between two atoms is the same whether they are neighbours or `n` cells further apart. The
+/// integrals must not reach that far: between an atom and its own `n`-th image, and between atoms
+/// of one group, where the partner on the other side is nearer by the distance between the two.
+pub fn coarsest_mesh(
+    molecule: &crate::system::Molecule,
+    cell: &Cell,
+    integral_cutoff: f64,
+) -> [usize; 3] {
+    let reach = density_reach(molecule, cell, BONDS_APART);
+    [0, 1, 2].map(|i| {
+        let width = cell.perpendicular_width(i);
+        if cell.pbc[i] && width > 0.0 {
+            // An image exactly at the cutoff is still in range, so the cells have to go past it.
+            (((integral_cutoff + reach[i]) / width * (1.0 + 1.0e-9)).floor() + 1.0) as usize
+        } else {
+            1
+        }
+    })
+}
+
+/// The length along each axis of the longest pair of atoms that a stretched bond could join, or that
+/// lie in one molecule and could be conjugated.
+fn contact_reach(molecule: &crate::system::Molecule, cell: &Cell) -> [f64; 3] {
+    const STRETCHED: f64 = 8.0;
+    let at: Vec<crate::math::Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let list = crate::neighbors::NeighborList::build(&at, Some(cell), STRETCHED);
+    let conjugated = if whole_molecules(molecule, cell).is_some() {
+        density_reach(molecule, cell, CONJUGATED_BONDS_APART)
+    } else {
+        [0.0; 3]
+    };
+    [0, 1, 2].map(|axis| {
+        let normal = cell
+            .vector((axis + 1) % 3)
+            .cross(cell.vector((axis + 2) % 3));
+        list.pairs()
+            .iter()
+            .map(|p| {
+                let s = crate::math::Vec3::new(p.shift[0], p.shift[1], p.shift[2]);
+                (at[p.j] + s - at[p.i]).dot(normal).abs() / normal.norm()
+            })
+            .fold(conjugated[axis], f64::max)
+    })
+}
+
+/// The mesh that is taken where the caller names none: [`coarsest_mesh`], with 5 Bohr more to
+/// spare along each axis that needs more than one point, and with room for stretched
+/// bonds and conjugated molecules.
+pub fn automatic_mesh(
+    molecule: &crate::system::Molecule,
+    cell: &Cell,
+    integral_cutoff: f64,
+) -> [usize; 3] {
+    let least = coarsest_mesh(molecule, cell, integral_cutoff);
+    let ample = coarsest_mesh(molecule, cell, integral_cutoff + 5.0);
+    let contact = contact_reach(molecule, cell);
+    [0, 1, 2].map(|i| {
+        let width = cell.perpendicular_width(i);
+        let apart = if cell.pbc[i] && width > 0.0 {
+            ((integral_cutoff + contact[i]) / width).floor() as usize + 1
+        } else {
+            1
+        };
+        apart.max(if least[i] > 1 { ample[i] } else { 1 })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Methane at 8 Å: an atom's own image two cells on lies beyond the integrals, the other end
+    /// of a C–H bond does not, and the energy at n = 2 is 5.4 eV off.
+    #[test]
+    fn the_coarsest_mesh_counts_the_length_of_a_bond() {
+        let ang = 1.0 / crate::constants::BOHR_TO_ANGSTROM;
+        let xyz = "5\nmethane\nC 0 0 0\nH 0.63 0.63 0.63\nH -0.63 -0.63 0.63\n\
+                   H -0.63 0.63 -0.63\nH 0.63 -0.63 -0.63\n";
+        let methane = crate::system::Molecule::from_xyz_str(xyz, 0.0).unwrap();
+        let mesh = |edge: f64| coarsest_mesh(&methane, &Cell::cubic(edge * ang), 30.0);
+        assert_eq!(mesh(6.0), [3, 3, 3]);
+        assert_eq!(mesh(8.0), [3, 3, 3]);
+        assert_eq!(mesh(10.0), [2, 2, 2]);
+        // The two oxygens of CO2 share a density of their own.
+        let co2 = "3\nCO2\nC 0 0 0\nO 1.18 0 0\nO -1.18 0 0\n";
+        let co2 = crate::system::Molecule::from_xyz_str(co2, 0.0).unwrap();
+        let mesh = |edge: f64| coarsest_mesh(&co2, &Cell::cubic(edge * ang), 30.0);
+        assert_eq!(mesh(9.0), [3, 2, 2]);
+        assert_eq!(mesh(18.0), [2, 1, 1]);
+        assert_eq!(mesh(18.3), [1, 1, 1]);
+        // Written across the boundary it is the same crystal.
+        let mut moved = methane.clone();
+        moved.atoms[1].position.x -= 8.0 * ang;
+        assert_eq!(
+            coarsest_mesh(&moved, &Cell::cubic(8.0 * ang), 30.0),
+            [3, 3, 3]
+        );
+    }
 
     fn cubic() -> Cell {
         Cell::cubic(10.0)

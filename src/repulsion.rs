@@ -90,7 +90,8 @@ pub fn pair_core_energy_scalar<S: Scalar>(
     r: S,
 ) -> S {
     let s = r * PM6_A0; // Angstrom, as in MOPAC ccrep.F90
-    let rho = ei.rho0 + ej.rho0;
+                        // `po[9]`, the additive term of the core: `rho0` but for the few metals that have their own.
+    let rho = ei.po[9] + ej.po[9];
     let gab = (r * r + rho * rho).sqrt().recip() * PM6_EV;
     let zz = ei.core_charge * ej.core_charge;
     let key = (zi.max(zj), zi.min(zj));
@@ -272,9 +273,20 @@ pub fn core_core_energy_periodic(
     cell: &crate::pbc::Cell,
     cutoff: f64,
 ) -> Result<f64> {
+    core_core_energy_periodic_at(None, molecule, params, cell, cutoff)
+}
+
+/// [`core_core_energy_periodic`] with the pairs in range in the crystal `at`, if given.
+pub(crate) fn core_core_energy_periodic_at(
+    at: Option<&crate::neighbors::PairsOf>,
+    molecule: &Molecule,
+    params: &Pm6Parameters,
+    cell: &crate::pbc::Cell,
+    cutoff: f64,
+) -> Result<f64> {
     use crate::neighbors::NeighborList;
     let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
-    let list = NeighborList::build(&positions, Some(cell), cutoff);
+    let list = NeighborList::build_at(at, &positions, Some(cell), cutoff);
     let mut energy = 0.0;
     for p in list.pairs() {
         let (zi, zj) = (molecule.atoms[p.i].z, molecule.atoms[p.j].z);

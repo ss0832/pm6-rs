@@ -146,7 +146,7 @@ pub const DEFAULT_H4_TAPER: f64 = 0.05;
 
 /// Clamp a cosine to `[-1, 1]` (roundoff guard) while preserving derivatives inside the range.
 #[inline]
-fn clamp_unit<S: Scalar>(c: S) -> S {
+pub(super) fn clamp_unit<S: Scalar>(c: S) -> S {
     if c.val() >= 1.0 {
         S::cst(1.0)
     } else if c.val() <= -1.0 {
@@ -183,6 +183,9 @@ const MULTIPLIER_COO: f64 = 1.41;
 pub const RAH: f64 = 1.15;
 /// Donor–acceptor cutoff (Å); `e_radial` has its minimum at 5.5 Å.
 const CUTOFF_DA: f64 = 5.5;
+
+/// Two translations (Bohr) closer than this are one: far above rounding, far below a lattice vector.
+const SAME_TRANSLATION: f64 = 1.0e-6;
 
 /// Covalent radii (Å), elements 1..=118 — MOPAC `radii_C::covalent_radii`
 /// (H_bonds4.F90:18). Used only by [`cvalence_contribution`].
@@ -533,14 +536,24 @@ pub(crate) fn h4_terms(numbers: &[u8], pos: &[[f64; 3]], nb: &CorrectionNeighbor
         let mut candidates = neighbors_of_instance(list, inst_i);
         candidates.extend(neighbors_of_instance(list, inst_j));
         candidates.retain(|k| numbers[k.index] == 1);
+        // The same hydrogen comes from both sides, and from the partner's side its translation is a
+        // sum of two, which need not have the same last bits as the one translation.
         candidates.sort_unstable_by(|x, y| {
-            (x.index, x.shift.map(f64::to_bits))
-                .partial_cmp(&(y.index, y.shift.map(f64::to_bits)))
+            (x.index, x.shift)
+                .partial_cmp(&(y.index, y.shift))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        candidates.dedup_by(|x, y| x.index == y.index && x.shift == y.shift);
+        let mut distinct: Vec<Instance> = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let again =
+                |d: &&Instance| (0..3).all(|k| (d.shift[k] - c.shift[k]).abs() < SAME_TRANSLATION);
+            let known = distinct.iter().rev().take_while(|d| d.index == c.index);
+            if known.into_iter().find(again).is_none() {
+                distinct.push(c);
+            }
+        }
 
-        for inst_h in candidates {
+        for inst_h in distinct {
             let pi = inst_i.position(pos);
             let pj = inst_j.position(pos);
             let ph = inst_h.position(pos);

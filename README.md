@@ -6,6 +6,8 @@ fully analytic nuclear gradients and Hessians, L-BFGS geometry optimization,
 P-RFO transition-state search, and the PM6-D3 / PM6-D3H4 / PM6-D3H4X post-SCF
 corrections, with Rust, Python-native, ASE and command-line interfaces.
 
+**Feature-complete.** pm6-rs is feature-complete as of 1.0.0. No further features will be added.
+
 - Author: ss0832
 - License: GPL-3.0-or-later
 - Pure Rust linear algebra (`faer` + `rayon`); **no LAPACK/BLAS**.
@@ -15,39 +17,50 @@ corrections, with Rust, Python-native, ASE and command-line interfaces.
 Validated against the **MOPAC v23.2.5** oracle (openmopac/mopac, Apache-2.0);
 parameters are extracted from the same release.
 
-| Capability | Status |
+| Capability | Checked against |
 |---|---|
-| SCF energy (RHF + UHF), heats of formation | ✅ frozen molecular set; s/p ≤1e-6, hypervalent/TM ≤1e-4 kcal/mol vs MOPAC; see limitations below |
-| d-orbital two-center integrals (S, P, Cl, transition metals, …) | ✅ e.g. TiCl₄ ≤2e-5, HCl ≤1e-8 kcal/mol |
-| Analytic gradient (dual-number, Hellmann–Feynman) | ✅ s/p **and** d, matches MOPAC & FD |
-| Analytic Hessian + frequencies | ✅ closed-shell s/p/d CPHF; open-shell d uses FD-of-analytic-gradient |
-| L-BFGS geometry optimization | ✅ all elements, matches MOPAC minima |
-| Mulliken charges | ✅ (≤1e-4 e across s/p and d) |
-| Dipole (full vector, s/p **and** d) | ✅ vs MOPAC ≤3e-4 D; the p–d channel was missing before 0.2.1 and cost H₂S 1.39 D |
-| External electric field: energy, analytic gradient, analytic Hessian | ✅ RHF + UHF + DC, vs MOPAC `FIELD=` both signs; periodic refused |
-| Dipole derivatives (atomic polar tensor), IR intensities | ✅ three independent routes agree to 4e-8 e |
-| Molecular orbitals, molden export, first-order orbital response | ✅ round-tripped; the expensive products are lazy |
-| SCF stability analysis (Seeger–Pople: singlet-real, triplet-real, UHF internal) + instability removal | ✅ all three operators vs FD of the energy ≤1e-6; square H₄ saddle → minimum 0.58 eV lower; stretched H₂ singlet-stable / triplet-unstable, UHF switch 3.56 eV lower. Off by default; real→complex not implemented |
-| `⟨S²⟩` and spin contamination (UHF) | ✅ CH₃· 0.7541 vs exact 0.75; broken-symmetry H₂ 0.9889 vs exact 0 |
-| Lanthanide sparkles (Ce…Yb) | ⚠️ functional (0-orbital cores, oracle-derived ΔH_f); energy ~10 kcal/mol from MOPAC |
-| D3 dispersion (PM6-D3) | ✅ matches MOPAC ≤1e-5 kcal/mol (incl. 102 atoms) |
-| H4 / X corrections (PM6-D3H4 / -D3H4X) | ✅ matches MOPAC ≤1e-5 kcal/mol; see the H4 gate note below |
-| PM6-D3/H4/X under PBC (1D/2D/3D lattice sums) | ✅ supercell-exact; energy, gradient, stress, Hessian |
-| Python native + ASE APIs (energy/grad/forces/Hessian/opt/freq) | ✅ |
-| PBC — periodic SCF at Γ and k, RHF + UHF, 1D/2D/3D, s/p **and** d | ✅ supercell Γ ⇔ k mesh ≤1e-8 eV/atom |
-| PBC — analytic gradient and analytic stress (6 Voigt components) | ✅ vs `E(ε)` finite difference ≤1e-6 |
-| PBC — analytic Hessian (periodic CPHF at Γ; complex CPHF at k, `q = 0`) | ✅ vs FD of analytic forces ≤1e-6 |
-| PBC — phonons at any `q` of the k-mesh, band structure, ZPE, free energy | ✅ supercell force constants; ASR imposed |
-| PBC — **perturbation theory** (DFPT) at any `q` **of the k-mesh**, primitive cell | ✅ vs 2× supercell spectrum 0.0018 cm⁻¹; LO–TO dipole term pinned |
-| PBC — charged cells (background / Makov–Payne), 1D/2D/3D | ✅ NaCl Madelung matches; `E(L)` follows `q²α_M/2L` |
-| Divide-and-conquer (molecular, PBC Γ, PBC k): energy, gradient, stress | ✅ exponent 1.13 vs dense 1.81; crossover ~98 atoms |
+| SCF energy (RHF + UHF), heats of formation | MOPAC, 246 molecules, ions and radicals with elements up to Bi, s, p and d: 230 agree to 2e-3 kcal/mol or better. In the other 16 pm6-rs finds a state of lower or, for a degenerate one, equal energy; see below |
+| Analytic gradient | MOPAC, and finite differences of the energy |
+| Analytic Hessian, frequencies, IR intensities | finite differences of the gradient; MOPAC `FORCE` |
+| L-BFGS optimization, P-RFO transition-state search | MOPAC minima |
+| Mulliken charges, dipole vector, `⟨S²⟩` | MOPAC, all of the molecules above |
+| Uniform electric field (molecules): energy, gradient, Hessian | MOPAC `FIELD=`, both signs, for s and p elements; with d orbitals the dipole and finite differences, since MOPAC's field leaves the p–d dipole out |
+| Orbitals, molden export, orbital response | round trip through the file |
+| SCF stability analysis | finite differences of the energy |
+| Lanthanide sparkles | MOPAC, energies and gradients |
+| D3 dispersion, H4 and X corrections; optional MM correction | MOPAC, ≤1e-5 kcal/mol |
+| Periodic SCF at Γ and on a k-mesh, RHF + UHF, 1D/2D/3D | supercell at Γ ⇔ k-mesh; isolated molecule in a large cell |
+| Periodic gradient, stress, Hessian, relaxation of ions and lattice | finite differences of the energy and the forces |
+| Phonons from supercells and from perturbation theory (DFPT) | each other, and the analytic Hessian |
+| Born charges, clamped-ion polarizability, `ε∞`, LO–TO splitting | molecular limits, sum rules, supercells |
+| Charged cells, 1D/2D/3D | Madelung constants, size dependence |
+| Divide-and-conquer (molecules and crystals): energy, gradient, stress | the full SCF |
 
-✅ = validated to the stated tolerance; ⚠️ = implemented and functional, not yet
-bit-exact. Because MOPAC has no PM6 periodic path, the
-periodic code is validated against internal identities — supercell Γ ⇔ k mesh,
-analytic ⇔ finite difference, `D(q)` ⇔ supercell Γ — each a statement that two
-independently-coded routes must agree. See `docs/scope.md` for the full table of
-capabilities *and limitations*, and `THIRD_PARTY_NOTICES.md`.
+MOPAC's own periodic mode (`Tv`) is a Γ-point calculation with its own treatment of the
+long-range terms, so the periodic code is checked mainly by identities between independent
+routes. `docs/scope.md` has the full list of capabilities *and limitations*.
+
+### What to know when comparing with MOPAC
+
+- **pm6-rs corresponds to MOPAC with the keyword `NOMM`.** Without that keyword MOPAC adds an
+  empirical molecular-mechanics term to every peptide-like CO–NH bond, which stiffens its
+  rotation. pm6-rs leaves it out by default, so energies, heats of formation, forces and
+  frequencies of amides, peptides and proteins can differ from a MOPAC run without `NOMM`. The
+  same term can be switched on: `mm_correction=True` in Python and ASE, `--mm-correction` on
+  both command lines, `Pm6Options::mm_correction` in Rust. It is then part of the energy, the
+  gradient, the Hessian, the stress and everything made from them.
+- **Helium beside an element with d orbitals differs.** MOPAC's result then changes with the order of
+  the atoms, by some kcal/mol; that of pm6-rs does not.
+- **The lowest SCF state is searched for.** Where symmetry or a small gap lets the
+  self-consistent iteration settle on a saddle point or an excited state, pm6-rs goes on to a
+  lower one. For some radicals and transition-metal compounds MOPAC reports the higher state;
+  `tests/mopac_oracle.rs` lists those that were found. `check_stability=False` switches the
+  check of the result off. Neither program can prove that a state is the lowest, and a crystal
+  has no such search.
+- MOPAC's printed gradient is not the slope of its energy for the planar-nitrogen term and for D3.
+  The gradient here is, so forces can differ a little where the energies agree.
+- Elements are those that PM6 has parameters for; Ce–Yb without La and Lu are sparkles, that
+  is, trivalent cores without orbitals.
 
 ### The H4 covalent gate is discontinuous
 
@@ -66,7 +79,7 @@ cannot see a branch it did not take and returns a plausible number regardless.
   differentiable surface for optimization, MD, Hessians and phonons. Outside
   that window the energy is bit-identical to MOPAC.
 
-`pm6_rs::h4_discontinuity_warning` reports proximity to the gate; the CLI warns
+`pm6_rs::h4_discontinuity_warning` reports proximity to the gate; `pm6_rs_cli` warns
 automatically for `gradient`, `optimize`, `saddle`, `frequencies` and `hessian`.
 
 ## Units
@@ -74,8 +87,9 @@ automatically for `gradient`, `optimize`, `saddle`, `frequencies` and `hessian`.
 Internal computation uses **eV** and **Bohr** with MOPAC's 2018-CODATA model
 constants (`src/constants.rs`). At the boundaries:
 
-- Rust and Python-native APIs return **atomic units** (Hartree, Bohr), plus
-  convenience eV fields and ΔH_f in kcal/mol.
+- The Rust API takes and returns **eV and Bohr**, with ΔH_f in kcal/mol.
+- The Python-native API returns **atomic units** (Hartree, Bohr), plus convenience eV fields and
+  ΔH_f in kcal/mol.
 - The ASE calculator uses **eV / Å** (PM6 is natively eV, so no round-trip).
 
 ## Build
@@ -94,34 +108,39 @@ pm6_rs_cli optimize    water.xyz            # writes water.pm6opt.xyz
 pm6_rs_cli frequencies water.pm6opt.xyz
 pm6_rs_cli charges     water.xyz --charge 0 --multiplicity 1
 pm6_rs_cli energy      dimer.xyz --method PM6-D3H4X   # PM6 | PM6-D3 | PM6-D3H4 | PM6-D3H4X
+pm6_rs_cli energy      peptide.xyz --mm-correction    # as MOPAC without NOMM
 ```
 
 ```sh
-pm6_rs_cli orbitals    water.xyz --coefficients --window 3
-pm6_rs_cli molden      h2s.xyz                       # [GTO]; d elements included
-pm6_rs_cli molden      water.xyz --molden-basis sto  # the exact Slater primitives
+# These two are in the Python command line only.
+pm6-rs orbitals water.xyz --coefficients --window 3
+pm6-rs molden   h2s.xyz                       # [GTO]; d elements included
+pm6-rs molden   water.xyz --molden-basis sto  # the exact Slater primitives
 ```
 
-`pip install pm6-rs-python` installs the same interface as `pm6-rs`. Periodic
+`pip install pm6-rs-python` installs a command line of the same kind as `pm6-rs`. Periodic
 runs read the cell from an extended-XYZ `Lattice="..."` header, or from `--cell`:
 
 ```sh
 pm6-rs energy   examples/polyethylene.xyz --kpts 1,1,8
 pm6-rs stress   examples/polyethylene.xyz --kpts 1,1,8
 pm6-rs bands    examples/polyethylene.xyz --kpts 1,1,8 --path "0,0,0;0,0,0.5"
-pm6-rs phonons  examples/polyethylene.xyz --kpts 1,1,8 --supercell 1,1,7
+pm6-rs phonons  examples/polyethylene.xyz --kpts 1,1,8 --supercell 1,1,8
 pm6-rs phonons-dfpt examples/polyethylene.xyz --kpts 1,1,8 --qpoints "0,0,0"
-pm6-rs response examples/nacl.xyz --properties born,dielectric
+pm6-rs response examples/nacl.xyz --properties born,dielectric   # takes minutes
 pm6-rs energy   big.xyz --dc --dc-buffer 12.0        # divide-and-conquer
 ```
 
-Relaxing a cell (new in 0.2.6) — ions, lattice, or both:
+Relaxing a cell — ions, lattice, or both:
 
 ```sh
 pm6-rs optimize examples/polyethylene.xyz --kpts 1,1,8 --relax ions
 pm6-rs optimize examples/polyethylene.xyz --kpts 1,1,8 \
        --relax all --cell-mask 0,0,1,0,0,0     # the c axis only
 ```
+
+`optimize` and `saddle` that stop short print `Converged: False` (`false` in `pm6_rs_cli`), write
+the last geometry and still end with exit status 0.
 
 Which axes are periodic can be said in whichever way reads best, and a single `--kpts N`
 means N points per periodic axis:
@@ -132,7 +151,7 @@ pm6-rs energy chain.xyz --cell "20 20 2.55" --pbc FFT     --kpts 1,1,8
 pm6-rs energy slab.xyz  --cell "4 4 30"     --pbc-z false --kpts 6
 ```
 
-Every SCF control the library has is now reachable too — `--max-scf`, `--e-tol`, `--p-tol`,
+Every SCF control the library has is reachable too — `--max-scf`, `--e-tol`, `--p-tol`,
 `--no-diis`, `--level-shift`, `--damping`, `--h4-smoothing`, `--projected`, `--strict`,
 `--sanity`.
 
@@ -169,6 +188,9 @@ g = pm6_rs.gradient(numbers, positions)          # dE/dR (Hartree/Bohr and eV/Å
 f = pm6_rs.forces(numbers, positions)            # −dE/dR
 h = pm6_rs.hessian(numbers, positions)           # Hartree/Bohr², 3N×3N
 w = pm6_rs.frequencies(numbers, positions)       # cm⁻¹ (evaluate at a minimum)
+
+# With MOPAC's correction for CO-NH bonds (MOPAC without NOMM); off by default.
+out = pm6_rs.single_point(numbers, positions, scf={"mm_correction": True})
 ```
 
 ### Periodic
@@ -181,20 +203,19 @@ r = pm6_rs.calculate(numbers, positions, cell=cell, pbc=pbc, kpts=(1, 1, 8))
 print(r["energy_ev"], r["stress_voigt_ev_per_angstrom3"])   # Voigt: xx yy zz yz xz xy
 
 ph = pm6_rs.phonons(numbers, positions, cell, pbc=pbc,
-                    supercell=(1, 1, 7), kpts=(1, 1, 8))
+                    supercell=(1, 1, 8), kpts=(1, 1, 8))
 print(ph["frequencies_cm"][0], ph["decay_ratio"])
 
-# Relax the ions, or the lattice, or both (new in 0.2.6).
+# Relax the ions, or the lattice, or both.
 out = pm6_rs.relax_cell(numbers, positions, cell, pbc=pbc, kpts=(1, 1, 8),
                         relax="all", cell_mask=[0, 0, 1, 0, 0, 0])
 print(out["cell_angstrom"][2][2], out["max_stress_ev_per_angstrom3"])
 print(out["cutoff_shell_crossed"])   # did it walk over the lattice-parameter step?
 ```
 
-An explicitly-given `kpts` is now **checked** the way the Γ path has always been: a mesh whose
-Born–von Kármán supercell does not clear the integral cutoff is refused rather than answered.
-That is not conservatism — methane in a 6 Å cell at `kpts=(2,2,2)` returns −205.86 eV against
-a converged −177.17. `allow_undersampled_cell=True` overrides it, which is the right choice
+An explicitly given `kpts` is **checked**: a mesh whose Born–von Kármán supercell does not clear
+the integral cutoff by the extent of a bonded group is refused rather than answered. Methane in a 6 Å
+cell at `kpts=(2,2,2)` would return −205.86 eV against a converged −177.17. `allow_undersampled_cell=True` overrides it, which is the right choice
 when the mesh is deliberately coarse (comparing an analytic derivative against a finite
 difference of its own energy, say).
 
@@ -209,7 +230,7 @@ from ase.build import molecule
 from pm6_rs.ase import PM6
 
 atoms = molecule("H2O")
-atoms.calc = PM6(charge=0, multiplicity=1, reference="auto")
+atoms.calc = PM6(charge=0, multiplicity=1, reference="auto")   # mm_correction=False
 print(atoms.get_potential_energy())   # eV
 print(atoms.get_forces())             # eV/Å
 print(atoms.calc.get_gradient())      # eV/Å  (= −forces)

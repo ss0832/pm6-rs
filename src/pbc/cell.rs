@@ -38,6 +38,98 @@ impl Cell {
         self
     }
 
+    /// The cell with a vector for every axis, or an error if its periodic vectors span nothing.
+    ///
+    /// A non-periodic axis is often given as zero. Fractional coordinates need a vector there all
+    /// the same, and any one out of the plane of the others does: this puts in a perpendicular one
+    /// as long as the longest periodic vector. (Only the energy of a charged wire depends on the
+    /// length: it is measured against the cell's own transverse size.)
+    pub fn completed(mut self) -> crate::error::Result<Self> {
+        let length = (0..3)
+            .filter(|&i| self.pbc[i])
+            .map(|i| self.vector(i).norm())
+            .fold(0.0, f64::max);
+        for i in 0..3 {
+            if self.pbc[i] || self.vector(i).norm() > 0.0 {
+                continue;
+            }
+            let (u, v) = (self.vector((i + 1) % 3), self.vector((i + 2) % 3));
+            let along = if u.norm() > 0.0 && v.norm() > 0.0 {
+                u.cross(v)
+            } else {
+                // One direction given: whichever Cartesian axis is furthest from it.
+                let given = if u.norm() > 0.0 { u } else { v };
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ]
+                .map(|e| given.cross(e))
+                .into_iter()
+                .fold(Vec3::zero(), |best, x| {
+                    if x.norm() > best.norm() + 1.0e-9 * given.norm() {
+                        x
+                    } else {
+                        best
+                    }
+                })
+            };
+            let norm = along.norm();
+            if norm > 0.0 {
+                self.vectors.col[i] = along * (length / norm);
+            }
+        }
+        self.check()?;
+        Ok(self)
+    }
+
+    /// Refuse lattice vectors that span no volume; see [`completed`](Self::completed).
+    pub(crate) fn check(&self) -> crate::error::Result<()> {
+        let edges: f64 = (0..3).map(|i| self.vector(i).norm()).product();
+        // Written so that a coordinate that is not a number fails too.
+        let sound = self.volume() > 1.0e-6 * edges && edges.is_finite();
+        if sound {
+            Ok(())
+        } else {
+            Err(crate::error::Pm6Error::InvalidInput(
+                "the lattice vectors are not three independent directions (a zero vector, two \
+                 parallel ones or all three in a plane). For a non-periodic axis any vector \
+                 outside the others will do"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Refuse atoms so many cells apart that listing the cells between them is the calculation.
+    pub(crate) fn check_atoms(
+        &self,
+        molecule: &crate::system::Molecule,
+    ) -> crate::error::Result<()> {
+        let mut cells = 1.0_f64;
+        for axis in (0..3).filter(|&i| self.pbc[i]) {
+            let (low, high) = molecule
+                .atoms
+                .iter()
+                .filter_map(|a| self.to_fractional(a.position))
+                .map(|f| f.get(axis))
+                .fold((0.0_f64, 0.0_f64), |(l, h), x| (l.min(x), h.max(x)));
+            cells *= 2.0 * (high - low) + 1.0;
+        }
+        let finite = molecule
+            .atoms
+            .iter()
+            .all(|a| a.position.to_array().iter().all(|x| x.is_finite()));
+        if finite && cells < 1.0e6 {
+            Ok(())
+        } else {
+            Err(crate::error::Pm6Error::InvalidInput(
+                "the atoms lie too many cells apart, or a coordinate is not a number: wrap them \
+                 into the cell"
+                    .to_string(),
+            ))
+        }
+    }
+
     /// Orthorhombic cell from three edge lengths (Bohr).
     pub fn orthorhombic(a: f64, b: f64, c: f64) -> Self {
         Self::new(
@@ -123,6 +215,39 @@ impl Cell {
     /// enough to break the exact `n×` supercell identity that says the lattice
     /// sum is right.
     pub fn image_shifts(&self, cutoff: f64) -> Vec<[i32; 3]> {
+        self.shifts_reaching(cutoff, [1.0; 3])
+    }
+
+    /// [`image_shifts`](Self::image_shifts) for atoms that need not lie inside the cell.
+    ///
+    /// Coordinates are taken as given, never wrapped, so two atoms can start any number of cells
+    /// apart: a trajectory that let them drift, or a molecule written across the boundary. Their
+    /// separation in cells then takes the place of the one cell assumed above.
+    pub fn image_shifts_between(&self, positions: &[Vec3], cutoff: f64) -> Vec<[i32; 3]> {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for f in positions.iter().filter_map(|p| self.to_fractional(*p)) {
+            for i in 0..3 {
+                lo[i] = lo[i].min(f.get(i));
+                hi[i] = hi[i].max(f.get(i));
+            }
+        }
+        self.shifts_reaching(cutoff, [0, 1, 2].map(|i| f64::max(1.0, hi[i] - lo[i])))
+    }
+
+    /// Every translation `T` with `|d + T| ≤ cutoff` for one of these separations `d`.
+    pub(crate) fn image_shifts_of(&self, separations: &[Vec3], cutoff: f64) -> Vec<[i32; 3]> {
+        let mut spread = [1.0_f64; 3];
+        for f in separations.iter().filter_map(|d| self.to_fractional(*d)) {
+            for (i, s) in spread.iter_mut().enumerate() {
+                *s = s.max(f.get(i).abs());
+            }
+        }
+        self.shifts_reaching(cutoff, spread)
+    }
+
+    /// The translations that bring points up to `spread` cells apart within `cutoff`.
+    fn shifts_reaching(&self, cutoff: f64, spread: [f64; 3]) -> Vec<[i32; 3]> {
         let mut n = [0i32; 3];
         for (i, ni) in n.iter_mut().enumerate() {
             if !self.pbc[i] {
@@ -130,7 +255,7 @@ impl Cell {
             }
             let w = self.perpendicular_width(i);
             *ni = if w.is_finite() && w > 0.0 {
-                (cutoff / w).ceil() as i32 + 1
+                (cutoff / w).ceil() as i32 + spread[i].ceil() as i32
             } else {
                 0
             };
@@ -321,6 +446,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_missing_vacuum_vector_is_supplied() {
+        let zero = Vec3::zero();
+        let a = Vec3::new(3.0, 4.0, 0.0);
+        let wire = Cell::new(a, zero, zero).with_pbc([true, false, false]);
+        let c = wire.completed().unwrap();
+        assert_eq!(c.vector(0), a);
+        assert!((c.volume() - 125.0).abs() < 1.0e-9);
+        assert!(a.dot(c.vector(1)).abs() < 1.0e-9 && a.dot(c.vector(2)).abs() < 1.0e-9);
+        // What is given stays, and a periodic axis has to be.
+        assert_eq!(triclinic().completed().unwrap(), triclinic());
+        assert!(wire.with_pbc([true, true, false]).completed().is_err());
+        assert!(Cell::new(a, a, Vec3::new(0.0, 0.0, 1.0))
+            .completed()
+            .is_err());
+        assert!(Cell::cubic(f64::NAN).completed().is_err());
+    }
+
+    /// Atoms cells apart are the same crystal, so every pair still has to be found.
+    #[test]
+    fn image_shifts_between_distant_atoms_reach_every_pair() {
+        let c = triclinic();
+        let near = [Vec3::new(0.5, 0.4, 0.3), Vec3::new(3.0, 2.0, 4.0)];
+        assert_eq!(c.image_shifts_between(&near, 9.0), c.image_shifts(9.0));
+        let far = [near[0], near[1] + c.translation([5, -4, 3])];
+        let count = |p: &[Vec3]| {
+            c.image_shifts_between(p, 9.0)
+                .iter()
+                .filter(|t| (p[1] + c.translation(**t) - p[0]).norm() <= 9.0)
+                .count()
+        };
+        assert_eq!(count(&near), count(&far));
     }
 
     #[test]
